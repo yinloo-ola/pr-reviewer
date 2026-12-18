@@ -232,6 +232,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       const baseRequire = createRequire(bundlePath);
       const code = readFileSync(bundlePath, 'utf8');
       const treeProviders = new Map<string, any>();
+      const commandsMap = new Map<string, (...args: any[]) => any>();
       const activeListeners: Array<(e: any) => any> = [];
       const docA = { uri: { scheme: 'file', fsPath: path.join(repo, 'a.ts') }, lineCount: 1 };
       const docB = { uri: { scheme: 'file', fsPath: path.join(repo, 'b.ts') }, lineCount: 1 };
@@ -239,16 +240,23 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       let setDecCalls = 0;
       const editorA = {
         document: docA,
+        selection: undefined as any,
+        revealRange: () => {},
         setDecorations: () => {
           setDecCalls++;
         },
       };
       const editorB = {
         document: docB,
+        selection: undefined as any,
+        revealRange: () => {},
         setDecorations: () => {
           setDecCalls++;
         },
       };
+
+      const diffCalls: Array<{ left: any; right: any; title: string }> = [];
+      const registeredContentProviders = new Map<string, any>();
 
       const vscodeStub = {
         Position: class { constructor(public line: number, public character: number) {} },
@@ -271,8 +279,28 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
         TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
         OverviewRulerLane: { Right: 4 },
         TextEditorRevealType: { InCenter: 1 },
-        Uri: { file: (p: string) => ({ scheme: 'file', fsPath: p }) },
-        commands: { registerCommand: () => ({ dispose: () => {} }) },
+        Uri: {
+          file: (p: string) => ({ scheme: 'file', fsPath: p, path: p }),
+          from: (parts: { scheme: string; path: string; query?: string }) => ({
+            scheme: parts.scheme,
+            path: parts.path,
+            query: parts.query ?? '',
+            fsPath: parts.path,
+          }),
+        },
+        commands: {
+          registerCommand: (id: string, fn: (...args: any[]) => any) => {
+            commandsMap.set(id, fn);
+            return { dispose: () => {} };
+          },
+          executeCommand: async (id: string, ...args: any[]) => {
+            if (id === 'vscode.diff') {
+              diffCalls.push({ left: args[0], right: args[1], title: args[2] });
+              return undefined;
+            }
+            return commandsMap.get(id)?.(...args);
+          },
+        },
         window: {
           activeTextEditor: editorA,
           visibleTextEditors: [editorA, editorB],
@@ -286,6 +314,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
             return { dispose: () => {} };
           },
           onDidChangeVisibleTextEditors: () => ({ dispose: () => {} }),
+          showTextDocument: async (doc: any) => ({ document: doc, selection: undefined, setDecorations: () => {}, revealRange: () => {} }),
           showInformationMessage: async () => undefined,
           showWarningMessage: async () => undefined,
           showErrorMessage: async () => undefined,
@@ -295,6 +324,10 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
           textDocuments: [docA, docB],
           getWorkspaceFolder: () => ({ uri: { scheme: 'file', fsPath: repo } }),
           asRelativePath: (u: any) => path.relative(repo, u.fsPath ?? String(u)).replace(/\\/g, '/'),
+          registerTextDocumentContentProvider: (scheme: string, provider: any) => {
+            registeredContentProviders.set(scheme, provider);
+            return { dispose: () => {} };
+          },
         },
       };
 
@@ -337,6 +370,17 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       await new Promise((r) => setTimeout(r, 20));
       expect(refreshCount).toBe(0);
       expect(setDecCalls).toBe(0);
+
+      // Clicking a PR file in the TreeView opens built-in vscode.diff side-by-side and serves base content
+      await commandsMap.get('prReview.openUnreviewed')?.('a.ts', undefined, 'unreviewed', undefined, 'diff');
+      expect(diffCalls.length).toBe(1);
+      expect(diffCalls[0]!.left.scheme).toBe('pr-review-base');
+      expect(diffCalls[0]!.right.fsPath).toBe(docA.uri.fsPath);
+
+      const baseProvider = registeredContentProviders.get('pr-review-base');
+      expect(baseProvider).toBeDefined();
+      const baseText = await baseProvider.provideTextDocumentContent(diffCalls[0]!.left);
+      expect(baseText).toBe('export const a = 1;\n');
     } finally {
       globalThis.fetch = origFetch;
       if (origToken === undefined) delete process.env.GITHUB_TOKEN;

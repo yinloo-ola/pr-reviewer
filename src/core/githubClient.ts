@@ -13,7 +13,7 @@ interface GitHubPullDto {
     repo?: { owner?: { login?: string } } | null;
     user?: { login?: string } | null;
   };
-  base?: { ref?: string };
+  base?: { ref?: string; sha?: string };
 }
 
 interface GitHubPullFileDto {
@@ -119,6 +119,7 @@ function mapPrSummary(raw: GitHubPullDto): PrSummary {
     headRef: raw.head?.ref ?? '',
     headSha: raw.head?.sha ?? '',
     baseRef: raw.base?.ref ?? '',
+    baseSha: raw.base?.sha,
     headOwner: raw.head?.repo?.owner?.login ?? raw.head?.user?.login,
   };
 }
@@ -232,6 +233,18 @@ export class GitHubClient {
     }
 
     return { ...summary, owner, repo, files };
+  }
+
+  async getFileContentAtRef(owner: string, repo: string, filePath: string, ref: string): Promise<string> {
+    const encodedPath = filePath
+      .split('/')
+      .map((segment) => encodeURIComponent(segment))
+      .join('/');
+    const res = await this.request(
+      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+      { headers: { Accept: 'application/vnd.github.raw+json' } }
+    );
+    return res.text();
   }
 
   async submitReview(

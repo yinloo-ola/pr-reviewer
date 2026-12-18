@@ -4,7 +4,14 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { classifyPrFile, parsePatchRightLines } from '../src/core/diff';
-import { checkoutPrBranch, getRepoContext, normalizeRepoRelativePath, parseGitHubRemoteUrl, resolveRepoRoot } from '../src/core/gitCli';
+import {
+  checkoutPrBranch,
+  getRepoContext,
+  normalizeRepoRelativePath,
+  parseGitHubRemoteUrl,
+  readFileAtGitRef,
+  resolveRepoRoot,
+} from '../src/core/gitCli';
 import { GitHubApiError, GitHubClient, matchOpenPr } from '../src/core/githubClient';
 import { TokenResolver } from '../src/vscode/tokenResolver';
 
@@ -278,5 +285,25 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
     const pr = await client.loadPrContext('acme', 'repo', prs[0]!);
     expect(Array.from(pr.files.keys())).toEqual(['1.ts', '2.ts', '3.ts']);
+
+    // getFileContentAtRef fetches raw file contents using raw+json accept header
+    const rawClient = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (_url: any, init?: any) => {
+        expect(init.headers.Accept).toBe('application/vnd.github.raw+json');
+        return new Response('base line 1\nbase line 2\n', { status: 200 });
+      }) as unknown as typeof fetch
+    );
+    expect(await rawClient.getFileContentAtRef('acme', 'repo', 'src/a.ts', 'main')).toBe('base line 1\nbase line 2\n');
+
+    // readFileAtGitRef tries candidate refs in order and returns undefined if none exist
+    const runner = async (_cwd: string, args: string[]) => {
+      if (args[1] === 'origin/main:src/a.ts') return 'from origin/main';
+      throw new Error('not found');
+    };
+    expect(await readFileAtGitRef('/repo', ['deadbeef', 'origin/main', 'main'], 'src/a.ts', runner)).toBe(
+      'from origin/main'
+    );
+    expect(await readFileAtGitRef('/repo', ['missing'], 'src/a.ts', runner)).toBeUndefined();
   });
 });

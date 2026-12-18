@@ -37,6 +37,7 @@ export interface PrSummary {
   headRef: string;
   headSha: string;
   baseRef: string;
+  baseSha?: string;
   headOwner?: string;
 }
 

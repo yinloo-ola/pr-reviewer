@@ -85,3 +85,25 @@ export async function checkoutPrBranch(
   await runGit(repoRoot, ['fetch', 'origin', `+refs/pull/${pullNumber}/head`]);
   await runGit(repoRoot, ['checkout', '-B', localBranch, 'FETCH_HEAD']);
 }
+
+/** Reads a file's raw contents at the first available git ref, returning undefined if unavailable locally. */
+export async function readFileAtGitRef(
+  repoRoot: string,
+  refs: string[],
+  filePath: string,
+  runGit: GitRunner = defaultGitRunner
+): Promise<string | undefined> {
+  for (const ref of refs) {
+    if (!ref) continue;
+    try {
+      const { stdout } =
+        runGit === defaultGitRunner
+          ? await execFileAsync('git', ['show', `${ref}:${filePath}`], { cwd: repoRoot })
+          : { stdout: await runGit(repoRoot, ['show', `${ref}:${filePath}`]) };
+      return stdout;
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}

@@ -17,8 +17,9 @@ import type {
   ReviewEvent,
   ReviewStatus,
 } from '../core/types';
+import { buildPrBaseUri, PR_BASE_SCHEME, PrBaseContentProvider } from './baseContentProvider';
 import { CommentHost } from './commentHost';
-import { DecorationManager } from './decorations';
+import { DecorationManager, getAllOpenEditors } from './decorations';
 import { detectPrSession, resolveActiveWorkspacePath, selectPrInteractively } from './prSession';
 import { FileNode, ReviewTreeProvider } from './reviewTree';
 import { createVscodeTokenResolver } from './tokenResolver';
@@ -41,6 +42,7 @@ interface CachedPrEntry {
   headRef: string;
   headSha: string;
   baseRef: string;
+  baseSha?: string;
   headOwner?: string;
   files: Array<{
     filePath: string;
@@ -70,6 +72,7 @@ function serializePrContext(pr: PrContext): CachedPrEntry {
     headRef: pr.headRef,
     headSha: pr.headSha,
     baseRef: pr.baseRef,
+    baseSha: pr.baseSha,
     headOwner: pr.headOwner,
     files: Array.from(pr.files.values()).map((f) => ({
       filePath: f.filePath,
@@ -100,6 +103,7 @@ function deserializePrContext(cached: CachedPrEntry): PrContext {
     headRef: cached.headRef,
     headSha: cached.headSha,
     baseRef: cached.baseRef,
+    baseSha: cached.baseSha,
     headOwner: cached.headOwner,
     files,
   };
@@ -113,6 +117,7 @@ export class ReviewSessionController implements vscode.Disposable {
   private readonly githubClient: GitHubClient;
   private readonly decorations: DecorationManager;
   private readonly commentHost: CommentHost;
+  private readonly baseProviderRegistered: boolean;
   readonly treeProvider: ReviewTreeProvider;
 
   private activePr: PrContext | undefined;
@@ -152,6 +157,15 @@ export class ReviewSessionController implements vscode.Disposable {
     });
 
     this.treeProvider = new ReviewTreeProvider(() => this.getSummaries());
+
+    const wsApi = vscode.workspace as Partial<typeof vscode.workspace>;
+    if (typeof wsApi.registerTextDocumentContentProvider === 'function' && typeof vscode.Uri?.from === 'function') {
+      const baseProvider = new PrBaseContentProvider(this.githubClient, () => this.activeRepoRoot);
+      this.disposables.push(wsApi.registerTextDocumentContentProvider(PR_BASE_SCHEME, baseProvider));
+      this.baseProviderRegistered = true;
+    } else {
+      this.baseProviderRegistered = false;
+    }
 
     const treeView = vscode.window.createTreeView('prReview.reviewTree', {
       treeDataProvider: this.treeProvider,
@@ -752,14 +766,30 @@ export class ReviewSessionController implements vscode.Disposable {
     focusRange?: LineRange,
     classification?: PrFileClassification | 'offline'
   ): Promise<void> {
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+
     if (classification === 'removed') {
+      if (this.activePr && this.baseProviderRegistered) {
+        try {
+          const leftUri = buildPrBaseUri(this.activePr, filePath, { status: 'removed' });
+          const rightUri = buildPrBaseUri(this.activePr, filePath, { empty: true });
+          await vscode.commands.executeCommand(
+            'vscode.diff',
+            leftUri,
+            rightUri,
+            `${path.posix.basename(filePath)} (PR #${this.activePr.pullNumber} Deleted)`
+          );
+          return;
+        } catch {
+          // Fall back to notification if host does not support vscode.diff
+        }
+      }
       vscode.window.showInformationMessage(
         `${filePath} was deleted in this PR — use Toggle File Reviewed to mark it.`
       );
       return;
     }
 
-    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
     let doc: vscode.TextDocument;
     try {
       doc = await this.openRepoFileDocument(filePath);
@@ -770,7 +800,28 @@ export class ReviewSessionController implements vscode.Disposable {
       return;
     }
 
-    const editor = await vscode.window.showTextDocument(doc);
+    let editor: vscode.TextEditor | undefined;
+    if (this.activePr && this.baseProviderRegistered) {
+      try {
+        const fileStatus = this.activePr.files.get(filePath)?.status;
+        const leftUri = buildPrBaseUri(this.activePr, filePath, { status: fileStatus });
+        await vscode.commands.executeCommand(
+          'vscode.diff',
+          leftUri,
+          doc.uri,
+          `${path.posix.basename(filePath)} (${this.activePr.baseRef} ↔ PR #${this.activePr.pullNumber})`
+        );
+        editor = getAllOpenEditors().find(
+          (e) => e.document.uri.scheme === 'file' && e.document.uri.fsPath === doc.uri.fsPath
+        );
+      } catch {
+        editor = undefined;
+      }
+    }
+
+    if (!editor) {
+      editor = await vscode.window.showTextDocument(doc);
+    }
     const unreviewedRanges = passedUnreviewedRanges ?? this.getUnreviewedRangesForFile(filePath);
     if (status !== 'reviewed' && unreviewedRanges.length > 0) {
       this.decorations.enableAmberForFile(filePath);
