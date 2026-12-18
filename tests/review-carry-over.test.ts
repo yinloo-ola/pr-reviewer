@@ -97,4 +97,24 @@ describe('carryOverReviewed: keep review marks across a new PR head, dropping on
       ['deleted', 'gone.ts', 1],
     ]);
   });
+
+  test('pure deletions coalesce adjacent surviving ranges and pure insertions shift only lines below', () => {
+    const pureDeleteAndInsert = patch(
+      '@@ -4,3 +4,2 @@',
+      ' four',
+      '-five',
+      ' six',
+      '@@ -8,0 +8,2 @@',
+      '+ins-1',
+      '+ins-2'
+    );
+    const out = carryOverReviewed(
+      { reviewedByFile: { 'a.ts': [{ startLine: 1, endLine: 1_000_000 }] }, wholeFileReviewed: {} },
+      [{ filePath: 'a.ts', status: 'modified', patch: pureDeleteAndInsert }]
+    );
+    expect(out.reviewedByFile['a.ts']).toEqual([
+      { startLine: 1, endLine: 7 },
+      { startLine: 10, endLine: 1_000_001 },
+    ]);
+  });
 });

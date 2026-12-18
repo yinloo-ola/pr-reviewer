@@ -1,0 +1,299 @@
+import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import * as path from 'node:path';
+import {
+  copyPersistedState,
+  filesIn,
+  gitIn,
+  gitSpawns,
+  PR_FILE,
+  pr42,
+  setupE2eHooks,
+  tick,
+} from './helpers/e2eHarness';
+
+describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
+  const { createTrackedTempRepo, trackTempDir, openPrFile } = setupE2eHooks();
+
+  async function withoutNonInteractiveToken(run: () => Promise<void>) {
+    const saved = { PATH: process.env.PATH, GH_TOKEN: process.env.GH_TOKEN };
+    const binDir = trackTempDir(mkdtempSync(path.join(tmpdir(), 'fork-pr-bin-')));
+    writeFileSync(path.join(binDir, 'gh'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    process.env.PATH = `${binDir}${path.delimiter}${process.env.PATH}`;
+    try {
+      await run();
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  }
+
+  test('#6: an offline background revalidate keeps the cached PR instead of deleting it', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const first = await openPrFile(subWorkspace, headSha);
+    await first.vscodeMock.commands.executeCommand('prReview.selectPr');
+    const cache = first.workspaceStore.get('prReview.prCache.v2');
+    expect(Object.keys(cache ?? {}).length).toBe(1);
+
+    const second = await openPrFile(subWorkspace, headSha, { offline: true });
+    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    const tree = second.state.treeProviders.get('prReview.reviewTree');
+    await tree.getChildren();
+    await tick();
+
+    expect(second.workspaceStore.get('prReview.prCache.v2')).toEqual(cache);
+    expect(second.state.warningMessages).toEqual([]);
+    expect(second.state.infoMessages).toEqual([]);
+    const groups = await tree.getChildren();
+    const files = (await Promise.all(groups.map((g: any) => filesIn(tree, g)))).flat();
+    expect(files.length).toBe(1);
+  });
+
+  test('b2: when GitHub confirms the PR is gone, its cache entry and comment-free review state are dropped', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const first = await openPrFile(subWorkspace, headSha);
+    await first.vscodeMock.commands.executeCommand('prReview.selectPr');
+    first.editor.selection = new first.vscodeMock.Selection(0, 0, 1, 0);
+    await first.vscodeMock.commands.executeCommand('prReview.markReviewed');
+    expect(first.workspaceStore.get('prReview.state.v1')['acme/widget#42']).toBeDefined();
+
+    const second = await openPrFile(subWorkspace, headSha, { noOpenPrs: true });
+    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    await second.state.treeProviders.get('prReview.reviewTree').getChildren();
+    await tick(100);
+
+    expect(Object.keys(second.workspaceStore.get('prReview.prCache.v2') ?? {})).toEqual([]);
+    expect(second.workspaceStore.get('prReview.state.v1')['acme/widget#42']).toBeUndefined();
+  });
+
+  test('c1: after `git checkout` of another branch, marks go to that branch, not the old PR', async () => {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, workspaceStore, editor } = await openPrFile(subWorkspace, headSha);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+
+    const git = (args: string[]) => execFileSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
+    git(['checkout', '-b', 'other']);
+    git(['commit', '--allow-empty', '-m', 'diverge']);
+
+    editor.selection = new vscodeMock.Selection(0, 0, 1, 0);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+
+    const all = workspaceStore.get('prReview.state.v1');
+    expect(all['local:other']?.reviewedByFile[PR_FILE]).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(all['acme/widget#42']?.reviewedByFile[PR_FILE]).toBeUndefined();
+  });
+
+  test('c2: switching repos while PR detection is in flight does not apply the old repo PR', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const other = createTrackedTempRepo();
+    execFileSync('git', ['remote', 'set-url', 'origin', 'https://github.com/zed/other.git'], { cwd: other.repoRoot });
+    execFileSync('git', ['checkout', 'main'], { cwd: other.repoRoot });
+
+    let release!: () => void;
+    const listGate = new Promise<void>((r) => (release = r));
+    const { vscodeMock, state, workspaceStore } = await openPrFile(subWorkspace, headSha, { listGate });
+    const tree = state.treeProviders.get('prReview.reviewTree');
+    const detectionBlockedOnListGate = tree.getChildren();
+
+    const otherFile = path.join(other.subWorkspace, 'src', 'index.ts');
+    const otherEditor = await vscodeMock.window.showTextDocument(
+      await vscodeMock.workspace.openTextDocument(otherFile)
+    );
+    const waitForOtherRepoLookup = () => tick(500);
+    await waitForOtherRepoLookup();
+    release();
+    await detectionBlockedOnListGate;
+
+    otherEditor.selection = new vscodeMock.Selection(0, 0, 1, 0);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    const all = workspaceStore.get('prReview.state.v1');
+    expect(all['acme/widget#42']).toBeUndefined();
+    expect(all['local:main']?.reviewedByFile[PR_FILE]).toEqual([{ startLine: 1, endLine: 1 }]);
+  });
+
+  test('a1: a PR command with no stored token prompts for a PAT and uses the PR, not local drafts', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    await withoutNonInteractiveToken(async () => {
+      const { vscodeMock, state, workspaceStore, editor } = await openPrFile(subWorkspace, headSha);
+      await state.treeProviders.get('prReview.reviewTree').getChildren();
+      expect(state.inputBoxQueue.length).toBe(0);
+
+      state.inputBoxQueue.push('typed-pat');
+      editor.selection = new vscodeMock.Selection(0, 0, 1, 0);
+      await vscodeMock.commands.executeCommand('prReview.markReviewed');
+
+      const unusedPromptAnswers = state.inputBoxQueue;
+      expect(unusedPromptAnswers.length).toBe(0);
+      const all = workspaceStore.get('prReview.state.v1');
+      expect(all['acme/widget#42']?.reviewedByFile[PR_FILE]).toEqual([{ startLine: 1, endLine: 1 }]);
+      expect(all['local:feat/add-greeting']).toBeUndefined();
+    });
+  });
+
+  test('S3: opening a file in a new subfolder of the active repo starts no git process', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock } = await openPrFile(subWorkspace, headSha, { offline: true });
+    const waitForStartupRepoDetection = () => tick(100);
+    await waitForStartupRepoDetection();
+    mkdirSync(path.join(subWorkspace, 'lib'));
+    writeFileSync(path.join(subWorkspace, 'lib', 'b.ts'), 'export const b = 1;\n');
+
+    gitSpawns.length = 0;
+    await vscodeMock.window.showTextDocument(
+      await vscodeMock.workspace.openTextDocument(path.join(subWorkspace, 'lib', 'b.ts'))
+    );
+    await tick(100);
+    expect(gitSpawns).toEqual([]);
+  });
+
+  test('S3: a nested repository inside the active repo is still detected as its own repo', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const nested = path.join(subWorkspace, 'vendor');
+    mkdirSync(nested);
+    writeFileSync(path.join(nested, 'v.ts'), 'export const v = 1;\n');
+    for (const args of [
+      ['init', '-b', 'trunk'],
+      ['add', '.'],
+      ['-c', 'user.email=t@e', '-c', 'user.name=T', 'commit', '-m', 'v'],
+    ]) {
+      execFileSync('git', args, { cwd: nested });
+    }
+    const { vscodeMock, workspaceStore } = await openPrFile(subWorkspace, headSha, { offline: true });
+    await tick(100);
+
+    const nestedEditor = await vscodeMock.window.showTextDocument(
+      await vscodeMock.workspace.openTextDocument(path.join(nested, 'v.ts'))
+    );
+    nestedEditor.selection = new vscodeMock.Selection(0, 0, 0, 1);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    expect(workspaceStore.get('prReview.state.v1')['local:trunk']?.reviewedByFile['v.ts']).toEqual([
+      { startLine: 1, endLine: 1 },
+    ]);
+  });
+
+  test('S5: concurrent repo lookups for the same folder share one git run', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    gitSpawns.length = 0;
+    const { state } = await openPrFile(subWorkspace, headSha);
+    await state.treeProviders.get('prReview.reviewTree').getChildren();
+    await tick(100);
+    const toplevelLookups = gitSpawns.filter((args) => args.join(' ') === 'rev-parse --show-toplevel');
+    const oneForWorkspaceFolderOneForSrc = 2;
+    expect(toplevelLookups.length).toBeLessThanOrEqual(oneForWorkspaceFolderOneForSrc);
+  });
+
+  test('S8: Select PR lists PRs of the active editor repo, not its enclosing workspace folder', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const nestedGitHubRepo = path.join(subWorkspace, 'vendor');
+    mkdirSync(nestedGitHubRepo);
+    writeFileSync(path.join(nestedGitHubRepo, 'v.ts'), 'export const v = 1;\n');
+    for (const args of [
+      ['init', '-b', 'trunk'],
+      ['remote', 'add', 'origin', 'https://github.com/zed/other.git'],
+      ['add', '.'],
+      ['-c', 'user.email=t@e', '-c', 'user.name=T', 'commit', '-m', 'v'],
+    ]) {
+      execFileSync('git', args, { cwd: nestedGitHubRepo });
+    }
+    const requested: string[] = [];
+    const { vscodeMock } = await openPrFile(subWorkspace, headSha, { requested });
+    await vscodeMock.window.showTextDocument(
+      await vscodeMock.workspace.openTextDocument(path.join(nestedGitHubRepo, 'v.ts'))
+    );
+    await tick(100);
+
+    requested.length = 0;
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    expect(requested[0]).toContain('/repos/zed/other/pulls');
+  });
+
+  test('offline drafts are announced once per branch, not on every PR reload', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, state, workspaceStore } = await openPrFile(subWorkspace, headSha);
+    workspaceStore.set('prReview.state.v1', {
+      'local:feat/add-greeting': {
+        reviewedByFile: {},
+        wholeFileReviewed: {},
+        pendingComments: [{ id: 'd1', filePath: PR_FILE, line: 1, body: 'draft' }],
+      },
+    });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await vscodeMock.commands.executeCommand('prReview.refreshTree');
+    await vscodeMock.commands.executeCommand('prReview.refreshTree');
+    expect(state.infoMessages.filter((m: string) => m.includes('offline draft')).length).toBe(1);
+  });
+
+  test('bug 2 + R2: a PR picked from another branch ("Continue on Local Files") keeps its marks after a restart', async () => {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    const git = gitIn(repoRoot);
+    git(['checkout', '-b', 'other']);
+    git(['commit', '--allow-empty', '-m', 'diverge']);
+
+    const first = await openPrFile(subWorkspace, headSha);
+    first.state.nextWarningButton = 'Continue on Local Files';
+    await first.vscodeMock.commands.executeCommand('prReview.selectPr');
+    expect(first.state.warningMessages.some((m) => m.includes('differs from PR #42'))).toBe(true);
+    expect(first.state.infoMessages.some((m) => m.includes('Connected to PR #42'))).toBe(true);
+    const branchAfterSelectingPr = git(['rev-parse', '--abbrev-ref', 'HEAD']);
+    expect(branchAfterSelectingPr).toBe('other');
+    first.editor.selection = new first.vscodeMock.Selection(2, 0, 3, 0);
+    await first.vscodeMock.commands.executeCommand('prReview.markReviewed');
+    expect(pr42(first.workspaceStore).reviewedByFile[PR_FILE]).toEqual([{ startLine: 3, endLine: 3 }]);
+
+    const second = await openPrFile(subWorkspace, headSha);
+    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    await second.state.treeProviders.get('prReview.reviewTree').getChildren();
+    await tick(100);
+
+    expect(pr42(second.workspaceStore)?.reviewedByFile[PR_FILE]).toEqual([{ startLine: 3, endLine: 3 }]);
+    expect(Object.keys(second.workspaceStore.get('prReview.prCache.v2') ?? {})).toHaveLength(1);
+  });
+
+  test('R2: "Fetch & Checkout PR" fetches refs/pull/<n>/head into pr-<n> and switches to it', async () => {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    const origin = trackTempDir(mkdtempSync(path.join(tmpdir(), 'fork-pr-origin-')));
+    const git = gitIn(repoRoot);
+    execFileSync('git', ['init', '--bare', origin]);
+    git(['push', origin, `${headSha}:refs/pull/42/head`]);
+    const fetchFromLocalOrigin = ['config', `url.${origin}.insteadOf`, 'https://github.com/acme/widget.git'];
+    git(fetchFromLocalOrigin);
+    git(['checkout', 'main']);
+
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha);
+    state.nextWarningButton = 'Fetch & Checkout PR';
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+
+    expect(state.warningMessages.some((m) => m.includes('differs from PR #42'))).toBe(true);
+    expect(git(['rev-parse', '--abbrev-ref', 'HEAD'])).toBe('pr-42');
+    expect(git(['rev-parse', 'HEAD'])).toBe(headSha);
+    expect(state.infoMessages.some((m) => m.includes('Connected to PR #42'))).toBe(true);
+  });
+
+  test('R2: several fork PRs from the same branch name are offered in a picker', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const forkPr = (n: number, owner: string) => ({
+      number: n,
+      title: `Fork ${owner}`,
+      state: 'open',
+      head: { ref: 'feat/add-greeting', sha: `${owner}-sha`, repo: { owner: { login: owner } } },
+      base: { ref: 'main' },
+    });
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
+      openPrs: [forkPr(42, 'alice'), forkPr(43, 'bob')],
+    });
+    let offered: any[] = [];
+    state.quickPickQueue.push((items) => ((offered = items), items[0]));
+    await vscodeMock.commands.executeCommand('prReview.refreshTree');
+
+    expect(offered.map((i) => i.label)).toEqual(['#42: Fork alice', '#43: Fork bob']);
+    const tree = state.treeProviders.get('prReview.reviewTree');
+    const loadedPr42Files = (await Promise.all((await tree.getChildren()).map((g: any) => filesIn(tree, g)))).flat();
+    expect(loadedPr42Files.map((f: any) => f.summary.filePath)).toEqual([PR_FILE]);
+  });
+});

@@ -6,7 +6,7 @@ import type { LineRange, PrReviewState } from '../core/types';
 import type { PrLoader } from './prLoader';
 import type { ReviewProgress } from './reviewProgress';
 import type { ReviewSession, ReviewUi } from './reviewSession';
-import type { FileNode, FolderNode } from './reviewTree';
+import { FileNode, FolderNode } from './reviewTree';
 
 export type ReviewTarget = string | FileNode | FolderNode;
 
@@ -31,9 +31,7 @@ export class ReviewMarking {
   async markSelection(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
-    await this.session.repo.switchTo(editor.document.uri.fsPath);
-    await this.loader.ensureDetected({ allowInteractiveAuth: true });
-    const filePath = this.session.fileKeyOf(editor.document);
+    const filePath = await this.loader.prepareFileAction(editor.document);
     if (!filePath) return;
     await this.session.drift.sync(editor.document);
     const prLines = this.session.drift.prRangeOf(filePath, normalizeSelectionToOneBased(editor.selection));
@@ -46,7 +44,6 @@ export class ReviewMarking {
   }
 
   async toggleFiles(clicked?: ReviewTarget, selected?: readonly ReviewTarget[]): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     const targets = targetsOfClick(clicked, selected);
     const filePaths = [...new Set(targets.flatMap((target) => this.filePathsOf(target)))];
     if (filePaths.length === 0) return;
@@ -54,11 +51,17 @@ export class ReviewMarking {
     const state = this.session.store.getStateView(reviewKey);
     const toggles = filePaths.map((filePath) => this.toggleOf(filePath, state));
     const markAsReviewed = !toggles.every((toggle) => toggle.isReviewed);
-    await this.applyChange(filePaths, () => this.session.store.setFilesReviewed(reviewKey, markAsReviewed, toggles));
+    const reviewedBefore = new Set(
+      toggles
+        .filter((toggle) => toggle.isReviewed && Boolean(this.session.pr?.files.has(toggle.filePath)))
+        .map((toggle) => toggle.filePath)
+    );
+    await this.applyChange(filePaths, () => this.session.store.setFilesReviewed(reviewKey, markAsReviewed, toggles), {
+      reviewedBefore,
+    });
   }
 
   async reset(): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     const confirm = await vscode.window.showWarningMessage(
       `Reset reviewed markers for ${this.session.reviewKey()}? (Pending comments will be preserved.)`,
       'Reset',
@@ -66,8 +69,11 @@ export class ReviewMarking {
     );
     if (confirm !== 'Reset') return;
     const reviewKey = this.session.reviewKey();
-    const prFiles = [...(this.session.pr?.files.keys() ?? [])];
-    await this.applyChange(prFiles, () => this.session.store.resetReviewedState(reviewKey), { redrawEverything: true });
+    const prFiles = this.session.pr?.nodeId ? [...this.session.pr.files.keys()] : [];
+    const previouslyReviewed = prFiles.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath));
+    await this.session.store.resetReviewedState(reviewKey);
+    this.ui.refreshMarksAndTree();
+    await this.setViewedOnGitHub(previouslyReviewed, false);
   }
 
   private toggleOf(filePath: string, state: Readonly<PrReviewState>): FileToggle {
@@ -81,29 +87,38 @@ export class ReviewMarking {
   }
 
   private filePathsOf(target: ReviewTarget | undefined): string[] {
+    if (target === undefined) {
+      const editor = vscode.window.activeTextEditor;
+      const filePath = editor ? this.session.fileKeyOf(editor.document) : undefined;
+      return filePath ? [filePath] : [];
+    }
     if (typeof target === 'string') return [target];
-    if (target && 'summary' in target) return [target.summary.filePath];
-    if (target && 'files' in target) return target.files.map((file) => file.filePath);
-    const editor = vscode.window.activeTextEditor;
-    const filePath = editor ? this.session.fileKeyOf(editor.document) : undefined;
-    return filePath ? [filePath] : [];
+    if (target instanceof FileNode) return [target.summary.filePath];
+    if (target instanceof FolderNode) return target.files.map((file) => file.filePath);
+    return [];
+  }
+
+  private reviewedPrFilesIn(filePaths: readonly string[]): Set<string> {
+    return new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
   }
 
   private async applyChange(
     filePaths: readonly string[],
     change: () => Promise<unknown>,
-    { redrawEverything = filePaths.length !== 1 } = {}
+    options: { redrawEverything?: boolean; reviewedBefore?: ReadonlySet<string> } = {}
   ): Promise<void> {
-    const reviewedBefore = new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
+    const redrawEverything = options.redrawEverything ?? filePaths.length !== 1;
+    const reviewedBefore =
+      options.reviewedBefore ?? (this.session.pr?.nodeId ? this.reviewedPrFilesIn(filePaths) : undefined);
     await change();
     const [onlyFile] = filePaths;
     if (!redrawEverything && onlyFile !== undefined) this.ui.refreshFile(onlyFile);
     else this.ui.refreshMarksAndTree();
-    await this.syncViewedOnGitHub(filePaths, reviewedBefore);
+    if (reviewedBefore) await this.syncViewedOnGitHub(filePaths, reviewedBefore);
   }
 
   private async syncViewedOnGitHub(filePaths: readonly string[], reviewedBefore: ReadonlySet<string>): Promise<void> {
-    const reviewedNow = new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
+    const reviewedNow = this.reviewedPrFilesIn(filePaths);
     const newlyReviewed = filePaths.filter((filePath) => reviewedNow.has(filePath) && !reviewedBefore.has(filePath));
     const noLongerReviewed = filePaths.filter((filePath) => !reviewedNow.has(filePath) && reviewedBefore.has(filePath));
     await Promise.all([this.setViewedOnGitHub(newlyReviewed, true), this.setViewedOnGitHub(noLongerReviewed, false)]);

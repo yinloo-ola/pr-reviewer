@@ -1,6 +1,6 @@
 import { runTests } from '@vscode/test-electron';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
@@ -8,6 +8,8 @@ const ROOT = path.resolve(import.meta.dir, '../..');
 const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 const oldestSupportedVersion = pkg.engines.vscode.replace('^', '');
 const version = process.env.VSCODE_VERSION ?? oldestSupportedVersion;
+const useRscode = process.argv.includes('--rscode');
+const rscodeExecutable = process.env.RSCODE_PATH ?? '/Applications/RSCode.app/Contents/MacOS/rscode';
 
 const repo = mkdtempSync(path.join(os.tmpdir(), 'pr-host-'));
 const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
@@ -30,16 +32,53 @@ const fixture = { repo, file, baseSha, headSha: git('rev-parse', 'HEAD'), patch:
 const fixturePath = path.join(repo, '.git', 'pr-fixture.json');
 writeFileSync(fixturePath, JSON.stringify(fixture));
 
+const extensionTestsPath = path.join(ROOT, 'dist-test', 'suite.js');
+const extensionTestsEnv = { PR_FIXTURE: fixturePath, GITHUB_TOKEN: 'host-test-token' };
+
+async function runInRscode(): Promise<void> {
+  if (!existsSync(rscodeExecutable)) {
+    throw new Error(`RSCode executable not found at ${rscodeExecutable}`);
+  }
+  const userDir = mkdtempSync(path.join(os.tmpdir(), 'pr-rscode-user-'));
+  const extDir = mkdtempSync(path.join(os.tmpdir(), 'pr-rscode-ext-'));
+  try {
+    // RSCode ignores --extensionDevelopmentPath when --disable-extensions is passed; isolate --extensions-dir instead.
+    const child = spawn(
+      rscodeExecutable,
+      [
+        repo,
+        '--user-data-dir',
+        userDir,
+        '--extensions-dir',
+        extDir,
+        '--disable-workspace-trust',
+        `--extensionDevelopmentPath=${ROOT}`,
+        `--extensionTestsPath=${extensionTestsPath}`,
+      ],
+      { env: { ...process.env, ...extensionTestsEnv }, stdio: 'inherit' }
+    );
+    const exitCode = await new Promise<number | null>((resolve) => child.on('exit', resolve));
+    if (exitCode !== 0) throw new Error(`RSCode exited with code ${exitCode ?? 'unknown'}`);
+  } finally {
+    rmSync(userDir, { recursive: true, force: true });
+    rmSync(extDir, { recursive: true, force: true });
+  }
+}
+
 try {
-  await runTests({
-    version,
-    extensionDevelopmentPath: ROOT,
-    extensionTestsPath: path.join(ROOT, 'dist-test', 'suite.js'),
-    launchArgs: [repo, '--disable-extensions', '--disable-workspace-trust'],
-    extensionTestsEnv: { PR_FIXTURE: fixturePath, GITHUB_TOKEN: 'host-test-token' },
-  });
+  if (useRscode) {
+    await runInRscode();
+  } else {
+    await runTests({
+      version,
+      extensionDevelopmentPath: ROOT,
+      extensionTestsPath,
+      launchArgs: [repo, '--disable-extensions', '--disable-workspace-trust'],
+      extensionTestsEnv,
+    });
+  }
 } catch (err) {
-  console.error(`Real-host tests failed on VS Code ${version}:`, err);
+  console.error(`Real-host tests failed on ${useRscode ? 'RSCode' : `VS Code ${version}`}:`, err);
   process.exitCode = 1;
 } finally {
   rmSync(repo, { recursive: true, force: true });

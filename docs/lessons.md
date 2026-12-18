@@ -33,20 +33,22 @@
 
 ## The mock host cannot tell you what the real host lacks
 
-`tests/feature-acceptance.e2e.test.ts` runs the bundle against a hand-written `vscode` mock under Bun, so Bun's globals (`fetch`, `Response`) were always there. VS Code before 1.82 runs extensions on Node 16, which has neither: every GitHub call would have failed on the version `engines` claimed. Only `bun run test:host` (a real VS Code at the oldest `engines` version) caught it. Run it after raising or lowering `engines.vscode`, or after using a new Node or VS Code API.
+The E2E suites (`tests/e2e-*.test.ts`) run the bundle against a hand-written `vscode` mock under Bun, so Bun's globals (`fetch`, `Response`) were always there. VS Code before 1.82 runs extensions on Node 16, which has neither: every GitHub call would have failed on the version `engines` claimed. Only `bun run test:host` (a real VS Code at the oldest `engines` version) caught it. Run it after raising or lowering `engines.vscode`, or after using a new Node or VS Code API.
 
-## Forks disagree on whole-line ranges ending at column 0
+For RSCode, run `bun run test:rscode`. Note that RSCode ignores `--extensionDevelopmentPath` when `--disable-extensions` is passed, so the RSCode runner isolates `--extensions-dir` instead.
 
-VS Code draws an `isWholeLine` decoration `Range(start, 0, end, 0)` on every line from `start` to `end`. RSCode treats the end as exclusive and skips line `end`, so each multi-line highlight lost its last line there (a marked line looked like its neighbour). Highlights are now sent as one zero-width range per line, which every host draws the same way. Commenting ranges still use multi-line ranges; check them on RSCode before relying on the last line of a hunk.
+## Forks disagree on whole-line ranges and `after` decorations at column 0
+
+VS Code draws an `isWholeLine` decoration `Range(start, 0, end, 0)` on every line from `start` to `end`. RSCode treats column-0 ends as exclusive and skips line `end`, and renders `after` decorations on column-0 ranges at the start of the line before the code. Highlights use one non-zero-width range per line (`oneRangePerLine` via `wholeLinesRange`), commenting ranges use `wholeLinesRange` so the end line finishes past column 0, and `after` decorations (`← unreviewed`, fallback `💬` badges) use `endOfLineRange`.
 
 ## Facts the code relies on
 
-The source has no comments; these are the reasons behind code that would otherwise look arbitrary.
+The source has few inline comments; these are the reasons behind code that would otherwise look arbitrary.
 
 **Editor hosts**
-- Highlights are drawn one zero-width range per line (`oneRangePerLine`): RSCode drops the last line of a whole-line range ending at column 0.
+- Highlights use `oneRangePerLine` (`wholeLinesRange`), and commenting ranges use `wholeLinesRange`, so RSCode keeps the last line of each range; `after` decorations use `endOfLineRange` so RSCode renders them after the line text rather than at column 0.
 - The decoration render cache is keyed by the `TextEditor` object (`lastDrawnByEditorObject`), never `editor.id`: a re-shown editor keeps its id but is a new object with its decorations cleared.
-- Stripped-down forks may lack parts of `vscode.workspace`, comments or secret storage, so those are feature-checked (`partialWorkspaceApi`, `createCommentControllerIfSupported`, `secretStorageIfSupported`).
+- Stripped-down forks may lack parts of `vscode.workspace`, comments or secret storage, so those are feature-checked in `src/vscode/vscodeCompat.ts` (`partialWorkspaceApi`, `createCommentControllerIfSupported`, `secretStorageIfSupported`).
 - The unreviewed highlight is a left-edge bar, not inline text, because inline text collided with GitLens blame annotations.
 - Re-assigning `commentingRangeProvider` is what makes the host ask again where comments may go after local edits.
 - A draft thread VS Code opens from the "+" gutter is disposed after a reply; a thread that already shows saved comments (`showsSavedComments`) is kept, or that line's comments vanish until a reload.
@@ -63,7 +65,7 @@ The source has no comments; these are the reasons behind code that would otherwi
 **Lines and state**
 - `LineMap.toDoc`/`toPr` are 1-based with index 0 unused; 0 means no counterpart. Past `MAX_EDITS_BEFORE_GIVING_UP` edits there is no map and lines pass through; the Myers trace is O(edits²) memory, acceptable only because of that cap.
 - Line counts skip the empty line after a final newline: Select All cannot select it, so counting it would leave fully selected files "Partially Reviewed".
-- `rangesOfLines` caches by `Set` identity, so a loaded PR's line sets must never be mutated; `ReviewStore.getStateView` returns stored objects uncopied for the same reason (writes always replace).
+- `rangesOfLines` caches by `Set` identity, so a loaded PR's line sets must never be mutated; `ReviewStore.getStateView` returns stored objects uncopied for the same reason (writes always replace, and eviction beyond 50 entries skips keys with `pendingComments`).
 - A failed read of the PR's text is retried after 30 s, not on every typing pause.
 - Comments posted this session (`PendingComment.url` set) are shown read-only and never stored or submitted, because GitHub's existing comments are not loaded.
 - `execFile`'s default 1 MB output limit would silently push large files to the GitHub fallback, so `git show` gets its own runner and buffer.

@@ -68,12 +68,25 @@ function readFromLocalGit(repoRoot: string, mergeBase: string | undefined, reque
   return readFileAtGitRef(repoRoot, refsToTry, request.filePath);
 }
 
+const MAX_CACHED_BASE_FILES = 50;
+const MAX_CACHED_MERGE_BASES = 30;
+
+function setLru<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+}
+
 // The base side is the merge-base of the PR's base and head (what GitHub diffs against), so commits that landed on
 // the base branch after the PR branched never show up as reverse changes. Local git first, then GitHub.
 export class PrBaseContentProvider implements vscode.TextDocumentContentProvider {
   private readonly cache = new Map<string, string>();
   private readonly inFlight = new Map<string, Promise<string>>();
-  private readonly mergeBaseByPair = new Map<string, Promise<string | undefined>>();
+  private readonly resolvedMergeBase = new Map<string, string>();
+  private readonly inFlightMergeBase = new Map<string, Promise<string | undefined>>();
 
   constructor(
     private readonly githubClient: Pick<GitHubClient, 'getFileContentAtRef' | 'getMergeBase'>,
@@ -87,7 +100,10 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     const request = parseBaseFileRequest(uri, params);
     const cacheKey = cacheKeyOf(request);
     const cached = this.cache.get(cacheKey);
-    if (cached !== undefined) return cached;
+    if (cached !== undefined) {
+      setLru(this.cache, cacheKey, cached, MAX_CACHED_BASE_FILES);
+      return cached;
+    }
 
     let pending = this.inFlight.get(cacheKey);
     if (!pending) {
@@ -100,7 +116,7 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
   private async loadAndCache(cacheKey: string, request: BaseFileRequest): Promise<string> {
     const content = await this.readBaseSide(request);
     if (content === undefined) return '';
-    this.cache.set(cacheKey, content);
+    setLru(this.cache, cacheKey, content, MAX_CACHED_BASE_FILES);
     return content;
   }
 
@@ -129,10 +145,20 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     const head = request.headSha;
     if (!base || !head) return Promise.resolve(undefined);
     const pairKey = `${request.owner}/${request.repo}:${base}...${head}`;
-    let pending = this.mergeBaseByPair.get(pairKey);
+    const cached = this.resolvedMergeBase.get(pairKey);
+    if (cached !== undefined) {
+      setLru(this.resolvedMergeBase, pairKey, cached, MAX_CACHED_MERGE_BASES);
+      return Promise.resolve(cached);
+    }
+    let pending = this.inFlightMergeBase.get(pairKey);
     if (!pending) {
-      pending = this.lookupMergeBase(repoRoot, request.owner, request.repo, base, head);
-      this.mergeBaseByPair.set(pairKey, pending);
+      pending = this.lookupMergeBase(repoRoot, request.owner, request.repo, base, head)
+        .then((sha) => {
+          if (sha !== undefined) setLru(this.resolvedMergeBase, pairKey, sha, MAX_CACHED_MERGE_BASES);
+          return sha;
+        })
+        .finally(() => this.inFlightMergeBase.delete(pairKey));
+      this.inFlightMergeBase.set(pairKey, pending);
     }
     return pending;
   }

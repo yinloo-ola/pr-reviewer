@@ -245,7 +245,7 @@ function toHeadChangeFile(file: GitHubPullFileDto): HeadChangeFile {
 
 function buildViewedMutation(
   mutationName: string,
-  pullRequestId: string | undefined,
+  pullRequestId: string,
   filePaths: string[]
 ): GraphQlRequest {
   const params = filePaths.map((_, i) => `$p${i}: String!`).join(', ');
@@ -432,6 +432,7 @@ export class GitHubClient {
   }
 
   async setFilesViewed(pr: PrContext, filePaths: readonly string[], viewed: boolean): Promise<void> {
+    if (!pr.nodeId || filePaths.length === 0) return;
     const mutationName = viewed ? 'markFileAsViewed' : 'unmarkFileAsViewed';
     for (const batch of chunk(filePaths, FILES_PER_VIEWED_MUTATION)) {
       await this.runGraphQl(buildViewedMutation(mutationName, pr.nodeId, batch));

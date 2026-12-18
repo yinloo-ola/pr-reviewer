@@ -1,15 +1,17 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { toPosixPath } from '../core/diff';
-import { normalizeRepoRelativePath, readFileAtGitRef } from '../core/gitCli';
+import { normalizeRepoRelativePath, readFileAtGitRef, type RepoContext } from '../core/gitCli';
 import { GitHubClient } from '../core/githubClient';
 import { PrCache } from '../core/prCache';
+import { carryOverComments, type HeadChangeFile } from '../core/reviewCarryOver';
 import { localReviewKey, prReviewKey, ReviewStore } from '../core/reviewStore';
-import type { PrContext } from '../core/types';
+import type { PendingComment, PrContext } from '../core/types';
 import { LocalDrift } from './localDrift';
 import { resolveActiveWorkspacePath } from './prSession';
-import { RepoTracker } from './repoTracker';
+import { branchKeyOf, RepoTracker } from './repoTracker';
 import { createVscodeTokenResolver } from './tokenResolver';
+import { isFileScheme, secretStorageIfSupported, uriOf } from './vscodeCompat';
 
 export interface ReviewUi {
   refreshAll(): void;
@@ -18,24 +20,23 @@ export interface ReviewUi {
   refreshMarksAndTree(): void;
 }
 
-// Stripped-down forks may lack parts of `vscode.workspace`: callers check each member before use.
-export const partialWorkspaceApi = () => vscode.workspace as Partial<typeof vscode.workspace>;
-
 export class ReviewSession {
   readonly store: ReviewStore;
   readonly prCache: PrCache;
   readonly tokens: ReturnType<typeof createVscodeTokenResolver>;
   readonly github: GitHubClient;
   readonly drift: LocalDrift;
-  readonly repo = new RepoTracker(() => this.forgetPr());
-  pr: PrContext | undefined;
-  prLookedUpForBranch: string | undefined;
+  readonly repo = new RepoTracker(() => this.clearPr());
+  // GitHub's existing comments are not loaded, so comments posted this session are shown from here.
+  private readonly postedThisSession = new Map<string, PendingComment[]>();
+  private _pr: PrContext | undefined;
+  private _lookedUpBranchKey: string | undefined;
 
   constructor(context: vscode.ExtensionContext, onLinesMoved: (filePath: string) => void) {
     this.store = new ReviewStore(context.workspaceState);
     this.prCache = new PrCache(context.workspaceState);
     void this.prCache.removeLegacyVersions();
-    this.tokens = createVscodeTokenResolver(vscode, context);
+    this.tokens = createVscodeTokenResolver(vscode, secretStorageIfSupported(context));
     this.github = new GitHubClient({
       getToken: () => this.tokens.getToken(),
       onUnauthorized: () => this.tokens.handleUnauthorized(),
@@ -48,13 +49,70 @@ export class ReviewSession {
     });
   }
 
+  get pr(): PrContext | undefined {
+    return this._pr;
+  }
+
+  hasLookedUp(branchKey: string): boolean {
+    return this._lookedUpBranchKey === branchKey;
+  }
+
+  resetLookup(): void {
+    this._lookedUpBranchKey = undefined;
+  }
+
+  markLookedUp(branchKey: string): void {
+    this._lookedUpBranchKey = branchKey;
+  }
+
+  activateCachedPr(branchKey: string, pr: PrContext): void {
+    this._pr = pr;
+    this._lookedUpBranchKey = branchKey;
+  }
+
+  activatePr(repo: RepoContext, pr: PrContext): void {
+    this.repo.setActive(repo.repoRoot, repo.branch, repo);
+    this._pr = pr;
+    this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
+  }
+
+  activateLocalMode(repo: RepoContext): void {
+    this.repo.setActive(repo.repoRoot, repo.branch, repo);
+    this._pr = undefined;
+    this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
+  }
+
+  clearPr({ keepLookup = false } = {}): void {
+    this._pr = undefined;
+    if (!keepLookup) this._lookedUpBranchKey = undefined;
+  }
+
   reviewKey(): string {
-    return this.pr ? prReviewKey(this.pr) : localReviewKey(this.repo.branch);
+    return this._pr ? prReviewKey(this._pr) : localReviewKey(this.repo.branch);
+  }
+
+  shownComments(reviewKey = this.reviewKey()): { reviewKey: string; comments: PendingComment[] } {
+    const pending = this.store.getPendingComments(reviewKey);
+    return { reviewKey, comments: [...pending, ...(this.postedThisSession.get(reviewKey) ?? [])] };
+  }
+
+  recordPostedComment(reviewKey: string, comment: PendingComment): void {
+    const posted = this.postedThisSession.get(reviewKey) ?? [];
+    this.postedThisSession.set(reviewKey, [...posted, comment]);
+  }
+
+  movePostedComments(reviewKey: string, changes: readonly HeadChangeFile[]): void {
+    const posted = this.postedThisSession.get(reviewKey);
+    if (posted) this.postedThisSession.set(reviewKey, carryOverComments(posted, changes));
+  }
+
+  clearPostedComments(reviewKey: string): void {
+    this.postedThisSession.delete(reviewKey);
   }
 
   fileKeyOf(documentOrUri: vscode.TextDocument | vscode.Uri): string | undefined {
-    const uri = 'uri' in documentOrUri ? documentOrUri.uri : documentOrUri;
-    if (uri.scheme && uri.scheme !== 'file') return undefined;
+    const uri = uriOf(documentOrUri);
+    if (!isFileScheme(uri)) return undefined;
     if (!uri.fsPath) return undefined;
     const root = this.repo.knownRootFor(path.dirname(uri.fsPath)) ?? this.repo.root;
     if (!root) return toPosixPath(vscode.workspace.asRelativePath(uri));
@@ -82,17 +140,15 @@ export class ReviewSession {
   }
 
   async switchToActiveEditorRepo(): Promise<void> {
-    const uri = vscode.window.activeTextEditor?.document.uri;
-    if (uri?.scheme && uri.scheme !== 'file') {
+    await this.switchToUriRepo(vscode.window.activeTextEditor?.document.uri);
+  }
+
+  async switchToUriRepo(uri: vscode.Uri | undefined): Promise<void> {
+    if (!isFileScheme(uri)) {
       if (!this.repo.root) await this.repo.switchTo(undefined);
       return;
     }
-    await this.repo.switchTo(uri?.fsPath);
-  }
-
-  private forgetPr(): void {
-    this.pr = undefined;
-    this.prLookedUpForBranch = undefined;
+    await this.repo.switchTo(uri!.fsPath);
   }
 
   private async readFileAtPrHead(pr: PrContext, filePath: string): Promise<string> {

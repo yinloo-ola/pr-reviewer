@@ -7,6 +7,7 @@ import { detectPrSession, type PrSessionResult, selectPrInteractively } from './
 import { branchKeyOf } from './repoTracker';
 import type { RepoContext } from '../core/gitCli';
 import type { ReviewSession, ReviewUi } from './reviewSession';
+import { uriOf } from './vscodeCompat';
 
 export interface HeadChanges {
   fromSha: string;
@@ -27,8 +28,7 @@ export class PrLoader {
 
   constructor(
     private readonly session: ReviewSession,
-    private readonly ui: ReviewUi,
-    private readonly onHeadMoved: (reviewKey: string, changes: HeadChanges) => void
+    private readonly ui: ReviewUi
   ) {}
 
   async ensureDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
@@ -39,8 +39,14 @@ export class PrLoader {
     await this.runningLookup;
   }
 
+  async prepareFileAction(docOrUri: vscode.TextDocument | vscode.Uri): Promise<string | undefined> {
+    await this.session.switchToUriRepo(uriOf(docOrUri));
+    await this.ensureDetected({ allowInteractiveAuth: true });
+    return this.session.fileKeyOf(docOrUri);
+  }
+
   async lookUpAgain(): Promise<void> {
-    this.session.prLookedUpForBranch = undefined;
+    this.session.resetLookup();
     await this.ensureDetected({ allowInteractiveAuth: true });
     this.ui.refreshAll();
   }
@@ -65,7 +71,6 @@ export class PrLoader {
   }
 
   async openOnGitHub(): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     await this.ensureDetected({ allowInteractiveAuth: true });
     const pr = this.session.pr;
     if (!pr) {
@@ -97,7 +102,7 @@ export class PrLoader {
     await repo.syncCheckedOutBranch();
     if (this.session.pr) return;
     const branchKey = repo.branchKey();
-    if (!branchKey || this.session.prLookedUpForBranch === branchKey) return;
+    if (!branchKey || this.session.hasLookedUp(branchKey)) return;
     if (!options.allowInteractiveAuth && !(await this.session.tokens.hasNonInteractiveToken())) return;
     // The editor may have moved to another repo during an await; never apply a result to the wrong repo.
     if (repo.branchKey() !== branchKey) return;
@@ -109,8 +114,7 @@ export class PrLoader {
     // Stale-while-revalidate: show the cached PR at once, then check GitHub quietly.
     const cachedPr = this.session.prCache.get(branchKey);
     if (!cachedPr) return false;
-    this.session.pr = cachedPr;
-    this.session.prLookedUpForBranch = branchKey;
+    this.session.activateCachedPr(branchKey, cachedPr);
     void this.revalidate(branchKey).catch(() => undefined);
     return true;
   }
@@ -119,7 +123,7 @@ export class PrLoader {
     const githubRepo = await this.session.repo.githubContext();
     const detected = githubRepo ? await detectPrSession(this.session.github, githubRepo) : undefined;
     if (this.session.repo.branchKey() !== branchKey) return;
-    this.session.prLookedUpForBranch = branchKey;
+    this.session.markLookedUp(branchKey);
     if (!detected) return;
     try {
       await this.adopt(detected);
@@ -132,23 +136,29 @@ export class PrLoader {
     this.ui.refreshEditors();
   }
 
+  private isStillActiveSession(branchKey: string, expectedPullNumber: number | undefined): boolean {
+    return this.session.repo.branchKey() === branchKey && this.session.pr?.pullNumber === expectedPullNumber;
+  }
+
   private async revalidate(branchKey: string): Promise<void> {
     const previous = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!githubRepo) return;
     const detected = await detectPrSession(this.session.github, githubRepo, { quiet: true });
-    if (this.session.repo.branchKey() !== branchKey || !detected) return;
+    if (!this.isStillActiveSession(branchKey, previous?.pullNumber) || !detected) return;
     // The branch leading to no PR does not mean it closed: it may have been picked from another branch.
     const branchFoundNoPr = !detected.pr && !detected.lookupFailed;
     const pr = branchFoundNoPr ? await this.reloadIfStillOpen(previous, branchKey) : detected.pr;
-    if (pr) await this.adoptInBackground(detected.repo, pr, previous);
+    if (pr && this.isStillActiveSession(branchKey, previous?.pullNumber)) {
+      await this.adoptInBackground(detected.repo, pr, previous);
+    }
   }
 
   private async reloadIfStillOpen(previous: PrContext | undefined, branchKey: string): Promise<PrContext | undefined> {
     if (!previous) return undefined;
     const { github } = this.session;
     const openPr = await github.getOpenPr(previous.owner, previous.repo, previous.pullNumber);
-    if (this.session.repo.branchKey() !== branchKey) return undefined;
+    if (!this.isStillActiveSession(branchKey, previous.pullNumber)) return undefined;
     if (openPr) return github.loadPrContext(previous.owner, previous.repo, openPr);
     await this.forgetClosedPr(previous, branchKey);
     return undefined;
@@ -156,9 +166,11 @@ export class PrLoader {
 
   // Unsent comments are kept even when the PR is gone.
   private async forgetClosedPr(closedPr: PrContext, branchKey: string): Promise<void> {
-    this.session.pr = undefined;
+    const reviewKey = prReviewKey(closedPr);
+    this.session.clearPr({ keepLookup: true });
+    this.session.clearPostedComments(reviewKey);
     await this.session.prCache.delete(branchKey);
-    await this.session.store.deleteIfNoPendingComments(prReviewKey(closedPr));
+    await this.session.store.deleteIfNoPendingComments(reviewKey);
     this.ui.refreshAll();
   }
 
@@ -169,7 +181,6 @@ export class PrLoader {
   }
 
   private async selectInteractively(): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     const githubRepo = await this.session.repo.githubContext();
     if (this.session.repo.root && !githubRepo) {
       vscode.window.showErrorMessage(`${this.session.repo.root} has no GitHub origin remote to list PRs from.`);
@@ -187,8 +198,7 @@ export class PrLoader {
 
   private async adopt({ repo, pr }: PrSessionResult): Promise<void> {
     if (!pr) {
-      this.session.repo.setActive(repo.repoRoot, repo.branch, repo);
-      this.session.pr = undefined;
+      this.session.activateLocalMode(repo);
       return;
     }
     // Marks move to the new head before it becomes active, so marks made meanwhile are not shifted twice. A
@@ -196,9 +206,8 @@ export class PrLoader {
     const reviewKey = prReviewKey(pr);
     const changes = await this.changesSinceReviewedHead(reviewKey, pr);
     const headSync = await this.session.store.syncPrHead(reviewKey, pr.headSha, changes);
-    if (headSync.carriedOver && changes) this.onHeadMoved(reviewKey, changes);
-    this.session.repo.setActive(repo.repoRoot, repo.branch, repo);
-    this.session.pr = pr;
+    if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
+    this.session.activatePr(repo, pr);
     await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
     this.announceHeadSync(pr, headSync);
     this.announceTruncatedFileList(pr, reviewKey);

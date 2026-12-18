@@ -73,7 +73,7 @@ async function linesTypedAboveStillMarkThePrLines(editor: vscode.TextEditor, gra
 }
 
 async function clickingTheSidebarFileOpensTheDiff(fixture: Fixture): Promise<void> {
-  await vscode.commands.executeCommand('prReview.openUnreviewed', fixture.file, 'unreviewed', undefined, 'diff');
+  await vscode.commands.executeCommand('prReview.openUnreviewed', fixture.file);
   await waitFor(
     () => vscode.window.tabGroups.activeTabGroup.activeTab?.input instanceof vscode.TabInputTextDiff,
     'a diff tab for the PR file'

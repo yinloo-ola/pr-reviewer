@@ -92,7 +92,9 @@ export class RepoTracker {
     const found = await this.sharedLookup(dir, knownRoot);
     if (!found) return undefined;
     this.remember(dir, found.repoRoot);
-    if (this.isLatestSwitch(switchId)) this.setActive(found.repoRoot, found.branch, found.repoContext);
+    if (this.isLatestSwitch(switchId) && this.updateActive(found.repoRoot, found.branch, found.repoContext)) {
+      this.onRepoOrBranchChanged();
+    }
     return found.repoRoot;
   }
 
@@ -109,11 +111,7 @@ export class RepoTracker {
   }
 
   setActive(repoRoot: string, branch: string, repoCtx?: RepoContext): void {
-    const changed = this.activeRoot !== repoRoot || this.activeBranch !== branch;
-    this.updateCachedGithubContext(repoRoot, branch, repoCtx);
-    this.activeRoot = repoRoot;
-    this.activeBranch = branch;
-    if (changed) this.onRepoOrBranchChanged();
+    this.updateActive(repoRoot, branch, repoCtx);
   }
 
   async syncCheckedOutBranch(): Promise<void> {
@@ -121,7 +119,17 @@ export class RepoTracker {
     if (!root) return;
     // ponytail: one git rev-parse per command/tree load; swap for a .git/HEAD watcher if it shows in profiles.
     const branch = await getLocalBranch(root).catch(() => undefined);
-    if (branch && this.activeRoot === root) this.setActive(root, branch);
+    if (branch && this.activeRoot === root && this.updateActive(root, branch)) {
+      this.onRepoOrBranchChanged();
+    }
+  }
+
+  private updateActive(repoRoot: string, branch: string, repoCtx?: RepoContext): boolean {
+    const changed = this.activeRoot !== repoRoot || this.activeBranch !== branch;
+    this.updateCachedGithubContext(repoRoot, branch, repoCtx);
+    this.activeRoot = repoRoot;
+    this.activeBranch = branch;
+    return changed;
   }
 
   // Always the active repo, never whichever workspace folder is open.

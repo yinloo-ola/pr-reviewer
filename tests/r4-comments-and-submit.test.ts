@@ -121,7 +121,11 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
 
     const commentingRangesWithNoPr = (uri: any) =>
       state.commentController.commentingRangeProvider.provideCommentingRanges({ uri, lineCount: 20 });
-    expect(commentingRangesWithNoPr({ scheme: 'file', fsPath })).toHaveLength(1);
+    const offlineRanges = commentingRangesWithNoPr({ scheme: 'file', fsPath });
+    expect(offlineRanges).toHaveLength(1);
+    expect(offlineRanges[0].start.line).toBe(0);
+    expect(offlineRanges[0].end.line).toBe(19);
+    expect(offlineRanges[0].end.character).toBeGreaterThan(0);
     expect(commentingRangesWithNoPr({ scheme: 'git', fsPath })).toEqual([]);
     expect(commentingRangesWithNoPr({ scheme: 'output', fsPath: 'extension-output-1' })).toEqual([]);
   });

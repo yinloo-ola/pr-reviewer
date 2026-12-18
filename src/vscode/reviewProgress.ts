@@ -68,7 +68,7 @@ export class ReviewProgress {
   private openRepoDocumentsByFile(): Map<string, vscode.TextDocument> {
     const documentsByFile = new Map<string, vscode.TextDocument>();
     for (const document of this.session.openDocuments()) {
-      const filePath = document.uri.scheme === 'file' ? this.session.fileKeyOf(document) : undefined;
+      const filePath = this.session.fileKeyOf(document);
       if (filePath) documentsByFile.set(filePath, document);
     }
     return documentsByFile;

@@ -2,6 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { MappedLineRange } from '../core/lineMap';
 import type { FileReviewSummary, LineRange, PrFileClassification, ReviewStatus } from '../core/types';
+import { rangesSignature } from './decorations';
 
 const ZERO_LINE_LABELS: Record<Exclude<PrFileClassification, 'diff'>, string> = {
   removed: 'deleted',
@@ -94,7 +95,7 @@ export class FileNode extends vscode.TreeItem {
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Open File Review Status',
-      arguments: [summary.filePath, summary.status, undefined, summary.classification],
+      arguments: [summary.filePath],
     };
   }
 }
@@ -120,7 +121,7 @@ class RangeNode extends vscode.TreeItem {
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Jump to Unreviewed Range',
-      arguments: [filePath, 'partial', prRange, 'diff'],
+      arguments: [filePath, prRange],
     };
   }
 }
@@ -235,7 +236,7 @@ function countFolderProgress(summaries: FileReviewSummary[]): Map<string, Folder
 }
 
 function formatDisplaySignature(summary: FileReviewSummary, mapped: readonly MappedLineRange[]): string {
-  const ranges = mapped.map(({ displayRange }) => `${displayRange.startLine}-${displayRange.endLine}`).join(',');
+  const ranges = rangesSignature(mapped.map(({ displayRange }) => displayRange));
   return `${summary.status}:${summary.reviewedLines}/${summary.totalLines}:${ranges}`;
 }
 

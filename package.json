@@ -252,7 +252,8 @@
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
     "package": "bun run build && bunx @vscode/vsce package --no-dependencies",
-    "test:host": "bun run build && bun build tests/host/suite.ts --outfile dist-test/suite.js --external vscode --format cjs --target node && bun tests/host/run.ts"
+    "test:host": "bun run build && bun build tests/host/suite.ts --outfile dist-test/suite.js --external vscode --format cjs --target node && bun tests/host/run.ts",
+    "test:rscode": "bun run build && bun build tests/host/suite.ts --outfile dist-test/suite.js --external vscode --format cjs --target node && bun tests/host/run.ts --rscode"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",

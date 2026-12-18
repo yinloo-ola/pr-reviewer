@@ -97,4 +97,22 @@ describe('b1: diff view base side', () => {
     await noLocalRepo.provideTextDocumentContent(buildPrBaseUri(pr, 'new.ts', { status: 'renamed' }) as any);
     expect(asked).toEqual(['old.ts@mb-sha']);
   });
+
+  test('transient merge-base lookup failure is not cached across subsequent opens', async () => {
+    let mergeBaseAttempts = 0;
+    const flakyClient = {
+      getMergeBase: async () => {
+        if (mergeBaseAttempts++ === 0) throw new Error('network timeout');
+        return 'recovered-mb';
+      },
+      getFileContentAtRef: async (_o: string, _r: string, _file: string, ref: string) => `content@${ref}`,
+    } as any;
+    const provider = new PrBaseContentProvider(flakyClient, () => undefined);
+    const firstUri = buildPrBaseUri(pr, 'a.ts', { status: 'modified' }) as any;
+    const secondUri = buildPrBaseUri(pr, 'new.ts', { status: 'renamed' }) as any;
+
+    expect(await provider.provideTextDocumentContent(firstUri)).toBe(`content@${pr.baseSha}`);
+    expect(await provider.provideTextDocumentContent(secondUri)).toBe('content@recovered-mb');
+    expect(mergeBaseAttempts).toBe(2);
+  });
 });

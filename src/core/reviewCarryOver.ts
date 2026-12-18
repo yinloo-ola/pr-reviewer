@@ -1,4 +1,5 @@
-import { linesToRanges } from './rangeMath';
+import { type DiffHunk, parseHunks } from './diff';
+import { mergeRanges } from './rangeMath';
 import type { LineRange, PendingComment, PrReviewState } from './types';
 
 export interface HeadChangeFile {
@@ -12,80 +13,86 @@ export interface HeadChangeFile {
 
 type ReviewMarks = Pick<PrReviewState, 'reviewedByFile' | 'wholeFileReviewed'> & { pendingComments?: PendingComment[] };
 
-type LineMapper = (oldLine: number) => number | undefined;
-
-interface Hunk {
+/** Maximal contiguous surviving old-line interval that shifts uniformly to new lines. */
+interface ShiftSegment {
   oldStart: number;
-  oldLen: number;
-  newStart: number;
-  body: string[];
-  newLen: number;
+  oldEnd: number;
+  delta: number;
 }
 
 interface HeadChanges {
   changeByOldPath: Map<string, HeadChangeFile>;
-  lineMapperFor: (oldPath: string, change: HeadChangeFile) => LineMapper | undefined;
+  segmentsFor: (oldPath: string, change: HeadChangeFile) => readonly ShiftSegment[] | undefined;
 }
 
-const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-
-function parseHunkHeader(line: string): Hunk | undefined {
-  const header = line.match(HUNK_HEADER);
-  if (!header) return undefined;
-  return {
-    oldStart: Number(header[1]),
-    oldLen: Number(header[2] ?? 1),
-    newStart: Number(header[3]),
-    newLen: Number(header[4] ?? 1),
-    body: [],
-  };
-}
-
-function parseHunks(patch: string): Hunk[] {
-  const hunks: Hunk[] = [];
-  for (const line of patch.split(/\r?\n/)) {
-    const hunk = parseHunkHeader(line);
-    if (hunk) hunks.push(hunk);
-    else hunks.at(-1)?.body.push(line);
+function pushSegment(segments: ShiftSegment[], oldStart: number, oldEnd: number, delta: number): void {
+  if (oldStart > oldEnd) return;
+  const last = segments.at(-1);
+  if (last && last.oldEnd + 1 === oldStart && last.delta === delta) {
+    last.oldEnd = oldEnd;
+    return;
   }
-  return hunks;
+  segments.push({ oldStart, oldEnd, delta });
 }
 
-const hunkContainsOldLine = (hunk: Hunk, oldLine: number) =>
-  hunk.oldLen > 0 && oldLine >= hunk.oldStart && oldLine < hunk.oldStart + hunk.oldLen;
-
-function hunkEndsBeforeOldLine(hunk: Hunk, oldLine: number): boolean {
-  if (hunk.oldLen > 0) return oldLine >= hunk.oldStart + hunk.oldLen;
-  return oldLine > hunk.oldStart;
-}
-
-function newLineInsideHunk(hunk: Hunk, oldLine: number): number | undefined {
-  let oldCursor = hunk.oldStart;
-  let newCursor = hunk.newStart;
+function appendContextSegments(segments: ShiftSegment[], hunk: DiffHunk): void {
+  let oldLine = hunk.oldStart;
+  let newLine = hunk.newStart;
   for (const bodyLine of hunk.body) {
     if (bodyLine.startsWith('+')) {
-      newCursor++;
+      newLine++;
     } else if (bodyLine.startsWith('-')) {
-      if (oldCursor === oldLine) return undefined;
-      oldCursor++;
+      oldLine++;
     } else if (bodyLine.startsWith(' ')) {
-      if (oldCursor === oldLine) return newCursor;
-      oldCursor++;
-      newCursor++;
+      pushSegment(segments, oldLine, oldLine, newLine - oldLine);
+      oldLine++;
+      newLine++;
     }
+  }
+}
+
+function buildShiftSegments(patch: string): ShiftSegment[] {
+  const segments: ShiftSegment[] = [];
+  let oldCursor = 1;
+  let shift = 0;
+  for (const hunk of parseHunks(patch)) {
+    if (hunk.oldLen === 0) {
+      pushSegment(segments, oldCursor, hunk.oldStart, shift);
+      shift += hunk.newLen;
+      oldCursor = hunk.oldStart + 1;
+      continue;
+    }
+    pushSegment(segments, oldCursor, hunk.oldStart - 1, shift);
+    appendContextSegments(segments, hunk);
+    shift += hunk.newLen - hunk.oldLen;
+    oldCursor = hunk.oldStart + hunk.oldLen;
+  }
+  pushSegment(segments, oldCursor, Number.POSITIVE_INFINITY, shift);
+  return segments;
+}
+
+function mapOldLine(segments: readonly ShiftSegment[], oldLine: number): number | undefined {
+  for (const seg of segments) {
+    if (oldLine < seg.oldStart) return undefined;
+    if (oldLine <= seg.oldEnd) return oldLine + seg.delta;
   }
   return undefined;
 }
 
-// Undefined when the old line was removed or rewritten.
-function mapOldLineToNew(hunks: readonly Hunk[], oldLine: number): number | undefined {
-  let shift = 0;
-  for (const hunk of hunks) {
-    if (hunkContainsOldLine(hunk, oldLine)) return newLineInsideHunk(hunk, oldLine);
-    if (!hunkEndsBeforeOldLine(hunk, oldLine)) break;
-    shift += hunk.newLen - hunk.oldLen;
+function mapReviewedRanges(segments: readonly ShiftSegment[], ranges: readonly LineRange[]): LineRange[] {
+  const mapped: LineRange[] = [];
+  let segIndex = 0;
+  for (const range of mergeRanges(ranges)) {
+    while (segIndex < segments.length && segments[segIndex]!.oldEnd < range.startLine) segIndex++;
+    for (let i = segIndex; i < segments.length && segments[i]!.oldStart <= range.endLine; i++) {
+      const seg = segments[i]!;
+      const startLine = Math.max(range.startLine, seg.oldStart) + seg.delta;
+      const endLine = Math.min(range.endLine, seg.oldEnd) + seg.delta;
+      if (startLine <= endLine) mapped.push({ startLine, endLine });
+    }
   }
-  return oldLine + shift;
+  // Adjacent surviving segments separated by a deleted line become contiguous in new-line space.
+  return mergeRanges(mapped);
 }
 
 const isPureRename = (change: HeadChangeFile) => change.status === 'renamed' && !change.patch && !change.changes;
@@ -94,19 +101,18 @@ const hasUsablePatch = (change: HeadChangeFile): change is HeadChangeFile & { pa
   change.status !== 'removed' && Boolean(change.patch);
 
 function indexHeadChanges(changes: readonly HeadChangeFile[]): HeadChanges {
-  const mapperByOldPath = new Map<string, LineMapper>();
-  const lineMapperFor = (oldPath: string, change: HeadChangeFile) => {
+  const segmentsByOldPath = new Map<string, readonly ShiftSegment[]>();
+  const segmentsFor = (oldPath: string, change: HeadChangeFile) => {
     if (!hasUsablePatch(change)) return undefined;
-    let mapper = mapperByOldPath.get(oldPath);
-    if (!mapper) {
-      const hunks = parseHunks(change.patch);
-      mapper = (oldLine) => mapOldLineToNew(hunks, oldLine);
-      mapperByOldPath.set(oldPath, mapper);
+    let segments = segmentsByOldPath.get(oldPath);
+    if (!segments) {
+      segments = buildShiftSegments(change.patch);
+      segmentsByOldPath.set(oldPath, segments);
     }
-    return mapper;
+    return segments;
   };
   const changeByOldPath = new Map(changes.map((change) => [change.previousPath ?? change.filePath, change]));
-  return { changeByOldPath, lineMapperFor };
+  return { changeByOldPath, segmentsFor };
 }
 
 // Comments are never dropped: one whose line changed stays put so submit validation flags it.
@@ -114,21 +120,10 @@ function carryComment(comment: PendingComment, headChanges: HeadChanges): Pendin
   const change = headChanges.changeByOldPath.get(comment.filePath);
   if (!change) return comment;
   if (isPureRename(change)) return { ...comment, filePath: change.filePath };
-  const line = headChanges.lineMapperFor(comment.filePath, change)?.(comment.line);
+  const segments = headChanges.segmentsFor(comment.filePath, change);
+  const line = segments ? mapOldLine(segments, comment.line) : undefined;
   if (line === undefined) return comment;
   return { ...comment, filePath: change.filePath, line };
-}
-
-// ponytail: walks every reviewed line once per head change (not a hot path); map whole segments if huge files hurt.
-function mapReviewedLines(ranges: readonly LineRange[], mapLine: LineMapper): number[] {
-  const keptLines: number[] = [];
-  for (const range of ranges) {
-    for (let line = range.startLine; line <= range.endLine; line++) {
-      const mapped = mapLine(line);
-      if (mapped !== undefined) keptLines.push(mapped);
-    }
-  }
-  return keptLines;
 }
 
 function carryReviewedRanges(
@@ -146,10 +141,10 @@ function carryReviewedRanges(
       carried[change.filePath] = ranges;
       continue;
     }
-    const mapLine = headChanges.lineMapperFor(filePath, change);
+    const segments = headChanges.segmentsFor(filePath, change);
     // Without a usable diff (deleted, binary, too large) the file loses its marks.
-    const keptLines = mapLine ? mapReviewedLines(ranges, mapLine) : [];
-    if (keptLines.length > 0) carried[change.filePath] = linesToRanges(keptLines);
+    const nextRanges = segments ? mapReviewedRanges(segments, ranges) : [];
+    if (nextRanges.length > 0) carried[change.filePath] = nextRanges;
   }
   return carried;
 }

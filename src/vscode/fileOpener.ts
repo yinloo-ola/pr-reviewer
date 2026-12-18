@@ -1,11 +1,12 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
-import type { LineRange, PrContext, PrFileClassification, ReviewStatus } from '../core/types';
+import type { LineRange, PrContext, ReviewStatus } from '../core/types';
 import { buildPrBaseUri, PR_BASE_SCHEME, PrBaseContentProvider } from './baseContentProvider';
 import type { DecorationManager } from './decorations';
 import type { ReviewProgress } from './reviewProgress';
-import { partialWorkspaceApi, type ReviewSession } from './reviewSession';
+import type { ReviewSession } from './reviewSession';
+import { partialWorkspaceApi } from './vscodeCompat';
 
 const DIFF_VIEW_SETTING = 'openInDiffView';
 
@@ -25,21 +26,19 @@ export class FileOpener implements vscode.Disposable {
     this.baseProvider = base?.provider;
   }
 
-  async openUnreviewed(
-    filePath: string,
-    status: ReviewStatus,
-    focusRange?: LineRange,
-    classification?: PrFileClassification | 'offline'
-  ): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
+  async openUnreviewed(filePath: string, focusRange?: LineRange): Promise<void> {
     const diffPr = this.prForDiffView();
-    if (classification === 'removed') return this.showDeletedFile(filePath, diffPr);
+    if (this.session.pr?.files.get(filePath)?.classification === 'removed') {
+      return this.showDeletedFile(filePath, diffPr);
+    }
     const baseUri = diffPr ? buildPrBaseUri(diffPr, filePath, { status: diffPr.files.get(filePath)?.status }) : undefined;
     if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
     const document = await this.openOrWarn(filePath);
     if (!document) return;
     await this.session.drift.sync(document);
-    const unreviewedRanges = this.progress.unreviewedRanges(filePath);
+    const summary = this.progress.summaryFor(filePath);
+    const status: ReviewStatus = summary?.status ?? 'unreviewed';
+    const unreviewedRanges = summary?.unreviewedRanges ?? [];
     const nothingToReview = status === 'reviewed' || unreviewedRanges.length === 0;
     this.showAmberHighlights(filePath, !nothingToReview);
     const jumpRange = this.editorRangeOf(filePath, focusRange ?? unreviewedRanges[0]);

@@ -37,37 +37,18 @@ export function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
   return merged;
 }
 
-function isRangeFullyCovered(existing: LineRange[], selection: LineRange): boolean {
-  return mergeRanges(existing).some(
+function isRangeFullyCovered(mergedExisting: readonly LineRange[], selection: LineRange): boolean {
+  return mergedExisting.some(
     (range) => selection.startLine >= range.startLine && selection.endLine <= range.endLine
   );
 }
 
-const rangesOverlap = (first: LineRange, second: LineRange) =>
-  first.endLine >= second.startLine && first.startLine <= second.endLine;
-
-function subtractRange(existing: LineRange[], target: LineRange): LineRange[] {
-  const remaining: LineRange[] = [];
-  for (const range of mergeRanges(existing)) {
-    if (!rangesOverlap(range, target)) {
-      remaining.push(range);
-      continue;
-    }
-    if (range.startLine < target.startLine) {
-      remaining.push({ startLine: range.startLine, endLine: target.startLine - 1 });
-    }
-    if (range.endLine > target.endLine) {
-      remaining.push({ startLine: target.endLine + 1, endLine: range.endLine });
-    }
-  }
-  return remaining;
-}
-
 export function toggleReviewedRange(existing: LineRange[], selection: LineRange): LineRange[] {
-  if (isRangeFullyCovered(existing, selection)) {
-    return subtractRange(existing, selection);
+  const merged = mergeRanges(existing);
+  if (isRangeFullyCovered(merged, selection)) {
+    return subtractSortedRanges(merged, [selection]);
   }
-  return mergeRanges([...existing, selection]);
+  return mergeRanges([...merged, selection]);
 }
 
 const ascending = (first: number, second: number) => first - second;
@@ -113,42 +94,13 @@ function reviewStatusOf(reviewedLines: number, totalLines: number): ReviewStatus
   return 'unreviewed';
 }
 
-function clampToFile(range: LineRange, totalLines: number): LineRange | undefined {
-  if (range.endLine < 1 || range.startLine > totalLines) return undefined;
-  return { startLine: Math.max(1, range.startLine), endLine: Math.min(totalLines, range.endLine) };
-}
-
-function contiguousProgress(mergedReviewed: readonly LineRange[], totalLines: number) {
-  let unreviewedRanges: LineRange[] = [{ startLine: 1, endLine: totalLines }];
-  let reviewedLines = 0;
-  for (const range of mergedReviewed) {
-    const clamped = clampToFile(range, totalLines);
-    if (!clamped) continue;
-    reviewedLines += rangeLength(clamped);
-    unreviewedRanges = subtractRange(unreviewedRanges, clamped);
-  }
-  return { unreviewedRanges, reviewedLines };
-}
-
 export function computeContiguousFileSummary(
   filePath: string,
   reviewedRanges: readonly LineRange[],
   totalLines: number
 ): FileReviewSummary {
-  const mergedReviewed = mergeRanges(reviewedRanges);
-  const fileIsEmpty = totalLines <= 0;
-  const { unreviewedRanges, reviewedLines } = fileIsEmpty
-    ? { unreviewedRanges: [], reviewedLines: 0 }
-    : contiguousProgress(mergedReviewed, totalLines);
-  return {
-    filePath,
-    status: reviewStatusOf(reviewedLines, totalLines),
-    reviewedRanges: mergedReviewed,
-    unreviewedRanges,
-    totalLines: fileIsEmpty ? 0 : totalLines,
-    reviewedLines,
-    classification: 'offline',
-  };
+  const targetRanges = totalLines > 0 ? [{ startLine: 1, endLine: totalLines }] : [];
+  return summarizeTargetRanges(filePath, reviewedRanges, targetRanges, 'offline');
 }
 
 // Cached by Set identity: a loaded PR's line sets never change, so hot paths never re-walk lines.
@@ -209,18 +161,12 @@ function summaryWithoutTargetLines(
   };
 }
 
-export function computeFileSummary(
+function summarizeTargetRanges(
   filePath: string,
   reviewedRanges: readonly LineRange[],
-  targetLinesOneBased: TargetLines,
-  options: { classification?: PrFileClassification | 'offline'; wholeFileReviewed?: boolean } = {}
+  targetRanges: readonly LineRange[],
+  classification: PrFileClassification | 'offline'
 ): FileReviewSummary {
-  const classification = options.classification ?? 'diff';
-  const targetRanges = targetRangesOf(targetLinesOneBased);
-  if (targetRanges.length === 0 && classification !== 'offline') {
-    return summaryWithoutTargetLines(filePath, classification, Boolean(options.wholeFileReviewed));
-  }
-
   const mergedReviewed = mergeRanges(reviewedRanges);
   const unreviewedRanges = subtractSortedRanges(targetRanges, mergedReviewed);
   const totalLines = totalLineCount(targetRanges);
@@ -234,4 +180,18 @@ export function computeFileSummary(
     reviewedLines,
     classification,
   };
+}
+
+export function computeFileSummary(
+  filePath: string,
+  reviewedRanges: readonly LineRange[],
+  targetLinesOneBased: TargetLines,
+  options: { classification?: PrFileClassification | 'offline'; wholeFileReviewed?: boolean } = {}
+): FileReviewSummary {
+  const classification = options.classification ?? 'diff';
+  const targetRanges = targetRangesOf(targetLinesOneBased);
+  if (targetRanges.length === 0 && classification !== 'offline') {
+    return summaryWithoutTargetLines(filePath, classification, Boolean(options.wholeFileReviewed));
+  }
+  return summarizeTargetRanges(filePath, reviewedRanges, targetRanges, classification);
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { computeFileSummary } from '../src/core/rangeMath';
@@ -53,11 +53,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     expect(childRanges[0].id).toBe('range:src/open.ts:3-4');
     expect(childRanges[0].label).toBe('Lines 3–4');
     const onlyThisRange = { startLine: 3, endLine: 4 };
-    expect(childRanges[0].command.arguments).toEqual(['src/open.ts', 'partial', onlyThisRange, 'diff']);
-
-    await state.commands.get('prReview.openUnreviewed')?.('gone.ts', 'unreviewed', undefined, 'removed');
-    expect(state.openDocuments.size).toBe(1);
-    expect(state.infoMessages.some((m) => m.includes('gone.ts') && m.includes('deleted'))).toBe(true);
+    expect(childRanges[0].command.arguments).toEqual(['src/open.ts', onlyThisRange]);
 
     const reviewedByFile = () => workspaceStore.get('prReview.state.v1')['local:HEAD'].reviewedByFile;
     await state.commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
@@ -146,7 +142,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       expect(refreshCount).toBe(0);
       expect(setDecCalls).toBe(0);
 
-      await state.commands.get('prReview.openUnreviewed')?.('a.ts', 'unreviewed', undefined, 'diff');
+      await state.commands.get('prReview.openUnreviewed')?.('a.ts');
       expect(state.diffCalls.length).toBe(1);
       expect(state.diffCalls[0]!.left.scheme).toBe('pr-review-base');
       expect(state.diffCalls[0]!.right.fsPath).toBe(aPath);
@@ -164,5 +160,158 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       else process.env.GITHUB_TOKEN = origToken;
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+
+  test('background revalidation does not overwrite a PR manually selected on the same branch', async () => {
+    const repo = realpathSync(mkdtempSync(path.join(tmpdir(), 'tree-revalidate-race-')));
+    const origFetch = globalThis.fetch;
+    const origToken = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = 'test-token';
+      writeFileSync(path.join(repo, 'a.ts'), 'export const a = 1;\n');
+      const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+      git(['init', '-b', 'main']);
+      git(['config', 'user.email', 't@example.com']);
+      git(['config', 'user.name', 'Test']);
+      git(['remote', 'add', 'origin', 'https://github.com/acme/widget.git']);
+      git(['add', '.']);
+      git(['commit', '-m', 'init']);
+      git(['checkout', '-b', 'feat/race']);
+      const sha = git(['rev-parse', 'HEAD']);
+
+      let signalRevalidateStarted!: () => void;
+      const revalidateStarted = new Promise<void>((resolve) => {
+        signalRevalidateStarted = resolve;
+      });
+      let releaseRevalidate!: () => void;
+      const revalidateGate = new Promise<void>((resolve) => {
+        releaseRevalidate = resolve;
+      });
+      const pr7Payload = { number: 7, title: 'PR 7', head: { ref: 'feat/race', sha }, base: { ref: 'main' } };
+      const pr99Payload = { number: 99, title: 'PR 99', head: { ref: 'feat/other', sha }, base: { ref: 'main' } };
+
+      globalThis.fetch = (async (input: any) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url.includes('/pulls?') && url.includes('head=')) {
+          signalRevalidateStarted();
+          await revalidateGate;
+          return new Response(JSON.stringify([pr7Payload]), { status: 200 });
+        }
+        if (url.includes('/pulls?')) {
+          return new Response(JSON.stringify([pr7Payload, pr99Payload]), { status: 200 });
+        }
+        if (url.includes('/pulls/7/files')) {
+          return new Response(
+            JSON.stringify([{ filename: 'a.ts', status: 'modified', patch: '@@ -1,1 +1,1 @@\n-old\n+export const a = 1;' }]),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/pulls/99/files')) {
+          return new Response(
+            JSON.stringify([
+              { filename: 'b.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+export const b = 2;' },
+              { filename: 'gone.ts', status: 'removed' },
+            ]),
+            { status: 200 }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const { vscodeMock, context, state } = createForkVscodeMock(repo, {
+        initialWorkspaceState: {
+          'prReview.prCache.v2': {
+            [`${repo}:feat/race`]: {
+              pullNumber: 7,
+              title: 'PR 7',
+              headRef: 'feat/race',
+              headSha: sha,
+              baseRef: 'main',
+              owner: 'acme',
+              repo: 'widget',
+              files: [
+                {
+                  filePath: 'a.ts',
+                  status: 'modified',
+                  classification: 'diff',
+                  changedLines: [1],
+                  commentableLines: [1],
+                },
+              ],
+            },
+          },
+        },
+      });
+      loadBundledExtension(vscodeMock).activate(context);
+
+      const provider = state.treeProviders.get('prReview.reviewTree');
+      await provider.getChildren();
+      await revalidateStarted;
+
+      state.quickPickQueue.push((items) => items.find((item) => item.pr?.pullNumber === 99));
+      await vscodeMock.commands.executeCommand('prReview.selectPr');
+
+      releaseRevalidate();
+      await new Promise((r) => setTimeout(r, 30));
+
+      await vscodeMock.commands.executeCommand('prReview.openPrOnGitHub');
+      expect(state.openedExternalUrls).toEqual(['https://github.com/acme/widget/pull/99']);
+
+      await vscodeMock.commands.executeCommand('prReview.openUnreviewed', 'gone.ts');
+      expect(state.openDocuments.size).toBe(0);
+      expect(state.infoMessages.some((m) => m.includes('gone.ts') && m.includes('deleted'))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = origToken;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  test('completing a file clears amber across split panes without redundant redraws and ignores GroupNode targets', async () => {
+    const filePath = '/tmp/repo/src/open.ts';
+    const { vscodeMock, context, state, makeEditor } = createForkVscodeMock('/tmp/repo', {
+      preopenedDocs: [{ fsPath: filePath, text: 'a\nb\n' }],
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'local:HEAD': {
+            reviewedByFile: {},
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    });
+    const doc = state.openDocuments.get(filePath);
+    const pane1 = makeEditor(doc);
+    const pane2 = makeEditor(doc);
+    state.activeTextEditor = pane1;
+    state.visibleTextEditors.push(pane1, pane2);
+    loadBundledExtension(vscodeMock).activate(context);
+
+    await vscodeMock.commands.executeCommand('prReview.openUnreviewed', 'src/open.ts');
+    const amberType = state.createdDecorationTypes.find(
+      (t: any) => t.options?.overviewRulerColor?.id === 'prReview.unreviewedForeground'
+    );
+    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(2);
+    expect(state.decorationsByEditor.get(pane2)?.get(amberType)?.length).toBe(2);
+
+    const provider = state.treeProviders.get('prReview.reviewTree');
+    const [groupNode] = await provider.getChildren();
+    await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', groupNode);
+    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(2);
+
+    await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', 'src/open.ts');
+    expect(state.decorationsByEditor.get(pane1)?.get(amberType)).toEqual([]);
+    expect(state.decorationsByEditor.get(pane2)?.get(amberType)).toEqual([]);
+
+    let redraws = 0;
+    const origSet = pane1.setDecorations;
+    pane1.setDecorations = (type: any, ranges: any[]) => {
+      redraws++;
+      origSet.call(pane1, type, ranges);
+    };
+    for (const listener of state.onDidChangeVisibleEditorsListeners) await listener([pane1, pane2]);
+    expect(redraws).toBe(0);
   });
 });

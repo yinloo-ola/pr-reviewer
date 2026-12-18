@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import type { LineRange } from '../core/types';
+import { endOfLineRange, getAllOpenEditors, isDocumentClosed, wholeLinesRange } from './vscodeCompat';
 
 const UNREVIEWED_LABEL_TEXT = '  ← unreviewed';
 
@@ -9,14 +10,6 @@ interface EditorDecorationProvider {
   toEditorRanges(filePath: string, prRanges: readonly LineRange[]): readonly LineRange[];
 }
 
-export function isDocumentClosed(document: vscode.TextDocument): boolean {
-  return (document as { isClosed?: boolean }).isClosed === true;
-}
-
-function zeroWidthRangeAtLine(oneBasedLine: number): vscode.Range {
-  return new vscode.Range(oneBasedLine - 1, 0, oneBasedLine - 1, 0);
-}
-
 // End at a non-zero column on each line so hosts that coalesce adjacent whole-line ranges and
 // treat column-0 ends as exclusive (RSCode) never drop the last line.
 function oneRangePerLine(document: vscode.TextDocument, ranges: readonly LineRange[]): vscode.Range[] {
@@ -24,22 +17,10 @@ function oneRangePerLine(document: vscode.TextDocument, ranges: readonly LineRan
   for (const range of ranges) {
     for (let line = range.startLine; line <= range.endLine; line++) {
       const lineIndex = line - 1;
-      const lineLength =
-        typeof document.lineAt === 'function' && lineIndex >= 0 && lineIndex < document.lineCount
-          ? document.lineAt(lineIndex).text.length
-          : 0;
-      perLineRanges.push(new vscode.Range(lineIndex, 0, lineIndex, Math.max(1, lineLength)));
+      perLineRanges.push(wholeLinesRange(document, lineIndex, lineIndex));
     }
   }
   return perLineRanges;
-}
-
-export function getAllOpenEditors(): vscode.TextEditor[] {
-  const editors = new Set<vscode.TextEditor>(vscode.window.visibleTextEditors);
-  if (vscode.window.activeTextEditor) {
-    editors.add(vscode.window.activeTextEditor);
-  }
-  return Array.from(editors);
 }
 
 function createReviewedDecoration(): vscode.TextEditorDecorationType {
@@ -81,7 +62,7 @@ interface EditorDrawState {
   labelSig?: string;
 }
 
-function rangesSignature(ranges: readonly LineRange[]): string {
+export function rangesSignature(ranges: readonly LineRange[]): string {
   if (ranges.length === 0) return '';
   let sig = '';
   for (let i = 0; i < ranges.length; i++) {
@@ -125,6 +106,7 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   refreshFile(filePath: string): void {
+    this.pruneCompletedAmber([filePath]);
     this.invalidateFile(filePath);
     for (const editor of getAllOpenEditors()) {
       if (this.resolveFileKey(editor.document) === filePath) {
@@ -134,7 +116,10 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   refreshAllVisible(invalidate = false): void {
-    if (invalidate) this.globalRevision++;
+    if (invalidate) {
+      this.pruneCompletedAmber(this.filesWithAmberEnabled);
+      this.globalRevision++;
+    }
     for (const editor of getAllOpenEditors()) {
       this.refreshEditor(editor, invalidate);
     }
@@ -144,6 +129,14 @@ export class DecorationManager implements vscode.Disposable {
     this.reviewedDecoration.dispose();
     this.unreviewedDecoration.dispose();
     this.unreviewedLabelDecoration.dispose();
+  }
+
+  private pruneCompletedAmber(filePaths: Iterable<string>): void {
+    for (const filePath of [...filePaths]) {
+      if (this.filesWithAmberEnabled.has(filePath) && this.provider.getUnreviewedRanges(filePath).length === 0) {
+        this.filesWithAmberEnabled.delete(filePath);
+      }
+    }
   }
 
   private invalidateFile(filePath: string): void {
@@ -184,11 +177,7 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   private drawUnreviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
-    const prUnreviewed = this.provider.getUnreviewedRanges(fileKey);
-    if (prUnreviewed.length === 0) {
-      this.filesWithAmberEnabled.delete(fileKey);
-    }
-    const unreviewed = this.provider.toEditorRanges(fileKey, prUnreviewed);
+    const unreviewed = this.provider.toEditorRanges(fileKey, this.provider.getUnreviewedRanges(fileKey));
     const unreviewedSig = rangesSignature(unreviewed);
     if (cache.unreviewedSig !== unreviewedSig) {
       cache.unreviewedSig = unreviewedSig;
@@ -197,13 +186,13 @@ export class DecorationManager implements vscode.Disposable {
     const labelSig = this.showUnreviewedLabel ? unreviewedSig : '';
     if (cache.labelSig !== labelSig) {
       cache.labelSig = labelSig;
-      editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(unreviewed));
+      editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(editor.document, unreviewed));
     }
   }
 
-  private labelRangesAtEndOf(unreviewed: readonly LineRange[]): vscode.Range[] {
+  private labelRangesAtEndOf(document: vscode.TextDocument, unreviewed: readonly LineRange[]): vscode.Range[] {
     if (!this.showUnreviewedLabel) return [];
-    return unreviewed.map((range) => zeroWidthRangeAtLine(range.endLine));
+    return unreviewed.map((range) => endOfLineRange(document, range.endLine - 1));
   }
 
   private clearUnreviewed(editor: vscode.TextEditor, cache: EditorDrawState): void {

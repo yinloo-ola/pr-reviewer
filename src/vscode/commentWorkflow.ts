@@ -2,11 +2,10 @@ import { randomUUID } from 'node:crypto';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import { GitHubApiError, findCommentsOutsideDiff } from '../core/githubClient';
-import { carryOverComments } from '../core/reviewCarryOver';
 import { prReviewKey } from '../core/reviewStore';
 import type { PendingComment, PrContext, ReviewEvent } from '../core/types';
 import { CommentHost, truncatePreview } from './commentHost';
-import type { HeadChanges, PrLoader } from './prLoader';
+import type { PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
 
 interface Verdict {
@@ -23,8 +22,6 @@ const VERDICT_CHOICES: Array<{ label: string; value: ReviewEvent }> = [
 
 export class CommentWorkflow implements vscode.Disposable {
   readonly host: CommentHost;
-  // GitHub's existing comments are not loaded, so comments posted this session are shown from here.
-  private readonly postedThisSession = new Map<string, PendingComment[]>();
 
   constructor(
     private readonly session: ReviewSession,
@@ -35,8 +32,8 @@ export class CommentWorkflow implements vscode.Disposable {
       resolveRepoRoot: () => session.rootOrWorkspace(),
       getActivePr: () => session.pr,
       prToEditorLines: session.drift,
-      getPendingComments: () => this.shownComments(),
-      onDeleteComment: (commentId) => session.store.removePendingComment(session.reviewKey(), commentId),
+      getPendingComments: () => session.shownComments(),
+      onDeleteComment: (commentId, reviewKey) => session.store.removePendingComment(reviewKey, commentId),
     });
   }
 
@@ -46,12 +43,10 @@ export class CommentWorkflow implements vscode.Disposable {
   }
 
   async deleteFromThread(threadComment: unknown): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     await this.host.deleteFromNativeComment(threadComment);
   }
 
   async manage(): Promise<void> {
-    await this.session.switchToActiveEditorRepo();
     const reviewKey = this.session.reviewKey();
     const comments = this.session.store.getStateView(reviewKey).pendingComments;
     if (comments.length === 0) {
@@ -73,25 +68,12 @@ export class CommentWorkflow implements vscode.Disposable {
     }
   }
 
-  moveWithHead(reviewKey: string, changes: HeadChanges): void {
-    const posted = this.postedThisSession.get(reviewKey);
-    if (posted) this.postedThisSession.set(reviewKey, carryOverComments(posted, changes.files));
-  }
-
   dispose(): void {
     this.host.dispose();
   }
 
-  private shownComments(): PendingComment[] {
-    const reviewKey = this.session.reviewKey();
-    const pending = this.session.store.getPendingComments(reviewKey);
-    return [...pending, ...(this.postedThisSession.get(reviewKey) ?? [])];
-  }
-
   private async addReply(reply: vscode.CommentReply): Promise<void> {
-    await this.session.repo.switchTo(reply.thread.uri.fsPath);
-    await this.loader.ensureDetected({ allowInteractiveAuth: true });
-    const filePath = this.session.fileKeyOf(reply.thread.uri);
+    const filePath = await this.loader.prepareFileAction(reply.thread.uri);
     const body = reply.text.trim();
     if (!filePath || !body) return;
     const editorLine = reply.thread.range ? reply.thread.range.start.line + 1 : 1;
@@ -107,9 +89,7 @@ export class CommentWorkflow implements vscode.Disposable {
   private async addAtCursor(): Promise<void> {
     const editor = vscode.window.activeTextEditor;
     if (!editor) return;
-    await this.session.repo.switchTo(editor.document.uri.fsPath);
-    await this.loader.ensureDetected({ allowInteractiveAuth: true });
-    const filePath = this.session.fileKeyOf(editor.document);
+    const filePath = await this.loader.prepareFileAction(editor.document);
     if (!filePath) return;
     const prLine = await this.commentablePrLine(filePath, editor.selection.active.line + 1, editor.document);
     if (!prLine) return;
@@ -165,8 +145,7 @@ export class CommentWorkflow implements vscode.Disposable {
   private async postNow(pr: PrContext, reviewKey: string, comment: PendingComment): Promise<boolean> {
     try {
       const url = await this.session.github.postReviewComment(pr, comment);
-      const posted = this.postedThisSession.get(reviewKey) ?? [];
-      this.postedThisSession.set(reviewKey, [...posted, { ...comment, url }]);
+      this.session.recordPostedComment(reviewKey, { ...comment, url });
       this.host.syncAll();
       offerToOpenOnGitHub(pr, url);
       return true;

@@ -4,6 +4,7 @@ import { createSerialQueue } from './serialQueue';
 import type { LineRange, PendingComment, PrReviewState } from './types';
 
 const STATE_KEY = 'prReview.state.v1';
+const DEFAULT_MAX_ENTRIES = 50;
 
 export interface StateStorageLike {
   get<T>(key: string, defaultValue: T): T;
@@ -74,10 +75,29 @@ function setFileRanges(state: PrReviewState, filePath: string, ranges: LineRange
   state.reviewedByFile[filePath] = ranges;
 }
 
+function insertAsNewest(statesByKey: Record<string, PrReviewState>, key: string, state: PrReviewState): void {
+  delete statesByKey[key];
+  statesByKey[key] = state;
+}
+
+function dropOldestCommentFreeBeyond(statesByKey: Record<string, PrReviewState>, maxEntries: number): void {
+  const keys = Object.keys(statesByKey);
+  let excess = keys.length - maxEntries;
+  for (const key of keys) {
+    if (excess <= 0) break;
+    if (hasPendingComments(statesByKey[key]!)) continue;
+    delete statesByKey[key];
+    excess--;
+  }
+}
+
 export class ReviewStore {
   private readonly enqueue = createSerialQueue();
 
-  constructor(private readonly storage: StateStorageLike) {}
+  constructor(
+    private readonly storage: StateStorageLike,
+    private readonly maxEntries = DEFAULT_MAX_ENTRIES
+  ) {}
 
   private readAll(): Record<string, PrReviewState> {
     return this.storage.get<Record<string, PrReviewState>>(STATE_KEY, {});
@@ -109,7 +129,8 @@ export class ReviewStore {
       const statesByKey = { ...this.readAll() };
       const state = copyOrCreateState(statesByKey[key]);
       const result = mutator(state);
-      statesByKey[key] = state;
+      insertAsNewest(statesByKey, key, state);
+      dropOldestCommentFreeBeyond(statesByKey, this.maxEntries);
       await this.writeAll(statesByKey);
       return result;
     });

@@ -129,6 +129,17 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     const full = computeContiguousFileSummary('src/big.ts', [{ startLine: 1, endLine: 10 }], 10);
     expect(full.status).toBe('reviewed');
     expect(full.unreviewedRanges).toEqual([]);
+
+    const clamped = computeContiguousFileSummary('src/big.ts', [{ startLine: 0, endLine: 12 }], 10);
+    expect(clamped.status).toBe('reviewed');
+    expect(clamped.reviewedLines).toBe(10);
+    expect(clamped.unreviewedRanges).toEqual([]);
+
+    const empty = computeContiguousFileSummary('src/empty.ts', [{ startLine: 1, endLine: 2 }], 0);
+    expect(empty.status).toBe('unreviewed');
+    expect(empty.totalLines).toBe(0);
+    expect(empty.reviewedLines).toBe(0);
+    expect(empty.unreviewedRanges).toEqual([]);
   });
 
   test('S2: a PR file\'s line set is turned into ranges once, however often it is read', () => {
@@ -195,6 +206,17 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     const insertAtTop = [{ filePath: 'a.ts', status: 'modified', patch: '@@ -1,1 +1,2 @@\n+new\n one' }];
     await store.syncPrHead('k', 'sha2', { fromSha: 'sha1', files: insertAtTop });
     expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
+  });
+
+  test('bounds stored entries while never evicting keys with pending comments', async () => {
+    const store = new ReviewStore(createMemoryStorage(), 2);
+    await store.addPendingComment('with-comment', { id: 'c1', filePath: 'a.ts', line: 1, body: 'keep' });
+    await store.toggleFileRange('old-clean', 'a.ts', { startLine: 1, endLine: 1 });
+    await store.toggleFileRange('new-clean', 'a.ts', { startLine: 1, endLine: 1 });
+
+    expect(store.getPendingComments('with-comment')).toHaveLength(1);
+    expect(store.getReviewedRanges('old-clean', 'a.ts')).toEqual([]);
+    expect(store.getReviewedRanges('new-clean', 'a.ts')).toEqual([{ startLine: 1, endLine: 1 }]);
   });
 });
 

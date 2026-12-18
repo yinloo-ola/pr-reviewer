@@ -1,15 +1,16 @@
 import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import type { FileReviewSummary, LineRange, PrFileClassification, ReviewStatus } from '../core/types';
+import type { FileReviewSummary, LineRange } from '../core/types';
 import { CommentWorkflow } from './commentWorkflow';
-import { DecorationManager, getAllOpenEditors } from './decorations';
+import { DecorationManager } from './decorations';
 import { FileOpener } from './fileOpener';
 import { PrLoader } from './prLoader';
 import { ReviewMarking, type ReviewTarget } from './reviewMarking';
 import { ReviewProgress } from './reviewProgress';
-import { partialWorkspaceApi, ReviewSession, type ReviewUi } from './reviewSession';
+import { ReviewSession, type ReviewUi } from './reviewSession';
 import { ReviewTreeProvider } from './reviewTree';
+import { getAllOpenEditors, isFileScheme, partialWorkspaceApi } from './vscodeCompat';
 
 export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   readonly treeProvider: ReviewTreeProvider;
@@ -25,7 +26,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
 
   constructor(context: vscode.ExtensionContext) {
     this.session = new ReviewSession(context, (filePath) => this.redrawMovedLines(filePath));
-    this.loader = new PrLoader(this.session, this, (reviewKey, changes) => this.comments.moveWithHead(reviewKey, changes));
+    this.loader = new PrLoader(this.session, this);
     // Tree loads run unprompted at startup; only user commands may ask for a token.
     this.progress = new ReviewProgress(this.session, () => this.loader.ensureDetected({ allowInteractiveAuth: false }));
     this.decorations = this.createDecorations();
@@ -53,26 +54,34 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   }
 
   registerCommands(): vscode.Disposable[] {
-    const register = (command: string, handler: (...args: any[]) => unknown) =>
-      vscode.commands.registerCommand(command, handler);
+    const register = <TArgs extends unknown[]>(command: string, handler: (...args: TArgs) => unknown) =>
+      vscode.commands.registerCommand(command, handler as (...args: unknown[]) => unknown);
+    const registerInActiveRepo = <TArgs extends unknown[]>(
+      command: string,
+      handler: (...args: TArgs) => unknown
+    ) =>
+      register(command, async (...args: TArgs) => {
+        await this.session.switchToActiveEditorRepo();
+        return handler(...args);
+      });
     return [
-      register('prReview.selectPr', () => this.loader.select()),
+      registerInActiveRepo('prReview.selectPr', () => this.loader.select()),
       register('prReview.markReviewed', () => this.marking.markSelection()),
-      register('prReview.resetPrState', () => this.marking.reset()),
+      registerInActiveRepo('prReview.resetPrState', () => this.marking.reset()),
       register('prReview.addComment', (reply?: vscode.CommentReply) => this.comments.add(reply)),
-      register('prReview.deleteThreadComment', (threadComment: unknown) => this.comments.deleteFromThread(threadComment)),
-      register('prReview.managePendingComments', () => this.comments.manage()),
-      register('prReview.submitReview', () => this.comments.submitReview()),
-      register('prReview.refreshTree', () => this.loader.refresh()),
-      register(
-        'prReview.openUnreviewed',
-        (filePath: string, status: ReviewStatus, focusRange?: LineRange, kind?: PrFileClassification | 'offline') =>
-          this.opener.openUnreviewed(filePath, status, focusRange, kind)
+      registerInActiveRepo('prReview.deleteThreadComment', (threadComment: unknown) =>
+        this.comments.deleteFromThread(threadComment)
       ),
-      register('prReview.toggleFileReviewed', (clicked?: ReviewTarget, selected?: ReviewTarget[]) =>
+      registerInActiveRepo('prReview.managePendingComments', () => this.comments.manage()),
+      registerInActiveRepo('prReview.submitReview', () => this.comments.submitReview()),
+      registerInActiveRepo('prReview.refreshTree', () => this.loader.refresh()),
+      registerInActiveRepo('prReview.openUnreviewed', (filePath: string, focusRange?: LineRange) =>
+        this.opener.openUnreviewed(filePath, focusRange)
+      ),
+      registerInActiveRepo('prReview.toggleFileReviewed', (clicked?: ReviewTarget, selected?: ReviewTarget[]) =>
         this.marking.toggleFiles(clicked, selected)
       ),
-      register('prReview.openPrOnGitHub', () => this.loader.openOnGitHub()),
+      registerInActiveRepo('prReview.openPrOnGitHub', () => this.loader.openOnGitHub()),
       register('prReview.toggleDiffView', () => this.opener.toggleDiffView()),
     ];
   }
@@ -174,7 +183,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const workspaceApi = partialWorkspaceApi();
     if (typeof workspaceApi.onDidChangeTextDocument === 'function') {
       const listener = workspaceApi.onDidChangeTextDocument((event) => {
-        if (event.document.uri?.scheme && event.document.uri.scheme !== 'file') return;
+        if (!isFileScheme(event.document.uri)) return;
         this.session.drift.track(event.document);
       });
       this.disposables.push(listener);
@@ -187,7 +196,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
 
   private followActiveEditor(editor: vscode.TextEditor | undefined): void {
     const uri = editor?.document.uri;
-    if (uri?.scheme !== 'file' || !uri.fsPath || this.session.repo.isInActiveRepo(uri.fsPath)) return;
+    if (!isFileScheme(uri) || !uri?.fsPath || this.session.repo.isInActiveRepo(uri.fsPath)) return;
     const previousRoot = this.session.repo.root;
     void this.session.repo.switchTo(uri.fsPath).then((newRoot) => {
       this.refreshEditors();
