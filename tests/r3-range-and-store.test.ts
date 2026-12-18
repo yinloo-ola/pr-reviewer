@@ -98,4 +98,28 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
       { startLine: 6, endLine: 6 },
     ]);
   });
+
+  test('serializes concurrent mutations and supports markRangesReviewed / clearFileReviewed', async () => {
+    const store = new ReviewStore(createMemoryStorage());
+    const key = prReviewKey({ owner: 'acme', repo: 'widget', pullNumber: 99 });
+
+    await Promise.all([
+      store.markRangesReviewed(key, 'src/a.ts', [
+        { startLine: 1, endLine: 2 },
+        { startLine: 10, endLine: 11 },
+      ]),
+      store.addPendingComment(key, { id: 'c1', filePath: 'src/a.ts', line: 1, body: 'first' }),
+      store.addPendingComment(key, { id: 'c2', filePath: 'src/a.ts', line: 10, body: 'second' }),
+    ]);
+
+    const state = store.getState(key);
+    expect(state.reviewedByFile['src/a.ts']).toEqual([
+      { startLine: 1, endLine: 2 },
+      { startLine: 10, endLine: 11 },
+    ]);
+    expect(state.pendingComments.map((c) => c.id)).toEqual(['c1', 'c2']);
+
+    await store.clearFileReviewed(key, 'src/a.ts');
+    expect(store.getState(key).reviewedByFile['src/a.ts']).toBeUndefined();
+  });
 });

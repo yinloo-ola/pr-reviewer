@@ -38,6 +38,11 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
 
     const views = pkg.contributes?.views?.['prReview'] ?? [];
     expect(views.some((v: any) => v.id === 'prReview.reviewTree')).toBe(true);
+    expect(
+      (pkg.contributes?.menus?.['comments/commentThread/context'] ?? []).some(
+        (m: any) => m.command === 'prReview.addComment'
+      )
+    ).toBe(true);
   });
 
   test('TypeScript type-checks and Bun builds dist/extension.js for Node CJS', () => {

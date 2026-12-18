@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { PendingComment, PrContext } from '../core/types';
+import { getAllOpenEditors } from './decorations';
 
 export interface CommentHostCallbacks {
   resolveFileKey: (docOrUri: vscode.TextDocument | vscode.Uri) => string | undefined;
@@ -68,7 +69,7 @@ export class CommentHost implements vscode.Disposable {
   }
 
   async deleteFromNativeComment(arg: unknown): Promise<void> {
-    const candidate = arg as { comment?: NativePendingComment; thread?: vscode.CommentThread } | NativePendingComment | undefined;
+    const candidate = arg as { comment?: NativePendingComment } | NativePendingComment | undefined;
     const commentObj = (candidate && 'comment' in candidate ? candidate.comment : candidate) as
       | NativePendingComment
       | undefined;
@@ -129,10 +130,7 @@ export class CommentHost implements vscode.Disposable {
   }
 
   private syncFallbackDecorations(comments: PendingComment[]): void {
-    const editors = new Set<vscode.TextEditor>(vscode.window.visibleTextEditors);
-    if (vscode.window.activeTextEditor) editors.add(vscode.window.activeTextEditor);
-
-    for (const editor of editors) {
+    for (const editor of getAllOpenEditors()) {
       const fileKey = this.callbacks.resolveFileKey(editor.document);
       if (!fileKey) continue;
 

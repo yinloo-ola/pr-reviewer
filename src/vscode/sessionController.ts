@@ -1,0 +1,601 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import { toPosixPath } from '../core/diff';
+import { getLocalBranch, getRepoContext, normalizeRepoRelativePath, resolveRepoRoot } from '../core/gitCli';
+import { GitHubApiError, GitHubClient, validateCommentsAgainstPr } from '../core/githubClient';
+import { computeFileSummary, normalizeSelectionToOneBased } from '../core/rangeMath';
+import { localReviewKey, prReviewKey, ReviewStore } from '../core/reviewStore';
+import type {
+  FileReviewSummary,
+  LineRange,
+  PendingComment,
+  PrContext,
+  PrFileClassification,
+  ReviewEvent,
+  ReviewStatus,
+} from '../core/types';
+import { CommentHost } from './commentHost';
+import { DecorationManager } from './decorations';
+import { detectPrSession, resolveActiveWorkspacePath, selectPrInteractively } from './prSession';
+import { FileNode, ReviewTreeProvider } from './reviewTree';
+import { createVscodeTokenResolver } from './tokenResolver';
+
+function resolveDirectoryForTarget(targetPath: string): string {
+  try {
+    return statSync(targetPath).isDirectory() ? targetPath : path.dirname(targetPath);
+  } catch {
+    return path.dirname(targetPath);
+  }
+}
+
+function buildOfflineLines(lineCount: number): number[] {
+  return Array.from({ length: lineCount }, (_, i) => i + 1);
+}
+
+/** Coordinates PR state, decorations, inline comments, and sidebar tree across VS Code host events. */
+export class ReviewSessionController implements vscode.Disposable {
+  private readonly store: ReviewStore;
+  private readonly githubClient: GitHubClient;
+  private readonly decorations: DecorationManager;
+  private readonly commentHost: CommentHost;
+  readonly treeProvider: ReviewTreeProvider;
+
+  private activePr: PrContext | undefined;
+  private activeRepoRoot: string | undefined;
+  private activeBranch = 'HEAD';
+  private readonly repoRootByDir = new Map<string, string>();
+  private readonly disposables: vscode.Disposable[] = [];
+
+  constructor(context: vscode.ExtensionContext) {
+    this.store = new ReviewStore(context.workspaceState);
+    const tokenResolver = createVscodeTokenResolver(vscode, context);
+    this.githubClient = new GitHubClient({
+      getToken: () => tokenResolver.getToken(),
+      onUnauthorized: () => tokenResolver.handleUnauthorized(),
+    });
+
+    this.decorations = new DecorationManager(
+      (doc) => this.resolveUriFileKey(doc),
+      {
+        getReviewedRanges: (filePath) => this.store.getState(this.activeKey()).reviewedByFile[filePath] ?? [],
+        getUnreviewedRanges: (filePath) => this.getUnreviewedRangesForFile(filePath),
+      }
+    );
+
+    this.commentHost = new CommentHost({
+      resolveFileKey: (docOrUri) => this.resolveUriFileKey(docOrUri),
+      resolveRepoRoot: () => this.activeRepoRoot ?? resolveActiveWorkspacePath(),
+      getActivePr: () => this.activePr,
+      getPendingComments: () => this.store.getState(this.activeKey()).pendingComments,
+      onDeleteComment: async (commentId) => {
+        await this.store.removePendingComment(this.activeKey(), commentId);
+      },
+    });
+
+    this.treeProvider = new ReviewTreeProvider(() => this.getSummaries());
+
+    const treeView = vscode.window.createTreeView('prReview.reviewTree', {
+      treeDataProvider: this.treeProvider,
+      showCollapseAll: true,
+    });
+
+    this.disposables.push(
+      this.decorations,
+      this.commentHost,
+      treeView,
+      vscode.window.onDidChangeActiveTextEditor((editor) => {
+        void this.warmRepoForPath(editor?.document.uri.fsPath).then(() => this.refreshAllUi());
+      }),
+      vscode.window.onDidChangeVisibleTextEditors(() => {
+        this.decorations.refreshAllVisible();
+        this.commentHost.syncAll();
+      })
+    );
+
+    void this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath).then(() => this.refreshAllUi());
+    this.commentHost.syncAll();
+  }
+
+  private activeKey(): string {
+    return this.activePr ? prReviewKey(this.activePr) : localReviewKey(this.activeBranch);
+  }
+
+  private resolveUriFileKey(docOrUri: vscode.TextDocument | vscode.Uri): string | undefined {
+    const uri = 'uri' in docOrUri ? docOrUri.uri : docOrUri;
+    if (uri.scheme && uri.scheme !== 'file') return undefined;
+    const fsPath = uri.fsPath;
+    if (!fsPath) return undefined;
+
+    const folder = vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath ?? path.dirname(fsPath);
+    const root = this.repoRootByDir.get(folder) ?? this.activeRepoRoot;
+    if (root) {
+      const rel = normalizeRepoRelativePath(root, fsPath);
+      if (rel === '..' || rel.startsWith('../')) return undefined;
+      return rel;
+    }
+    return toPosixPath(vscode.workspace.asRelativePath(uri));
+  }
+
+  private async warmRepoForPath(fsPath: string | undefined): Promise<string | undefined> {
+    const target = fsPath ?? resolveActiveWorkspacePath();
+    if (!target) return this.activeRepoRoot;
+    const dir = resolveDirectoryForTarget(target);
+
+    try {
+      const ctx = await getRepoContext(dir);
+      this.switchRepoContext(ctx.repoRoot, ctx.branch, dir);
+      return ctx.repoRoot;
+    } catch {
+      try {
+        const root = await resolveRepoRoot(dir);
+        const branch = await getLocalBranch(root).catch(() => 'HEAD');
+        this.switchRepoContext(root, branch, dir);
+        return root;
+      } catch {
+        return undefined;
+      }
+    }
+  }
+
+  private switchRepoContext(repoRoot: string, branch: string, queriedDir: string): void {
+    if (this.activeRepoRoot && this.activeRepoRoot !== repoRoot) {
+      this.activePr = undefined;
+    }
+    this.activeRepoRoot = repoRoot;
+    this.activeBranch = branch;
+    this.repoRootByDir.set(queriedDir, repoRoot);
+    for (const ws of vscode.workspace.workspaceFolders ?? []) {
+      if (ws.uri.fsPath === queriedDir || queriedDir.startsWith(`${ws.uri.fsPath}${path.sep}`)) {
+        this.repoRootByDir.set(ws.uri.fsPath, repoRoot);
+      }
+    }
+  }
+
+  private getUnreviewedRangesForFile(filePath: string): LineRange[] {
+    const state = this.store.getState(this.activeKey());
+    const reviewed = state.reviewedByFile[filePath] ?? [];
+    const prFile = this.activePr?.files.get(filePath);
+    if (prFile) {
+      return computeFileSummary(filePath, reviewed, Array.from(prFile.commentableLines), {
+        classification: prFile.classification,
+        wholeFileReviewed: state.wholeFileReviewed[filePath],
+      }).unreviewedRanges;
+    }
+    const openDoc = vscode.workspace.textDocuments.find((d) => this.resolveUriFileKey(d) === filePath);
+    if (!openDoc) return [];
+    return computeFileSummary(filePath, reviewed, buildOfflineLines(openDoc.lineCount), {
+      classification: 'offline',
+    }).unreviewedRanges;
+  }
+
+  private async getSummaries(): Promise<FileReviewSummary[]> {
+    const state = this.store.getState(this.activeKey());
+
+    if (this.activePr) {
+      return Array.from(this.activePr.files.values()).map((file) =>
+        computeFileSummary(file.filePath, state.reviewedByFile[file.filePath] ?? [], Array.from(file.commentableLines), {
+          classification: file.classification,
+          wholeFileReviewed: state.wholeFileReviewed[file.filePath],
+        })
+      );
+    }
+
+    const root = this.activeRepoRoot ?? resolveActiveWorkspacePath();
+    const openFileDocs = vscode.workspace.textDocuments.filter((d) => d.uri.scheme === 'file');
+    const candidateFiles = new Set<string>(Object.keys(state.reviewedByFile));
+    for (const doc of openFileDocs) {
+      const rel = this.resolveUriFileKey(doc);
+      if (rel) candidateFiles.add(rel);
+    }
+
+    const summaries: FileReviewSummary[] = [];
+    for (const filePath of candidateFiles) {
+      const openDoc = openFileDocs.find((d) => this.resolveUriFileKey(d) === filePath);
+      let lineCount = openDoc?.lineCount;
+      if (lineCount === undefined && root) {
+        try {
+          lineCount = readFileSync(path.join(root, filePath), 'utf8').split(/\r?\n/).length;
+        } catch {
+          continue;
+        }
+      }
+      if (lineCount === undefined) continue;
+      summaries.push(
+        computeFileSummary(filePath, state.reviewedByFile[filePath] ?? [], buildOfflineLines(lineCount), {
+          classification: 'offline',
+        })
+      );
+    }
+    return summaries;
+  }
+
+  private refreshAllUi(): void {
+    this.decorations.refreshAllVisible();
+    this.commentHost.syncAll();
+    this.treeProvider.refresh();
+  }
+
+  private async openRepoFileDocument(filePath: string): Promise<vscode.TextDocument> {
+    const alreadyOpen = vscode.workspace.textDocuments.find((d) => this.resolveUriFileKey(d) === filePath);
+    if (alreadyOpen) return alreadyOpen;
+    const root = this.activeRepoRoot ?? resolveActiveWorkspacePath();
+    if (!root) throw new Error('No repository root available to open file.');
+    return vscode.workspace.openTextDocument(vscode.Uri.file(path.join(root, filePath)));
+  }
+
+  private async jumpToComment(comment: PendingComment): Promise<void> {
+    const doc = await this.openRepoFileDocument(comment.filePath);
+    const editor = await vscode.window.showTextDocument(doc);
+    const pos = new vscode.Position(Math.max(0, comment.line - 1), 0);
+    editor.selection = new vscode.Selection(pos, pos);
+    editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
+  }
+
+  private async applyPrSession(pr: PrContext | undefined, repoRoot: string, branch: string): Promise<void> {
+    this.activeRepoRoot = repoRoot;
+    this.activeBranch = branch;
+    this.activePr = pr;
+    if (!pr) return;
+
+    const { resetOccurred } = await this.store.syncPrHead(prReviewKey(pr), pr.headSha);
+    if (resetOccurred) {
+      vscode.window.showInformationMessage(
+        `PR #${pr.pullNumber} has new commits — reviewed markers were reset; pending comments were preserved.`
+      );
+    }
+
+    const offlineComments = this.store.getState(localReviewKey(branch)).pendingComments;
+    if (offlineComments.length > 0) {
+      vscode.window.showInformationMessage(
+        `Note: ${offlineComments.length} offline draft comment(s) remain saved under local:${branch}.`
+      );
+    }
+  }
+
+  private async reloadActivePr(): Promise<void> {
+    if (!this.activePr) return;
+    const refreshed = await this.githubClient.loadPrContext(
+      this.activePr.owner,
+      this.activePr.repo,
+      this.activePr.pullNumber
+    );
+    await this.applyPrSession(refreshed, this.activeRepoRoot ?? '', this.activeBranch);
+    this.refreshAllUi();
+  }
+
+  private validateLineForComment(filePath: string, lineOneBased: number): boolean {
+    if (!this.activePr) return true;
+    const prFile = this.activePr.files.get(filePath);
+    if (!prFile) {
+      vscode.window.showWarningMessage(`${filePath} is not part of PR #${this.activePr.pullNumber}'s diff.`);
+      return false;
+    }
+    if (!prFile.commentableLines.has(lineOneBased)) {
+      vscode.window.showWarningMessage(
+        `Line ${lineOneBased} is outside PR #${this.activePr.pullNumber}'s commentable diff hunks.`
+      );
+      return false;
+    }
+    return true;
+  }
+
+  private async queuePendingComment(filePath: string, line: number, body: string): Promise<void> {
+    await this.store.addPendingComment(this.activeKey(), {
+      id: randomUUID(),
+      filePath,
+      line,
+      body,
+    });
+    this.commentHost.syncAll();
+  }
+
+  private async promptCommentAction(key: string, comment: PendingComment, deleteLabel: string): Promise<void> {
+    const action = await vscode.window.showQuickPick(
+      [
+        { label: deleteLabel, action: 'delete' as const },
+        { label: 'Jump to line', action: 'jump' as const },
+      ],
+      { placeHolder: `${comment.filePath}:L${comment.line}` }
+    );
+    if (!action) return;
+    if (action.action === 'delete') {
+      await this.store.removePendingComment(key, comment.id);
+      this.commentHost.syncAll();
+    } else {
+      await this.jumpToComment(comment);
+    }
+  }
+
+  private async resolveInvalidComments(key: string, pr: PrContext, invalid: PendingComment[]): Promise<void> {
+    vscode.window.showWarningMessage(
+      `${invalid.length} pending comment(s) fall outside PR #${pr.pullNumber}'s diff hunks. Inspect or delete them before submitting.`
+    );
+    const pick = await vscode.window.showQuickPick(
+      invalid.map((c) => ({
+        label: `Invalid: ${c.filePath}:L${c.line}`,
+        description: c.body,
+        comment: c,
+      })),
+      { placeHolder: 'Select an out-of-hunk comment to inspect or delete' }
+    );
+    if (pick) {
+      await this.promptCommentAction(key, pick.comment, 'Delete invalid comment');
+    }
+  }
+
+  async selectPr(): Promise<void> {
+    try {
+      const res = await selectPrInteractively(this.githubClient);
+      if (!res) return;
+      await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
+      this.refreshAllUi();
+      if (res.pr) {
+        vscode.window.showInformationMessage(
+          `Connected to PR #${res.pr.pullNumber} (${res.pr.owner}/${res.pr.repo})`
+        );
+      }
+    } catch (err) {
+      vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async markReviewed(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return;
+
+    await this.warmRepoForPath(editor.document.uri.fsPath);
+    const filePath = this.resolveUriFileKey(editor.document);
+    if (!filePath) return;
+
+    await this.store.toggleFileRange(this.activeKey(), filePath, normalizeSelectionToOneBased(editor.selection));
+    this.refreshAllUi();
+  }
+
+  async resetPrState(): Promise<void> {
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    const confirm = await vscode.window.showWarningMessage(
+      `Reset reviewed markers for ${this.activeKey()}? (Pending comments will be preserved.)`,
+      'Reset',
+      'Cancel'
+    );
+    if (confirm !== 'Reset') return;
+
+    await this.store.resetReviewedState(this.activeKey());
+    this.refreshAllUi();
+  }
+
+  async addComment(reply?: vscode.CommentReply): Promise<void> {
+    if (reply) {
+      await this.warmRepoForPath(reply.thread.uri.fsPath);
+      const filePath = this.resolveUriFileKey(reply.thread.uri);
+      const lineOneBased = reply.thread.range ? reply.thread.range.start.line + 1 : 1;
+      const text = reply.text.trim();
+      if (!filePath || !text || !this.validateLineForComment(filePath, lineOneBased)) return;
+
+      reply.thread.dispose();
+      await this.queuePendingComment(filePath, lineOneBased, text);
+      return;
+    }
+
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return;
+
+    await this.warmRepoForPath(editor.document.uri.fsPath);
+    const filePath = this.resolveUriFileKey(editor.document);
+    if (!filePath) return;
+
+    const lineOneBased = editor.selection.active.line + 1;
+    if (!this.validateLineForComment(filePath, lineOneBased)) return;
+
+    const body = (await vscode.window.showInputBox({ prompt: `PR comment on ${filePath}:${lineOneBased}` }))?.trim();
+    if (!body) return;
+    await this.queuePendingComment(filePath, lineOneBased, body);
+  }
+
+  async deleteThreadComment(arg: unknown): Promise<void> {
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    await this.commentHost.deleteFromNativeComment(arg);
+  }
+
+  async managePendingComments(): Promise<void> {
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    const key = this.activeKey();
+    const comments = this.store.getState(key).pendingComments;
+    if (comments.length === 0) {
+      vscode.window.showInformationMessage('No pending comments in the active review.');
+      return;
+    }
+
+    const pick = await vscode.window.showQuickPick(
+      [
+        ...comments.map((c) => ({
+          label: `${c.filePath}:L${c.line}`,
+          description: c.body.length > 60 ? `${c.body.slice(0, 57)}...` : c.body,
+          comment: c,
+          clearAll: false,
+        })),
+        {
+          label: '$(trash) Clear all pending comments',
+          description: `Remove all ${comments.length} queued comment(s)`,
+          comment: undefined as PendingComment | undefined,
+          clearAll: true,
+        },
+      ],
+      { placeHolder: `Manage pending comments (${key})` }
+    );
+    if (!pick) return;
+
+    if (pick.clearAll) {
+      await this.store.clearPendingComments(key);
+      this.commentHost.syncAll();
+      return;
+    }
+    if (pick.comment) {
+      await this.promptCommentAction(key, pick.comment, 'Delete comment');
+    }
+  }
+
+  async submitReview(): Promise<void> {
+    try {
+      if (this.activePr) {
+        await this.reloadActivePr();
+      } else {
+        const res = await detectPrSession(this.githubClient);
+        if (res) await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
+        this.refreshAllUi();
+      }
+
+      if (!this.activePr) {
+        vscode.window.showWarningMessage('No open PR loaded to submit a review to.');
+        return;
+      }
+
+      const pr = this.activePr;
+      const key = prReviewKey(pr);
+      const pending = this.store.getState(key).pendingComments;
+      const invalid = validateCommentsAgainstPr(pr, pending);
+      if (invalid.length > 0) {
+        await this.resolveInvalidComments(key, pr, invalid);
+        return;
+      }
+
+      const eventPick = await vscode.window.showQuickPick<{ label: string; value: ReviewEvent }>(
+        [
+          { label: 'COMMENT — General review feedback', value: 'COMMENT' },
+          { label: 'APPROVE — Approve pull request', value: 'APPROVE' },
+          { label: 'REQUEST_CHANGES — Request changes before merge', value: 'REQUEST_CHANGES' },
+        ],
+        { placeHolder: `Select review verdict for PR #${pr.pullNumber}` }
+      );
+      if (!eventPick) return;
+
+      const bodyInput = await vscode.window.showInputBox({
+        prompt: `Optional review summary for PR #${pr.pullNumber} (${eventPick.value})`,
+      });
+      if (bodyInput === undefined) return;
+      const summaryBody = bodyInput.trim();
+
+      if (eventPick.value === 'COMMENT' && pending.length === 0 && !summaryBody) {
+        vscode.window.showInformationMessage('Nothing to submit: add at least one comment or a review summary.');
+        return;
+      }
+
+      await this.githubClient.submitReview(pr, eventPick.value, summaryBody, pending);
+      await this.store.clearPendingComments(key);
+      this.commentHost.syncAll();
+      vscode.window.showInformationMessage(
+        `Submitted ${eventPick.value} review (${pending.length} inline comment(s)) to PR #${pr.pullNumber}!`
+      );
+    } catch (err) {
+      if (err instanceof GitHubApiError && err.status === 422 && this.activePr) {
+        const choice = await vscode.window.showErrorMessage(
+          `GitHub rejected review submission (422): ${err.body}`,
+          'Reload PR'
+        );
+        if (choice === 'Reload PR') {
+          try {
+            await this.reloadActivePr();
+          } catch (reloadErr) {
+            vscode.window.showErrorMessage(reloadErr instanceof Error ? reloadErr.message : String(reloadErr));
+          }
+        }
+        return;
+      }
+      vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  async openUnreviewed(
+    filePath: string,
+    unreviewedRanges: LineRange[],
+    status: ReviewStatus,
+    focusRange?: LineRange,
+    classification?: PrFileClassification | 'offline'
+  ): Promise<void> {
+    if (classification === 'removed') {
+      vscode.window.showInformationMessage(
+        `${filePath} was deleted in this PR — use Toggle File Reviewed to mark it.`
+      );
+      return;
+    }
+
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    let doc: vscode.TextDocument;
+    try {
+      doc = await this.openRepoFileDocument(filePath);
+    } catch (err) {
+      vscode.window.showWarningMessage(
+        `Unable to open ${filePath} (${err instanceof Error ? err.message : String(err)}).`
+      );
+      return;
+    }
+
+    const editor = await vscode.window.showTextDocument(doc);
+    if (status !== 'reviewed' && unreviewedRanges.length > 0) {
+      this.decorations.enableAmberForFile(filePath);
+    } else {
+      this.decorations.clearAmberForFile(filePath);
+    }
+    this.refreshAllUi();
+
+    if (status === 'reviewed' || unreviewedRanges.length === 0) {
+      vscode.window.showInformationMessage(
+        `${filePath}: ${status === 'reviewed' ? 'fully reviewed.' : 'no inline lines to review.'}`
+      );
+      return;
+    }
+
+    const target = focusRange ?? unreviewedRanges[0]!;
+    const startZero = Math.max(0, target.startLine - 1);
+    const endZero = Math.max(startZero, target.endLine - 1);
+    const jumpRange = new vscode.Range(startZero, 0, endZero, 0);
+    editor.selection = new vscode.Selection(jumpRange.start, jumpRange.start);
+    editor.revealRange(jumpRange, vscode.TextEditorRevealType.InCenter);
+
+    const summaryText = unreviewedRanges
+      .map((r) => (r.startLine === r.endLine ? `L${r.startLine}` : `L${r.startLine}–${r.endLine}`))
+      .join(', ');
+    vscode.window.showInformationMessage(`Unreviewed in ${filePath}: ${summaryText}`);
+  }
+
+  async toggleFileReviewed(arg?: FileNode | string): Promise<void> {
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    const filePath =
+      typeof arg === 'string'
+        ? arg
+        : arg && typeof arg === 'object' && 'summary' in arg
+          ? arg.summary.filePath
+          : vscode.window.activeTextEditor
+            ? this.resolveUriFileKey(vscode.window.activeTextEditor.document)
+            : undefined;
+    if (!filePath) return;
+
+    const key = this.activeKey();
+    const prFile = this.activePr?.files.get(filePath);
+    if (prFile && prFile.commentableLines.size === 0) {
+      await this.store.toggleWholeFile(key, filePath);
+      this.refreshAllUi();
+      return;
+    }
+
+    const summary = (await this.getSummaries()).find((s) => s.filePath === filePath);
+    if (!summary || summary.totalLines === 0) {
+      await this.store.toggleWholeFile(key, filePath);
+      this.refreshAllUi();
+      return;
+    }
+
+    if (summary.status === 'reviewed') {
+      await this.store.clearFileReviewed(key, filePath);
+    } else {
+      await this.store.markRangesReviewed(key, filePath, summary.unreviewedRanges);
+    }
+    this.refreshAllUi();
+  }
+
+  dispose(): void {
+    for (const d of this.disposables) d.dispose();
+  }
+}

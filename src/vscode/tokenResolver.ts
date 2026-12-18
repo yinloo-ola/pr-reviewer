@@ -23,7 +23,8 @@ type TokenSource = 'override' | 'env' | 'secrets' | 'gh' | 'memory';
 
 /**
  * Resolves GitHub PATs across `GITHUB_TOKEN`, `context.secrets`, `gh auth token`, and interactive prompt.
- * Never persists tokens into plaintext `workspaceState`, and tracks an in-memory session override on `401`.
+ * Never persists tokens into plaintext `workspaceState`, preserves stored secrets when env/CLI fail,
+ * and deduplicates concurrent `401` re-authentication prompts.
  */
 export class TokenResolver {
   private memoryPat: string | undefined;
@@ -31,6 +32,7 @@ export class TokenResolver {
   private ignoreEnv = false;
   private ignoreGh = false;
   private lastSource: TokenSource | undefined;
+  private pendingReauth: Promise<string | undefined> | undefined;
 
   constructor(private readonly deps: TokenResolverDeps) {}
 
@@ -56,7 +58,7 @@ export class TokenResolver {
           return stored;
         }
       } catch {
-        // Strip-down fork threw on secrets.get; fall through safely.
+        // Stripped-down fork threw on secrets.get; fall through safely.
       }
     }
 
@@ -80,15 +82,28 @@ export class TokenResolver {
     return entered;
   }
 
-  /** Clears stale secret/memory credentials after a `401` and prompts for a fresh PAT. */
-  async handleUnauthorized(): Promise<string | undefined> {
-    if (this.lastSource === 'env') this.ignoreEnv = true;
-    if (this.lastSource === 'gh') this.ignoreGh = true;
+  /** Clears stale secret/memory credentials after a `401` and deduplicates concurrent re-auth prompts. */
+  handleUnauthorized(): Promise<string | undefined> {
+    if (this.pendingReauth) return this.pendingReauth;
+
+    this.pendingReauth = this.performReauth().finally(() => {
+      this.pendingReauth = undefined;
+    });
+    return this.pendingReauth;
+  }
+
+  private async performReauth(): Promise<string | undefined> {
+    const failedSource = this.lastSource;
+    if (failedSource === 'env') this.ignoreEnv = true;
+    if (failedSource === 'gh') this.ignoreGh = true;
 
     this.sessionOverride = undefined;
     this.memoryPat = undefined;
 
-    if (this.deps.secrets) {
+    if (
+      this.deps.secrets &&
+      (failedSource === 'secrets' || failedSource === 'override' || failedSource === 'memory')
+    ) {
       try {
         await this.deps.secrets.delete(SECRET_KEY);
       } catch {

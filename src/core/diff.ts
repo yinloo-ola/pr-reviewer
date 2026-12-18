@@ -1,6 +1,6 @@
 import type { PrFileClassification, PrFileDiff } from './types';
 
-function toPosixPath(filePath: string): string {
+export function toPosixPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
@@ -18,12 +18,14 @@ export function parsePatchRightLines(patch?: string): Set<number> {
     }
     if (currentRightLine <= 0) continue;
 
-    if (line.startsWith('+') && !line.startsWith('+++')) {
+    if (line.startsWith('+')) {
       validLines.add(currentRightLine++);
-    } else if (line.startsWith('-') && !line.startsWith('---')) {
+    } else if (line.startsWith('-')) {
       // Deletion exists only on the LEFT side; keep right-side cursor unchanged.
-    } else if (!line.startsWith('\\')) {
+    } else if (line.startsWith(' ')) {
       validLines.add(currentRightLine++);
+    } else if (line.startsWith('\\')) {
+      // "\ No newline at end of file" marker; ignore.
     }
   }
   return validLines;

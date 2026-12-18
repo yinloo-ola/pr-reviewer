@@ -171,8 +171,69 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
     await checkoutPrBranch('/repo', 42, runner);
     expect(calls.slice(-2)).toEqual([
-      ['fetch', 'origin', 'refs/pull/42/head:pr-42'],
-      ['checkout', 'pr-42'],
+      ['fetch', 'origin', '+refs/pull/42/head'],
+      ['checkout', '-B', 'pr-42', 'FETCH_HEAD'],
     ]);
+  });
+
+  test('diff parser ignores trailing newlines and --- lines inside hunks, git redacts credentials, and client ignores untrusted Link origins', async () => {
+    const patchWithDashesAndTrailingNewline = [
+      '@@ -1,4 +1,3 @@',
+      '--- frontmatter',
+      '-old',
+      '+new',
+      ' context',
+      '',
+    ].join('\n');
+    expect(Array.from(parsePatchRightLines(patchWithDashesAndTrailingNewline))).toEqual([1, 2]);
+
+    expect(() => parseGitHubRemoteUrl('https://user:supersecret@gitlab.example.com/a/b.git')).toThrow(
+      'https://***@gitlab.example.com/a/b.git'
+    );
+
+    const requestedUrls: string[] = [];
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any) => {
+        const url = typeof input === 'string' ? input : input.url;
+        requestedUrls.push(url);
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { Link: '<https://evil.example.com/steal>; rel="next"' },
+        });
+      }) as unknown as typeof fetch
+    );
+    await client.listOpenPrs('acme', 'repo');
+    expect(requestedUrls).toEqual(['https://api.github.com/repos/acme/repo/pulls?state=open&per_page=100']);
+  });
+
+  test('TokenResolver preserves secrets when env token fails 401 and deduplicates concurrent re-auth prompts', async () => {
+    let secretValue: string | undefined = 'valid-stored-secret';
+    let promptCalls = 0;
+    const resolver = new TokenResolver({
+      getEnvToken: () => 'bad-env-token',
+      getGhToken: async () => undefined,
+      secrets: {
+        get: async () => secretValue,
+        store: async (_k, v) => {
+          secretValue = v;
+        },
+        delete: async () => {
+          secretValue = undefined;
+        },
+      },
+      promptForToken: async () => {
+        promptCalls++;
+        await new Promise((r) => setTimeout(r, 10));
+        return 'new-override-pat';
+      },
+      notify: () => {},
+    });
+
+    expect(await resolver.getToken()).toBe('bad-env-token');
+    const [r1, r2] = await Promise.all([resolver.handleUnauthorized(), resolver.handleUnauthorized()]);
+    expect(r1).toBe('new-override-pat');
+    expect(r2).toBe('new-override-pat');
+    expect(promptCalls).toBe(1);
   });
 });

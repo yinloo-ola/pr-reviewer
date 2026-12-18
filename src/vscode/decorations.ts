@@ -6,6 +6,14 @@ export interface EditorDecorationProvider {
   getUnreviewedRanges(filePath: string): LineRange[];
 }
 
+export function getAllOpenEditors(): vscode.TextEditor[] {
+  const editors = new Set<vscode.TextEditor>(vscode.window.visibleTextEditors);
+  if (vscode.window.activeTextEditor) {
+    editors.add(vscode.window.activeTextEditor);
+  }
+  return Array.from(editors);
+}
+
 /** Manages green reviewed highlights and active amber unreviewed highlights across visible editors. */
 export class DecorationManager implements vscode.Disposable {
   readonly reviewedDecoration: vscode.TextEditorDecorationType;
@@ -71,14 +79,8 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   refreshAllVisible(): void {
-    for (const editor of vscode.window.visibleTextEditors) {
+    for (const editor of getAllOpenEditors()) {
       this.refreshEditor(editor);
-    }
-    if (
-      vscode.window.activeTextEditor &&
-      !vscode.window.visibleTextEditors.includes(vscode.window.activeTextEditor)
-    ) {
-      this.refreshEditor(vscode.window.activeTextEditor);
     }
   }
 

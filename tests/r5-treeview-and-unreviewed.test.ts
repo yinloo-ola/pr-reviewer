@@ -163,5 +163,24 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     await commands.get('prReview.openUnreviewed')?.('gone.ts', [], 'unreviewed', undefined, 'removed');
     expect(openedPaths.length).toBe(0);
     expect(infoMessages.some((m) => m.includes('gone.ts') && m.includes('deleted'))).toBe(true);
+
+    // toggleFileReviewed marks remaining lines reviewed, then cleanly unmarks disjoint reviewed ranges
+    await commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
+    expect(storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts']).toEqual([
+      { startLine: 1, endLine: 4 },
+    ]);
+
+    // Simulate disjoint reviewed ranges and verify toggleFileReviewed clears completely
+    storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts'] = [
+      { startLine: 1, endLine: 1 },
+      { startLine: 3, endLine: 4 },
+    ];
+    // With lines 1..4 all reviewed except line 2, mark line 2 then verify status === reviewed clears cleanly
+    storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts'] = [
+      { startLine: 1, endLine: 2 },
+      { startLine: 3, endLine: 4 },
+    ];
+    await commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
+    expect(storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts']).toBeUndefined();
   });
 });

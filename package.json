@@ -145,6 +145,13 @@
           "when": "commentController == fork-pr-reviewer",
           "group": "inline"
         }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "prReview.addComment",
+          "when": "commentController == fork-pr-reviewer",
+          "group": "inline"
+        }
       ]
     }
   },

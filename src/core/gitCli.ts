@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { toPosixPath } from './diff';
 
 const execFileAsync = promisify(execFile);
 
@@ -20,12 +21,16 @@ const defaultGitRunner: GitRunner = async (cwd: string, args: string[]): Promise
   return stdout.trim();
 };
 
+function redactRemoteCredentials(remoteUrl: string): string {
+  return remoteUrl.replace(/(https?:\/\/)([^/@\s]+)@/gi, '$1***@');
+}
+
 /** Parses owner and repository name from SSH or HTTPS GitHub remote URLs. */
 export function parseGitHubRemoteUrl(remoteUrl: string): { owner: string; repo: string } {
   const cleaned = remoteUrl.trim().replace(/\/+$/, '');
   const match = cleaned.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/);
   if (!match?.[1] || !match[2]) {
-    throw new Error(`Could not parse GitHub owner/repo from remote URL: ${remoteUrl}`);
+    throw new Error(`Could not parse GitHub owner/repo from remote URL: ${redactRemoteCredentials(remoteUrl)}`);
   }
   return { owner: match[1], repo: match[2] };
 }
@@ -41,7 +46,7 @@ function safeRealpath(targetPath: string): string {
 /** Converts an absolute or relative file path into a repo-root-relative POSIX path. */
 export function normalizeRepoRelativePath(repoRoot: string, targetPath: string): string {
   if (!path.isAbsolute(targetPath)) {
-    return targetPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    return toPosixPath(targetPath.replace(/^\.\//, ''));
   }
   const realRoot = safeRealpath(repoRoot);
   const realTarget = safeRealpath(targetPath);
@@ -51,6 +56,11 @@ export function normalizeRepoRelativePath(repoRoot: string, targetPath: string):
 /** Resolves the enclosing git repository root via `git rev-parse --show-toplevel`. */
 export async function resolveRepoRoot(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
   return runGit(cwd, ['rev-parse', '--show-toplevel']);
+}
+
+/** Reads the active local branch name even when no GitHub origin remote is configured. */
+export async function getLocalBranch(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
+  return runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
 }
 
 /** Reads repository root, GitHub owner/repo, active branch, and HEAD commit SHA. */
@@ -65,13 +75,13 @@ export async function getRepoContext(cwd: string, runGit: GitRunner = defaultGit
   return { repoRoot, owner, repo, branch, headSha };
 }
 
-/** Fetches a PR ref (`refs/pull/<n>/head`) and switches to local tracking branch `pr-<n>`. */
+/** Fetches a PR ref (`refs/pull/<n>/head`) and resets/checks out local branch `pr-<n>`. */
 export async function checkoutPrBranch(
   repoRoot: string,
   pullNumber: number,
   runGit: GitRunner = defaultGitRunner
 ): Promise<void> {
   const localBranch = `pr-${pullNumber}`;
-  await runGit(repoRoot, ['fetch', 'origin', `refs/pull/${pullNumber}/head:${localBranch}`]);
-  await runGit(repoRoot, ['checkout', localBranch]);
+  await runGit(repoRoot, ['fetch', 'origin', `+refs/pull/${pullNumber}/head`]);
+  await runGit(repoRoot, ['checkout', '-B', localBranch, 'FETCH_HEAD']);
 }
