@@ -104,7 +104,7 @@ function summarizePrFile(filePath: string, prFile: PrFileDiff, state: ReviewStat
   });
 }
 
-export function lineCountIgnoringFinalNewline(document: vscode.TextDocument): number {
+function lineCountIgnoringFinalNewline(document: vscode.TextDocument): number {
   const lineCount = document.lineCount;
   const lastLineIsEmpty = lineCount > 1 && document.lineAt(lineCount - 1).text === '';
   return lastLineIsEmpty ? lineCount - 1 : lineCount;

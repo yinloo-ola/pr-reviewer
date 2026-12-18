@@ -16,6 +16,18 @@ import {
 import { GitHubApiError, GitHubClient, matchOpenPr } from '../src/core/githubClient';
 import { TokenResolver } from '../src/vscode/tokenResolver';
 
+const makeClient = (fetchImpl: (input: any, init?: any) => Promise<Response>) =>
+  new GitHubClient({ getToken: async () => 'tok', onUnauthorized: async () => undefined }, fetchImpl as unknown as typeof fetch);
+
+const makeResolver = (overrides: Partial<ConstructorParameters<typeof TokenResolver>[0]>) =>
+  new TokenResolver({
+    getEnvToken: () => undefined,
+    getGhToken: async () => undefined,
+    promptForToken: async () => undefined,
+    notify: () => {},
+    ...overrides,
+  });
+
 describe('R2: git remote/root, diff parsing, PR matching, and token resolution', () => {
   test('parses SSH, ssh://, and HTTPS remotes including dotted repo names and resolves repo root POSIX paths', async () => {
     expect(parseGitHubRemoteUrl('git@github.com:acme/my.repo.git')).toEqual({ owner: 'acme', repo: 'my.repo' });
@@ -123,15 +135,12 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('S5: concurrent token lookups start `gh auth token` once', async () => {
     let ghCalls = 0;
-    const resolver = new TokenResolver({
-      getEnvToken: () => undefined,
+    const resolver = makeResolver({
       getGhToken: async () => {
         ghCalls++;
         await new Promise((r) => setTimeout(r, 10));
         return 'gh-token';
       },
-      promptForToken: async () => undefined,
-      notify: () => {},
     });
     const tokens = await Promise.all([resolver.getToken(), resolver.getToken(), resolver.hasNonInteractiveToken()]);
     expect(tokens).toEqual(['gh-token', 'gh-token', true]);
@@ -141,13 +150,10 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
   test('setFilesViewed ticks / unticks many files in one aliased GraphQL mutation per 50 files and surfaces errors', async () => {
     const calls: any[] = [];
     let reply: any = { data: {} };
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any, init: any) => {
-        calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
-        return new Response(JSON.stringify(reply), { status: 200 });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify(reply), { status: 200 });
+    });
     const pr = { nodeId: 'PR_node', owner: 'acme', repo: 'repo', pullNumber: 1 } as any;
     await client.setFilesViewed(pr, ['src/a.ts', 'src/b.ts'], true);
     await client.setFilesViewed(pr, ['src/a.ts'], false);
@@ -170,15 +176,12 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('postReviewComment sends one inline comment straight to the PR (no pending review)', async () => {
     const calls: any[] = [];
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any, init: any) => {
-        calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
-        return new Response(JSON.stringify({ id: 9, html_url: 'https://github.com/acme/repo/pull/1#discussion_r9' }), {
-          status: 201,
-        });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input, init) => {
+      calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
+      return new Response(JSON.stringify({ id: 9, html_url: 'https://github.com/acme/repo/pull/1#discussion_r9' }), {
+        status: 201,
+      });
+    });
     const pr = { owner: 'acme', repo: 'repo', pullNumber: 1, headSha: 'abc' } as any;
     const url = await client.postReviewComment(pr, { filePath: 'src/a.ts', line: 7, body: 'nit' });
     expect(url).toBe('https://github.com/acme/repo/pull/1#discussion_r9');
@@ -193,10 +196,7 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('rate limits fail with a plain "try again in N min" message instead of the raw response', async () => {
     let res: () => Response = () => new Response('{}');
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async () => res()) as unknown as typeof fetch
-    );
+    const client = makeClient(async () => res());
     const load = () => client.listOpenPrs('acme', 'repo');
     const resetIn = (s: number) => String(Math.floor(Date.now() / 1000) + s);
 
@@ -218,11 +218,8 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('loadPrContext flags a PR whose file list hit GitHub\'s 3000-file cap', async () => {
     let count = 0;
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async () =>
-        new Response(JSON.stringify(Array.from({ length: count }, (_, i) => ({ filename: `f${i}`, status: 'added' })))
-        )) as unknown as typeof fetch
+    const client = makeClient(async () =>
+      new Response(JSON.stringify(Array.from({ length: count }, (_, i) => ({ filename: `f${i}`, status: 'added' }))))
     );
     const summary = { pullNumber: 1, title: 't', headRef: 'h', headSha: 's', baseRef: 'main' };
     count = 2999;
@@ -233,13 +230,10 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('compareHeads returns the old→new head diff only for a fast-forward, untruncated compare', async () => {
     let body: any = {};
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any) => {
-        expect(String(input)).toContain('/repos/acme/repo/compare/old...new');
-        return new Response(JSON.stringify(body), { status: 200 });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input) => {
+      expect(String(input)).toContain('/repos/acme/repo/compare/old...new');
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
     body = {
       status: 'ahead',
       files: [{ filename: 'b.ts', previous_filename: 'a.ts', status: 'renamed', patch: '@@ -1 +1 @@', changes: 2 }],
@@ -272,17 +266,14 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('c4: on the default branch, findOpenPrsForBranch does not page through every open PR', async () => {
     const requested: string[] = [];
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any) => {
-        const url = typeof input === 'string' ? input : input.url;
-        requested.push(url);
-        if (url.endsWith('/repos/acme/repo')) {
-          return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
-        }
-        return new Response('[]', { status: 200 });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      requested.push(url);
+      if (url.endsWith('/repos/acme/repo')) {
+        return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      }
+      return new Response('[]', { status: 200 });
+    });
     expect(await client.findOpenPrsForBranch('acme', 'repo', 'main')).toEqual([]);
     expect(requested.some((u) => u.includes('pulls?state=open&per_page=100'))).toBe(false);
 
@@ -353,15 +344,12 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
   test('TokenResolver cascades sources, overrides failed env token on 401, and keeps PAT in memory when secrets missing', async () => {
     const prompts: string[] = [];
 
-    const resolver = new TokenResolver({
+    const resolver = makeResolver({
       getEnvToken: () => 'env-stale',
-      getGhToken: async () => undefined,
-      secrets: undefined,
       promptForToken: async (prompt) => {
         prompts.push(prompt);
         return 'pat-entered-by-user';
       },
-      notify: () => {},
     });
 
     expect(await resolver.getToken()).toBe('env-stale');
@@ -374,9 +362,7 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
   test('TokenResolver: when secrets throws, an entered PAT is kept in memory for the session and the user is told', async () => {
     const notes: string[] = [];
     let storeAttempts = 0;
-    const resolver = new TokenResolver({
-      getEnvToken: () => undefined,
-      getGhToken: async () => undefined,
+    const resolver = makeResolver({
       secrets: {
         get: async () => {
           throw new Error('SecretStorage unavailable');
@@ -441,17 +427,14 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     );
 
     const requestedUrls: string[] = [];
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any) => {
-        const url = typeof input === 'string' ? input : input.url;
-        requestedUrls.push(url);
-        return new Response(JSON.stringify([]), {
-          status: 200,
-          headers: { Link: '<https://evil.example.com/steal>; rel="next"' },
-        });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      requestedUrls.push(url);
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { Link: '<https://evil.example.com/steal>; rel="next"' },
+      });
+    });
     await client.listOpenPrs('acme', 'repo');
     expect(requestedUrls).toEqual(['https://api.github.com/repos/acme/repo/pulls?state=open&per_page=100']);
   });
@@ -459,9 +442,8 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
   test('TokenResolver preserves secrets when env token fails 401 and deduplicates concurrent re-auth prompts', async () => {
     let secretValue: string | undefined = 'valid-stored-secret';
     let promptCalls = 0;
-    const resolver = new TokenResolver({
+    const resolver = makeResolver({
       getEnvToken: () => 'bad-env-token',
-      getGhToken: async () => undefined,
       secrets: {
         get: async () => secretValue,
         store: async (_k, v) => {
@@ -476,7 +458,6 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
         await new Promise((r) => setTimeout(r, 10));
         return 'new-override-pat';
       },
-      notify: () => {},
     });
 
     expect(await resolver.getToken()).toBe('bad-env-token');
@@ -488,38 +469,35 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
   test('findOpenPrsForBranch fast-paths head filter and fetchAllPages parallelizes rel=last pages', async () => {
     const requested: string[] = [];
-    const client = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (input: any) => {
-        const url = typeof input === 'string' ? input : input.url;
-        requested.push(url);
-        if (url.includes('head=acme%3Afeat')) {
-          return new Response(
-            JSON.stringify([{ number: 88, title: 'Direct', head: { ref: 'feat', sha: 's88' }, base: { ref: 'main' } }]),
-            { status: 200 }
-          );
-        }
-        if (url.includes('/pulls/88/files') && !url.includes('&page=')) {
-          return new Response(JSON.stringify([{ filename: '1.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+a' }]), {
-            status: 200,
-            headers: {
-              Link: '<https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=3>; rel="last"',
-            },
-          });
-        }
-        if (url.includes('page=2')) {
-          return new Response(JSON.stringify([{ filename: '2.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+b' }]), {
-            status: 200,
-          });
-        }
-        if (url.includes('page=3')) {
-          return new Response(JSON.stringify([{ filename: '3.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+c' }]), {
-            status: 200,
-          });
-        }
-        return new Response('[]', { status: 200 });
-      }) as unknown as typeof fetch
-    );
+    const client = makeClient(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      requested.push(url);
+      if (url.includes('head=acme%3Afeat')) {
+        return new Response(
+          JSON.stringify([{ number: 88, title: 'Direct', head: { ref: 'feat', sha: 's88' }, base: { ref: 'main' } }]),
+          { status: 200 }
+        );
+      }
+      if (url.includes('/pulls/88/files') && !url.includes('&page=')) {
+        return new Response(JSON.stringify([{ filename: '1.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+a' }]), {
+          status: 200,
+          headers: {
+            Link: '<https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=3>; rel="last"',
+          },
+        });
+      }
+      if (url.includes('page=2')) {
+        return new Response(JSON.stringify([{ filename: '2.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+b' }]), {
+          status: 200,
+        });
+      }
+      if (url.includes('page=3')) {
+        return new Response(JSON.stringify([{ filename: '3.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+c' }]), {
+          status: 200,
+        });
+      }
+      return new Response('[]', { status: 200 });
+    });
 
     const prs = await client.findOpenPrsForBranch('acme', 'repo', 'feat');
     expect(prs.map((p) => p.pullNumber)).toEqual([88]);
@@ -528,13 +506,10 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     const pr = await client.loadPrContext('acme', 'repo', prs[0]!);
     expect(Array.from(pr.files.keys())).toEqual(['1.ts', '2.ts', '3.ts']);
 
-    const rawClient = new GitHubClient(
-      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
-      (async (_url: any, init?: any) => {
-        expect(init.headers.Accept).toBe('application/vnd.github.raw+json');
-        return new Response('base line 1\nbase line 2\n', { status: 200 });
-      }) as unknown as typeof fetch
-    );
+    const rawClient = makeClient(async (_url, init) => {
+      expect(init.headers.Accept).toBe('application/vnd.github.raw+json');
+      return new Response('base line 1\nbase line 2\n', { status: 200 });
+    });
     expect(await rawClient.getFileContentAtRef('acme', 'repo', 'src/a.ts', 'main')).toBe('base line 1\nbase line 2\n');
 
     const runner = async (_cwd: string, args: string[]) => {

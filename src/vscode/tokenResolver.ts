@@ -6,13 +6,13 @@ const execFileAsync = promisify(execFile);
 const SECRET_KEY = 'prReview.githubToken';
 const GH_CLI_TIMEOUT_MS = 2500;
 
-export interface SecretStorageLike {
+interface SecretStorageLike {
   get(key: string): Thenable<string | undefined> | Promise<string | undefined>;
   store(key: string, value: string): Thenable<void> | Promise<void>;
   delete(key: string): Thenable<void> | Promise<void>;
 }
 
-export interface TokenResolverDeps {
+interface TokenResolverDeps {
   getEnvToken: () => string | undefined;
   getGhToken: () => Promise<string | undefined>;
   secrets?: SecretStorageLike;
@@ -35,6 +35,7 @@ function mayBeInSecretStorage(source: TokenSource | undefined): boolean {
   return source === 'secrets' || source === 'override' || source === 'memory';
 }
 
+// Never writes a token to plaintext workspaceState; concurrent 401s share one re-auth prompt.
 export class TokenResolver {
   private memoryOnlyToken: string | undefined;
   private sessionOverride: string | undefined;
@@ -74,7 +75,7 @@ export class TokenResolver {
     if (this.sessionOverride) return { source: 'override', token: this.sessionOverride };
     const envToken = this.envToken();
     if (envToken) return { source: 'env', token: envToken };
-    const storedToken = await this.readStoredTokenSafely();
+    const storedToken = trimmedOrUndefined(await this.safeSecret(() => this.deps.secrets?.get(SECRET_KEY)));
     if (storedToken) return { source: 'secrets', token: storedToken };
     const ghToken = await this.resolveGhToken();
     if (ghToken) return { source: 'gh', token: ghToken };
@@ -83,21 +84,12 @@ export class TokenResolver {
   }
 
   private envToken(): string | undefined {
-    if (this.ignoreEnv) return undefined;
-    return trimmedOrUndefined(this.deps.getEnvToken());
-  }
-
-  private async readStoredTokenSafely(): Promise<string | undefined> {
-    if (!this.deps.secrets) return undefined;
-    try {
-      return trimmedOrUndefined(await this.deps.secrets.get(SECRET_KEY));
-    } catch {
-      return undefined;
-    }
+    return this.ignoreEnv ? undefined : trimmedOrUndefined(this.deps.getEnvToken());
   }
 
   private resolveGhToken(): Promise<string | undefined> {
     if (this.ignoreGh) return Promise.resolve(undefined);
+    // Stored before the await so concurrent callers share one `gh` run.
     this.sharedGhTokenLookup ??= this.deps.getGhToken().then(trimmedOrUndefined, () => undefined);
     return this.sharedGhTokenLookup;
   }
@@ -126,19 +118,17 @@ export class TokenResolver {
     }
     this.sessionOverride = undefined;
     this.memoryOnlyToken = undefined;
-    if (mayBeInSecretStorage(rejectedSource)) await this.deleteStoredTokenSafely();
-  }
-
-  private async deleteStoredTokenSafely(): Promise<void> {
-    try {
-      await this.deps.secrets?.delete(SECRET_KEY);
-    } catch {
-      return;
-    }
+    if (mayBeInSecretStorage(rejectedSource)) await this.safeSecret(() => this.deps.secrets?.delete(SECRET_KEY));
   }
 
   private async persistToken(token: string): Promise<void> {
-    if (await this.tryStoreInSecretStorage(token)) {
+    const stored =
+      this.deps.secrets &&
+      (await this.safeSecret(async () => {
+        await this.deps.secrets!.store(SECRET_KEY, token);
+        return true;
+      }));
+    if (stored) {
       this.lastSource = 'secrets';
       return;
     }
@@ -149,13 +139,13 @@ export class TokenResolver {
     );
   }
 
-  private async tryStoreInSecretStorage(token: string): Promise<boolean> {
-    if (!this.deps.secrets) return false;
+  // A stripped-down fork's secret storage may throw; callers then fall back to keeping the token in memory.
+  private async safeSecret<T>(op: () => Thenable<T> | Promise<T> | undefined): Promise<T | undefined> {
+    if (!this.deps.secrets) return undefined;
     try {
-      await this.deps.secrets.store(SECRET_KEY, token);
-      return true;
+      return await op();
     } catch {
-      return false;
+      return undefined;
     }
   }
 }

@@ -8,7 +8,7 @@ const execFileAsync = promisify(execFile);
 // execFile's 1 MB default would silently push larger files to the GitHub API fallback.
 const GIT_SHOW_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
-export type GitRunner = (cwd: string, args: string[]) => Promise<string>;
+type GitRunner = (cwd: string, args: string[]) => Promise<string>;
 
 export interface RepoContext {
   repoRoot: string;
@@ -44,10 +44,6 @@ function resolveSymlinks(targetPath: string): string {
   }
 }
 
-function toForwardSlashes(filePath: string): string {
-  return filePath.replace(/\\/g, '/');
-}
-
 function isInsideRoot(relativePath: string): boolean {
   return relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
 }
@@ -58,9 +54,9 @@ export function normalizeRepoRelativePath(repoRoot: string, targetPath: string):
   }
   // Hot path: plain paths inside the root need no filesystem calls.
   const relativePath = path.relative(repoRoot, targetPath);
-  if (isInsideRoot(relativePath)) return toForwardSlashes(relativePath);
+  if (isInsideRoot(relativePath)) return toPosixPath(relativePath);
   // Outside the root as written: one side may sit behind a symlink (/var vs /private/var on macOS).
-  return toForwardSlashes(path.relative(resolveSymlinks(repoRoot), resolveSymlinks(targetPath)));
+  return path.relative(resolveSymlinks(repoRoot), resolveSymlinks(targetPath)).replace(/\\/g, '/');
 }
 
 export async function resolveRepoRoot(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {

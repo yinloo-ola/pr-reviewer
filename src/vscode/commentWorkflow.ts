@@ -5,7 +5,7 @@ import { GitHubApiError, findCommentsOutsideDiff } from '../core/githubClient';
 import { carryOverComments } from '../core/reviewCarryOver';
 import { prReviewKey } from '../core/reviewStore';
 import type { PendingComment, PrContext, ReviewEvent } from '../core/types';
-import { CommentHost } from './commentHost';
+import { CommentHost, truncatePreview } from './commentHost';
 import type { HeadChanges, PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
 
@@ -15,7 +15,6 @@ interface Verdict {
 }
 
 const HTTP_UNPROCESSABLE = 422;
-const PREVIEW_LENGTH = 60;
 const VERDICT_CHOICES: Array<{ label: string; value: ReviewEvent }> = [
   { label: 'COMMENT — General review feedback', value: 'COMMENT' },
   { label: 'APPROVE — Approve pull request', value: 'APPROVE' },
@@ -278,7 +277,7 @@ function managePickItems(comments: readonly PendingComment[]) {
   return [
     ...comments.map((comment) => ({
       label: `${comment.filePath}:L${comment.line}`,
-      description: preview(comment.body),
+      description: truncatePreview(comment.body, 60),
       comment: comment as PendingComment | undefined,
       clearAll: false,
     })),
@@ -289,10 +288,6 @@ function managePickItems(comments: readonly PendingComment[]) {
       clearAll: true,
     },
   ];
-}
-
-function preview(text: string): string {
-  return text.length > PREVIEW_LENGTH ? `${text.slice(0, PREVIEW_LENGTH - 3)}...` : text;
 }
 
 async function askVerdict(pr: PrContext): Promise<Verdict | undefined> {

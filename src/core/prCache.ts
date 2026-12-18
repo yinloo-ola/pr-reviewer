@@ -1,33 +1,18 @@
 import type { StateStorageLike } from './reviewStore';
 import { createSerialQueue } from './serialQueue';
-import type { PrContext, PrFileClassification, PrFileDiff } from './types';
+import type { PrContext, PrFileDiff } from './types';
 
 const CACHE_KEY = 'prReview.prCache.v2';
 const LEGACY_CACHE_KEYS = ['prReview.prCache.v1'];
 // Only the most recently written branches are kept, so workspace storage stays bounded.
 const DEFAULT_MAX_ENTRIES = 20;
 
-interface CachedPrEntry {
-  owner: string;
-  repo: string;
-  pullNumber: number;
-  title: string;
-  headRef: string;
-  headSha: string;
-  baseRef: string;
-  baseSha?: string;
-  headOwner?: string;
-  nodeId?: string;
-  filesTruncated?: boolean;
-  files: Array<{
-    filePath: string;
-    status: string;
-    classification: PrFileClassification;
-    changedLines: number[];
-    commentableLines: number[];
-    previousPath?: string;
-  }>;
-}
+type CachedPrFile = Omit<PrFileDiff, 'changedLines' | 'commentableLines'> & {
+  changedLines: number[];
+  commentableLines: number[];
+};
+
+type CachedPrEntry = Omit<PrContext, 'files'> & { files: CachedPrFile[] };
 
 type CachedEntriesOldestFirst = Record<string, CachedPrEntry>;
 

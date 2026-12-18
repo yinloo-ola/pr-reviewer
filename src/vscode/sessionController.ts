@@ -11,8 +11,6 @@ import { ReviewProgress } from './reviewProgress';
 import { partialWorkspaceApi, ReviewSession, type ReviewUi } from './reviewSession';
 import { ReviewTreeProvider } from './reviewTree';
 
-const TRACK_IMMEDIATELY = 0;
-
 export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   readonly treeProvider: ReviewTreeProvider;
   private readonly session: ReviewSession;
@@ -120,10 +118,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
 
   private redrawMovedLines(filePath: string): void {
     this.decorations.refreshFile(filePath);
-    this.comments.host.refreshPositions();
+    this.comments.host.refreshPositions(filePath);
     if (!this.treeProvider.hasLoaded || this.treeProvider.isExpanding(filePath)) return;
     const summary = this.progress.summaryFor(filePath);
-    if (summary) this.treeProvider.refreshForFile(summary);
+    if (summary) this.treeProvider.refreshForFile(summary, { onlyIfDisplayChanged: true });
   }
 
   private async ensureFileMapped(filePath: string): Promise<void> {
@@ -145,7 +143,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   }
 
   private trackVisibleDocuments(): void {
-    for (const editor of getAllOpenEditors()) this.session.drift.track(editor.document, TRACK_IMMEDIATELY);
+    for (const editor of getAllOpenEditors()) this.session.drift.track(editor.document, 0);
   }
 
   private showProgressInTreeHeader(summaries: readonly FileReviewSummary[]): void {
@@ -175,7 +173,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private followEditors(): void {
     const workspaceApi = partialWorkspaceApi();
     if (typeof workspaceApi.onDidChangeTextDocument === 'function') {
-      const listener = workspaceApi.onDidChangeTextDocument((event) => this.session.drift.track(event.document));
+      const listener = workspaceApi.onDidChangeTextDocument((event) => {
+        if (event.document.uri?.scheme && event.document.uri.scheme !== 'file') return;
+        this.session.drift.track(event.document);
+      });
       this.disposables.push(listener);
     }
     this.disposables.push(

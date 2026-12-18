@@ -11,6 +11,7 @@ const DIFF_VIEW_SETTING = 'openInDiffView';
 
 export class FileOpener implements vscode.Disposable {
   private readonly baseContentRegistration: vscode.Disposable | undefined;
+  private readonly baseProvider: PrBaseContentProvider | undefined;
   // Hosts without a configuration API keep the diff-view choice in memory.
   private diffViewWhenHostHasNoSettings = true;
 
@@ -19,7 +20,9 @@ export class FileOpener implements vscode.Disposable {
     private readonly progress: ReviewProgress,
     private readonly decorations: DecorationManager
   ) {
-    this.baseContentRegistration = registerBaseContentProvider(session);
+    const base = registerBaseContentProvider(session);
+    this.baseContentRegistration = base?.registration;
+    this.baseProvider = base?.provider;
   }
 
   async openUnreviewed(
@@ -31,6 +34,8 @@ export class FileOpener implements vscode.Disposable {
     await this.session.switchToActiveEditorRepo();
     const diffPr = this.prForDiffView();
     if (classification === 'removed') return this.showDeletedFile(filePath, diffPr);
+    const baseUri = diffPr ? buildPrBaseUri(diffPr, filePath, { status: diffPr.files.get(filePath)?.status }) : undefined;
+    if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
     const document = await this.openOrWarn(filePath);
     if (!document) return;
     await this.session.drift.sync(document);
@@ -38,11 +43,10 @@ export class FileOpener implements vscode.Disposable {
     const nothingToReview = status === 'reviewed' || unreviewedRanges.length === 0;
     this.showAmberHighlights(filePath, !nothingToReview);
     const jumpRange = this.editorRangeOf(filePath, focusRange ?? unreviewedRanges[0]);
-    const openedInDiff = diffPr ? await this.openDiff(diffPr, filePath, document, jumpRange) : false;
+    const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
     const editor = openedInDiff ? undefined : await vscode.window.showTextDocument(document);
     // Not forced: if the host already drew the newly shown editor, skip a second draw.
-    const forceRedraw = false;
-    this.decorations.refreshAllVisible(forceRedraw);
+    this.decorations.refreshAllVisible(false);
     if (nothingToReview) return showFullyReviewed(filePath, status);
     if (editor && jumpRange) revealAt(editor, jumpRange);
     const displayedRanges = this.session.drift
@@ -109,21 +113,26 @@ export class FileOpener implements vscode.Disposable {
     pr: PrContext,
     filePath: string,
     document: vscode.TextDocument,
-    jumpRange: vscode.Range | undefined
+    jumpRange: vscode.Range | undefined,
+    baseUri: vscode.Uri
   ): Promise<boolean> {
-    const baseUri = buildPrBaseUri(pr, filePath, { status: pr.files.get(filePath)?.status });
     const title = `${path.posix.basename(filePath)} (${pr.baseRef} ↔ PR #${pr.pullNumber})`;
     const options = jumpRange ? { selection: jumpRange } : undefined;
     return runDiffCommand(baseUri, document.uri, title, options);
   }
 }
 
-function registerBaseContentProvider(session: ReviewSession): vscode.Disposable | undefined {
+function registerBaseContentProvider(
+  session: ReviewSession
+): { registration: vscode.Disposable; provider: PrBaseContentProvider } | undefined {
   const workspaceApi = partialWorkspaceApi();
   if (typeof workspaceApi.registerTextDocumentContentProvider !== 'function') return undefined;
   if (typeof vscode.Uri?.from !== 'function') return undefined;
   const provider = new PrBaseContentProvider(session.github, () => session.repo.root);
-  return workspaceApi.registerTextDocumentContentProvider(PR_BASE_SCHEME, provider);
+  return {
+    registration: workspaceApi.registerTextDocumentContentProvider(PR_BASE_SCHEME, provider),
+    provider,
+  };
 }
 
 function openDeletedFileDiff(pr: PrContext, filePath: string): Promise<boolean> {

@@ -1,6 +1,6 @@
 import type { PrFileClassification, PrFileDiff } from './types';
 
-interface GitHubPrFile {
+export interface GitHubPullFileDto {
   filename: string;
   previous_filename?: string;
   status: string;
@@ -48,11 +48,11 @@ export function parsePatchLineSets(patch?: string): {
   return { changedLines, commentableLines };
 }
 
-function totalChangesOf(file: GitHubPrFile): number {
+function totalChangesOf(file: GitHubPullFileDto): number {
   return (file.changes ?? 0) + (file.additions ?? 0) + (file.deletions ?? 0);
 }
 
-function classify(file: GitHubPrFile, changedLineCount: number): PrFileClassification {
+function classify(file: GitHubPullFileDto, changedLineCount: number): PrFileClassification {
   if (file.status === 'removed') return 'removed';
   if (file.patch !== undefined) return changedLineCount === 0 ? 'deletions-only' : 'diff';
   const totalChanges = totalChangesOf(file);
@@ -61,7 +61,7 @@ function classify(file: GitHubPrFile, changedLineCount: number): PrFileClassific
   return 'binary';
 }
 
-export function classifyPrFile(file: GitHubPrFile): PrFileDiff {
+export function classifyPrFile(file: GitHubPullFileDto): PrFileDiff {
   const { changedLines, commentableLines } = parsePatchLineSets(file.patch);
   return {
     filePath: toPosixPath(file.filename),

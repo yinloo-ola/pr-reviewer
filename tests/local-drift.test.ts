@@ -47,3 +47,34 @@ test('retryFailedReads lets a manual refresh retry failed PR reads immediately',
   expect(reads).toBe(2);
   expect(drift.editorLineOf('a.ts', 1)).toBe(2);
 });
+
+test('sync skips getText when document version has not changed', async () => {
+  let getTextCalls = 0;
+  const pr = { headSha: 'h1', files: new Map([['a.ts', { classification: 'diff' }]]) } as any;
+  const drift = new LocalDrift({
+    getPr: () => pr,
+    fileKeyOf: () => 'a.ts',
+    readPrText: async () => 'a\nb\n',
+    onChanged: () => {},
+  });
+  let text = 'typed\na\nb\n';
+  const doc: any = {
+    uri: { scheme: 'file' },
+    version: 1,
+    getText: () => {
+      getTextCalls++;
+      return text;
+    },
+  };
+
+  await drift.sync(doc);
+  await drift.sync(doc);
+  expect(getTextCalls).toBe(1);
+  expect(drift.editorLineOf('a.ts', 1)).toBe(2);
+
+  doc.version = 2;
+  text = 'typed\nmore\na\nb\n';
+  await drift.sync(doc);
+  expect(getTextCalls).toBe(2);
+  expect(drift.editorLineOf('a.ts', 1)).toBe(3);
+});

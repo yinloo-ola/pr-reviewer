@@ -8,13 +8,12 @@ import type { LocalDrift } from './localDrift';
 const COMMENT_CONTROLLER_ID = 'fork-pr-reviewer';
 const COMMENT_CONTROLLER_LABEL = 'PR Review';
 const PREVIEW_MAX_CHARS = 40;
-const PREVIEW_ELLIPSIS = '...';
 
-export interface CommentHostCallbacks {
+interface CommentHostCallbacks {
   resolveFileKey: (docOrUri: vscode.TextDocument | vscode.Uri) => string | undefined;
   resolveRepoRoot: () => string | undefined;
   getActivePr: () => PrContext | undefined;
-  prToEditorLines: Pick<LocalDrift, 'editorLineOf' | 'nearestEditorLineIndex'>;
+  prToEditorLines: Pick<LocalDrift, 'editorRangesOf' | 'nearestEditorLineIndex'>;
   getPendingComments: () => readonly PendingComment[];
   onDeleteComment: (commentId: string) => Promise<void>;
 }
@@ -71,9 +70,9 @@ function nativeCommentFromCommandArg(arg: unknown): NativePendingComment | undef
   return candidate as NativePendingComment | undefined;
 }
 
-function shortPreview(body: string): string {
-  if (body.length <= PREVIEW_MAX_CHARS) return body;
-  return `${body.slice(0, PREVIEW_MAX_CHARS - PREVIEW_ELLIPSIS.length)}${PREVIEW_ELLIPSIS}`;
+export function truncatePreview(body: string, maxChars = PREVIEW_MAX_CHARS): string {
+  if (body.length <= maxChars) return body;
+  return `${body.slice(0, maxChars - 3)}...`;
 }
 
 function fallbackHoverMessage(comment: PendingComment): vscode.MarkdownString {
@@ -116,9 +115,24 @@ export class CommentHost implements vscode.Disposable {
     return [...this.threadsByKey.values()].includes(thread);
   }
 
-  refreshPositions(): void {
-    this.askHostToRequeryCommentingRanges();
-    this.syncAll();
+  refreshPositions(filePath?: string): void {
+    if (this.callbacks.getActivePr()) this.askHostToRequeryCommentingRanges();
+    if (!filePath) {
+      this.syncAll();
+      return;
+    }
+    if (this.nativeController) {
+      this.repositionFileThreads(filePath);
+      return;
+    }
+    const fileComments = this.callbacks.getPendingComments().filter((comment) => comment.filePath === filePath);
+    if (fileComments.length === 0) return;
+    this.revision++;
+    for (const editor of getAllOpenEditors()) {
+      if (this.callbacks.resolveFileKey(editor.document) === filePath) {
+        this.syncFallbackEditor(editor, fileComments, true);
+      }
+    }
   }
 
   syncVisibleEditorsIfNeeded(): void {
@@ -166,19 +180,22 @@ export class CommentHost implements vscode.Disposable {
     if (!pr) {
       return [new vscode.Range(0, 0, Math.max(0, document.lineCount - 1), 0)];
     }
-    const editorLines = this.editorLinesOfCommentableLines(pr, repoFileKey);
-    if (editorLines.size === 0) return [];
+    const commentable = pr.files.get(repoFileKey)?.commentableLines;
+    if (!commentable || commentable.size === 0) return [];
     // Coalesced into hunk ranges so gutter hit-testing stays O(hunks).
-    return rangesOfLines(editorLines).map((range) => new vscode.Range(range.startLine - 1, 0, range.endLine - 1, 0));
+    return this.callbacks.prToEditorLines
+      .editorRangesOf(repoFileKey, rangesOfLines(commentable))
+      .map((range) => new vscode.Range(range.startLine - 1, 0, range.endLine - 1, 0));
   }
 
-  private editorLinesOfCommentableLines(pr: PrContext, fileKey: string): Set<number> {
-    const editorLines = new Set<number>();
-    for (const prLine of pr.files.get(fileKey)?.commentableLines ?? []) {
-      const editorLine = this.callbacks.prToEditorLines.editorLineOf(fileKey, prLine);
-      if (editorLine) editorLines.add(editorLine);
+  private repositionFileThreads(filePath: string): void {
+    for (const [threadKey, thread] of this.threadsByKey) {
+      const sep = threadKey.lastIndexOf(':');
+      if (sep < 0 || threadKey.slice(0, sep) !== filePath) continue;
+      const prLine = Number.parseInt(threadKey.slice(sep + 1), 10);
+      const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(filePath, prLine);
+      if (thread.range?.start.line !== lineIndex) thread.range = zeroWidthRangeAt(lineIndex);
     }
-    return editorLines;
   }
 
   private syncNativeThreads(controller: vscode.CommentController, comments: readonly PendingComment[]): void {
@@ -255,7 +272,7 @@ export class CommentHost implements vscode.Disposable {
       hoverMessage: fallbackHoverMessage(comment),
       renderOptions: {
         after: {
-          contentText: `  💬 ${shortPreview(comment.body)}`,
+          contentText: `  💬 ${truncatePreview(comment.body)}`,
           color: new vscode.ThemeColor('prReview.unreviewedForeground'),
           fontStyle: 'italic',
         },

@@ -82,7 +82,12 @@ export class ReviewSession {
   }
 
   async switchToActiveEditorRepo(): Promise<void> {
-    await this.repo.switchTo(vscode.window.activeTextEditor?.document.uri.fsPath);
+    const uri = vscode.window.activeTextEditor?.document.uri;
+    if (uri?.scheme && uri.scheme !== 'file') {
+      if (!this.repo.root) await this.repo.switchTo(undefined);
+      return;
+    }
+    await this.repo.switchTo(uri?.fsPath);
   }
 
   private forgetPr(): void {

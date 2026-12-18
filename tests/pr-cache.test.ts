@@ -1,18 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import { PrCache } from '../src/core/prCache';
 import type { PrContext } from '../src/core/types';
+import { createMemoryMemento } from './helpers/vscodeMock';
 
 function mementoWithAsyncWrites() {
-  const data = new Map<string, unknown>();
-  return {
-    data,
-    get: <T>(key: string, fallback?: T): T => (data.has(key) ? (data.get(key) as T) : (fallback as T)),
-    update: async (key: string, value: unknown) => {
-      await new Promise((r) => setTimeout(r, 5));
-      if (value === undefined) data.delete(key);
-      else data.set(key, structuredClone(value));
-    },
-  };
+  const { storeMap, storage } = createMemoryMemento(5);
+  return { data: storeMap, ...storage };
 }
 
 function pr(pullNumber: number): PrContext {

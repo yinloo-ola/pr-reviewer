@@ -1,4 +1,4 @@
-import { classifyPrFile } from './diff';
+import { classifyPrFile, type GitHubPullFileDto } from './diff';
 import type { HeadChangeFile } from './reviewCarryOver';
 import type { PendingComment, PrContext, PrFileDiff, PrSummary, ReviewEvent } from './types';
 
@@ -34,16 +34,6 @@ interface GitHubPullDto {
   state?: string;
 }
 
-interface GitHubPullFileDto {
-  filename: string;
-  previous_filename?: string;
-  status: string;
-  patch?: string;
-  additions?: number;
-  deletions?: number;
-  changes?: number;
-}
-
 interface GitHubCompareDto {
   status?: string;
   files?: GitHubPullFileDto[];
@@ -55,7 +45,7 @@ interface GraphQlRequest {
   variables: Record<string, unknown>;
 }
 
-export interface TokenProvider {
+interface TokenProvider {
   getToken(): Promise<string | undefined>;
   onUnauthorized(): Promise<string | undefined>;
 }
@@ -71,7 +61,7 @@ export class GitHubApiError extends Error {
   }
 }
 
-export interface PrMatchResult {
+interface PrMatchResult {
   matched?: PrSummary;
   candidates: PrSummary[];
 }
@@ -397,10 +387,11 @@ export class GitHubClient {
   }
 
   async loadPrContext(owner: string, repo: string, pullNumberOrSummary: number | PrSummary): Promise<PrContext> {
-    const summary = await this.resolveSummary(owner, repo, pullNumberOrSummary);
-    const fileDtos = await this.fetchAllPages<GitHubPullFileDto>(
-      `${repoUrl(owner, repo)}/pulls/${summary.pullNumber}/files?per_page=100`
-    );
+    const pullNumber = typeof pullNumberOrSummary === 'number' ? pullNumberOrSummary : pullNumberOrSummary.pullNumber;
+    const [summary, fileDtos] = await Promise.all([
+      this.resolveSummary(owner, repo, pullNumberOrSummary),
+      this.fetchAllPages<GitHubPullFileDto>(`${repoUrl(owner, repo)}/pulls/${pullNumber}/files?per_page=100`),
+    ]);
     const files = classifyFiles(fileDtos);
     const isTruncated = fileDtos.length >= GITHUB_PR_MAX_LISTED_FILES;
     return { ...summary, owner, repo, files, ...(isTruncated ? { filesTruncated: true } : {}) };

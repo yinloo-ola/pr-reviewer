@@ -14,10 +14,7 @@ interface BaseFileRequest {
   headSha: string;
 }
 
-function stripLeadingSlashes(filePath: string): string {
-  return filePath.replace(/^\/+/, '');
-}
-
+// A renamed file's base content lives at its old path.
 function pathOnBaseSide(pr: PrContext, filePath: string): string {
   return pr.files.get(filePath)?.previousPath ?? filePath;
 }
@@ -40,7 +37,7 @@ export function buildPrBaseUri(
   });
   return vscode.Uri.from({
     scheme: PR_BASE_SCHEME,
-    path: `/${stripLeadingSlashes(filePath)}`,
+    path: `/${filePath.replace(/^\/+/, '')}`,
     query: params.toString(),
   });
 }
@@ -51,7 +48,7 @@ function hasNoBaseSide(params: URLSearchParams): boolean {
 
 function parseBaseFileRequest(uri: vscode.Uri, params: URLSearchParams): BaseFileRequest {
   return {
-    filePath: params.get('basePath') || stripLeadingSlashes(uri.path),
+    filePath: params.get('basePath') || uri.path.replace(/^\/+/, ''),
     owner: params.get('owner') ?? '',
     repo: params.get('repo') ?? '',
     baseRef: params.get('baseRef') ?? '',
@@ -71,8 +68,11 @@ function readFromLocalGit(repoRoot: string, mergeBase: string | undefined, reque
   return readFileAtGitRef(repoRoot, refsToTry, request.filePath);
 }
 
+// The base side is the merge-base of the PR's base and head (what GitHub diffs against), so commits that landed on
+// the base branch after the PR branched never show up as reverse changes. Local git first, then GitHub.
 export class PrBaseContentProvider implements vscode.TextDocumentContentProvider {
   private readonly cache = new Map<string, string>();
+  private readonly inFlight = new Map<string, Promise<string>>();
   private readonly mergeBaseByPair = new Map<string, Promise<string | undefined>>();
 
   constructor(
@@ -89,6 +89,15 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     const cached = this.cache.get(cacheKey);
     if (cached !== undefined) return cached;
 
+    let pending = this.inFlight.get(cacheKey);
+    if (!pending) {
+      pending = this.loadAndCache(cacheKey, request).finally(() => this.inFlight.delete(cacheKey));
+      this.inFlight.set(cacheKey, pending);
+    }
+    return pending;
+  }
+
+  private async loadAndCache(cacheKey: string, request: BaseFileRequest): Promise<string> {
     const content = await this.readBaseSide(request);
     if (content === undefined) return '';
     this.cache.set(cacheKey, content);

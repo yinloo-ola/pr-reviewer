@@ -76,7 +76,7 @@ export class RepoTracker {
   }
 
   isInActiveRepo(fsPath: string): boolean {
-    const root = this.knownRootFor(directoryOf(fsPath));
+    const root = this.knownRootFor(path.dirname(fsPath));
     return root !== undefined && root === this.activeRoot;
   }
 

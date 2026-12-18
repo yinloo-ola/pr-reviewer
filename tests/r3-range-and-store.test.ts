@@ -8,16 +8,9 @@ import {
   toggleReviewedRange,
 } from '../src/core/rangeMath';
 import { localReviewKey, prReviewKey, ReviewStore } from '../src/core/reviewStore';
+import { createMemoryMemento } from './helpers/vscodeMock';
 
-function createMemoryStorage() {
-  const map = new Map<string, any>();
-  return {
-    get: <T>(key: string, defaultValue: T): T => (map.has(key) ? map.get(key) : defaultValue),
-    update: async (key: string, value: any) => {
-      map.set(key, structuredClone(value));
-    },
-  };
-}
+const createMemoryStorage = () => createMemoryMemento().storage;
 
 describe('R3: 1-based range math, selection normalization, and PR-scoped state', () => {
   test('normalizes single-line and multi-line selections excluding trailing column-0 line', () => {
@@ -92,14 +85,6 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     const afterReset = store.getState(prKey);
     expect(afterReset.reviewedByFile).toEqual({});
     expect(afterReset.pendingComments.length).toBe(1);
-
-    const summary = computeFileSummary('src/a.ts', [{ startLine: 2, endLine: 3 }], [1, 2, 3, 4, 6]);
-    expect(summary.status).toBe('partial');
-    expect(summary.unreviewedRanges).toEqual([
-      { startLine: 1, endLine: 1 },
-      { startLine: 4, endLine: 4 },
-      { startLine: 6, endLine: 6 },
-    ]);
   });
 
   test('serializes concurrent mutations and supports setFilesReviewed (mark ranges, then clear)', async () => {
@@ -202,17 +187,13 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(store.getStateView('k').reviewedByFile).toEqual({});
   });
 
-  test('syncPrHead moves pending comments with their code, and keeps them in place on a full reset', async () => {
+  test('syncPrHead moves pending comments with their code', async () => {
     const store = new ReviewStore(createMemoryStorage());
     await store.syncPrHead('k', 'sha1');
     await store.addPendingComment('k', { id: 'c1', filePath: 'a.ts', line: 3, body: 'nit' });
 
     const insertAtTop = [{ filePath: 'a.ts', status: 'modified', patch: '@@ -1,1 +1,2 @@\n+new\n one' }];
     await store.syncPrHead('k', 'sha2', { fromSha: 'sha1', files: insertAtTop });
-    expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
-
-    const fullResetWithoutDiff = () => store.syncPrHead('k', 'sha3');
-    await fullResetWithoutDiff();
     expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
   });
 });

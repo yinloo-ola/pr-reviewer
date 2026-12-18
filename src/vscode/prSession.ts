@@ -22,6 +22,7 @@ export function resolveActiveWorkspacePath(): string | undefined {
 export interface PrSessionResult {
   repo: RepoContext;
   pr?: PrContext;
+  /** GitHub was unreachable, or a quiet lookup could not decide: a missing `pr` does not mean the PR is gone. */
   lookupFailed?: boolean;
 }
 
@@ -87,6 +88,7 @@ async function detectPrForBranch(client: GitHubClient, repo: RepoContext, quiet:
   const openPrs = await client.findOpenPrsForBranch(repo.owner, repo.repo, repo.branch);
   const match = matchOpenPr(openPrs, { owner: repo.owner, branch: repo.branch, headSha: repo.headSha });
   const isAmbiguous = !match.matched && match.candidates.length > 1;
+  // Quiet (background) lookups show no notifications or pickers; an ambiguous match counts as undecided.
   if (isAmbiguous && quiet) return { repo, lookupFailed: true };
 
   const placeHolder = 'Multiple fork PRs match this branch. Select one to review:';

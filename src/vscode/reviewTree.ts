@@ -29,7 +29,7 @@ function groupCollapsibleState(status: ReviewStatus): vscode.TreeItemCollapsible
   return vscode.TreeItemCollapsibleState.Expanded;
 }
 
-export class GroupNode extends vscode.TreeItem {
+class GroupNode extends vscode.TreeItem {
   constructor(
     public readonly status: ReviewStatus,
     public readonly files: FileReviewSummary[]
@@ -82,7 +82,7 @@ function fileCollapsibleState(summary: FileReviewSummary): vscode.TreeItemCollap
 export class FileNode extends vscode.TreeItem {
   constructor(
     public readonly summary: FileReviewSummary,
-    unreviewedCount = summary.unreviewedRanges.length
+    unreviewedCount: number
   ) {
     super(path.posix.basename(summary.filePath), fileCollapsibleState(summary));
     const tag = zeroLineTag(summary.classification);
@@ -110,8 +110,8 @@ function rangeNodeId(filePath: string, displayRange: LineRange, prRange: LineRan
   return isUnshifted ? base : `${base}@${prRange.startLine}-${prRange.endLine}`;
 }
 
-export class RangeNode extends vscode.TreeItem {
-  constructor(filePath: string, displayRange: LineRange, prRange: LineRange = displayRange) {
+class RangeNode extends vscode.TreeItem {
+  constructor(filePath: string, displayRange: LineRange, prRange: LineRange) {
     super(rangeLabel(displayRange), vscode.TreeItemCollapsibleState.None);
     this.id = rangeNodeId(filePath, displayRange, prRange);
     this.description = 'Unreviewed';
@@ -194,7 +194,12 @@ function splitByFirstFolder(dir: string, files: FileReviewSummary[]) {
       directFiles.push(file);
       continue;
     }
-    filesByFolder.set(folder, [...(filesByFolder.get(folder) ?? []), file]);
+    let bucket = filesByFolder.get(folder);
+    if (!bucket) {
+      bucket = [];
+      filesByFolder.set(folder, bucket);
+    }
+    bucket.push(file);
   }
   return { directFiles, filesByFolder };
 }
@@ -229,7 +234,12 @@ function countFolderProgress(summaries: FileReviewSummary[]): Map<string, Folder
   return progressByFolder;
 }
 
-export interface TreeDriftAdapter {
+function formatDisplaySignature(summary: FileReviewSummary, mapped: readonly MappedLineRange[]): string {
+  const ranges = mapped.map(({ displayRange }) => `${displayRange.startLine}-${displayRange.endLine}`).join(',');
+  return `${summary.status}:${summary.reviewedLines}/${summary.totalLines}:${ranges}`;
+}
+
+interface TreeDriftAdapter {
   displayRangesOf(filePath: string, prRanges: readonly LineRange[]): MappedLineRange[];
   ensureFileMapped(filePath: string): Promise<void>;
 }
@@ -240,11 +250,12 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private cachedGroups: GroupNode[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
   private readonly expandingFiles = new Set<string>();
+  private readonly lastDisplaySigByFile = new Map<string, string>();
 
   constructor(
     private readonly getSummaries: () => Promise<FileReviewSummary[]>,
-    private readonly onLoaded?: (summaries: readonly FileReviewSummary[]) => void,
-    private readonly drift?: TreeDriftAdapter
+    private readonly onLoaded: (summaries: readonly FileReviewSummary[]) => void,
+    private readonly drift: TreeDriftAdapter
   ) {}
 
   get hasLoaded(): boolean {
@@ -255,19 +266,31 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     return this.expandingFiles.has(filePath);
   }
 
-  refresh(target?: TreeNode): void {
-    this._onDidChangeTreeData.fire(target);
+  refresh(): void {
+    this._onDidChangeTreeData.fire();
   }
 
-  refreshForFile(updatedSummary: FileReviewSummary): void {
+  refreshForFile(updatedSummary: FileReviewSummary, { onlyIfDisplayChanged = false } = {}): void {
     const isUpdatedFile = (file: FileReviewSummary) => file.filePath === updatedSummary.filePath;
     const unchangedGroup = this.cachedGroups.find(
       (group) => group.status === updatedSummary.status && group.files.some(isUpdatedFile)
     );
     if (!unchangedGroup) {
-      this._onDidChangeTreeData.fire();
+      if (!onlyIfDisplayChanged) this._onDidChangeTreeData.fire();
       return;
     }
+    const previousSig = this.lastDisplaySigByFile.get(updatedSummary.filePath);
+    if (onlyIfDisplayChanged && previousSig === undefined) {
+      // FileNode hasn't been rendered (collapsed folder/group); update cached summary without rebuilding the tree.
+      unchangedGroup.files[unchangedGroup.files.findIndex(isUpdatedFile)] = updatedSummary;
+      return;
+    }
+    const sig = formatDisplaySignature(
+      updatedSummary,
+      this.drift.displayRangesOf(updatedSummary.filePath, updatedSummary.unreviewedRanges)
+    );
+    if (onlyIfDisplayChanged && previousSig === sig) return;
+    this.lastDisplaySigByFile.set(updatedSummary.filePath, sig);
     unchangedGroup.files[unchangedGroup.files.findIndex(isUpdatedFile)] = updatedSummary;
     this._onDidChangeTreeData.fire(unchangedGroup);
   }
@@ -283,15 +306,14 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     if (element instanceof FileNode && hasUnreviewedRanges(element.summary)) {
       const { filePath, unreviewedRanges } = element.summary;
       await this.ensureMappedDuringExpand(filePath);
-      return this.mappedRangesOf(filePath, unreviewedRanges).map(
-        ({ displayRange, prRange }) => new RangeNode(filePath, displayRange, prRange)
-      );
+      return this.drift
+        .displayRangesOf(filePath, unreviewedRanges)
+        .map(({ displayRange, prRange }) => new RangeNode(filePath, displayRange, prRange));
     }
     return [];
   }
 
   private async ensureMappedDuringExpand(filePath: string): Promise<void> {
-    if (!this.drift) return;
     this.expandingFiles.add(filePath);
     try {
       await this.drift.ensureFileMapped(filePath);
@@ -300,16 +322,12 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
   }
 
-  private mappedRangesOf(filePath: string, prRanges: readonly LineRange[]): MappedLineRange[] {
-    if (!this.drift) return prRanges.map((range) => ({ displayRange: range, prRange: range }));
-    return this.drift.displayRangesOf(filePath, prRanges);
-  }
-
   private async loadStatusGroups(): Promise<GroupNode[]> {
     const summaries = await this.getSummaries();
+    this.lastDisplaySigByFile.clear();
     this.cachedGroups = groupByStatus(summaries);
     this.wholePrFolderProgress = countFolderProgress(summaries);
-    this.onLoaded?.(summaries);
+    this.onLoaded(summaries);
     return this.cachedGroups;
   }
 
@@ -321,8 +339,9 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   private fileNode(summary: FileReviewSummary): FileNode {
-    const count = this.mappedRangesOf(summary.filePath, summary.unreviewedRanges).length;
-    return new FileNode(summary, count);
+    const mapped = this.drift.displayRangesOf(summary.filePath, summary.unreviewedRanges);
+    this.lastDisplaySigByFile.set(summary.filePath, formatDisplaySignature(summary, mapped));
+    return new FileNode(summary, mapped.length);
   }
 
   private folderNode(status: ReviewStatus, parentDir: string, folder: string, files: FileReviewSummary[]): FolderNode {

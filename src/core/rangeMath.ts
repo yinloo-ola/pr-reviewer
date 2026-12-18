@@ -1,6 +1,6 @@
 import type { FileReviewSummary, LineRange, PrFileClassification, ReviewStatus } from './types';
 
-export interface SelectionLike {
+interface SelectionLike {
   start: { line: number; character: number };
   end: { line: number; character: number };
 }
@@ -37,7 +37,7 @@ export function mergeRanges(ranges: readonly LineRange[]): LineRange[] {
   return merged;
 }
 
-export function isRangeFullyCovered(existing: LineRange[], selection: LineRange): boolean {
+function isRangeFullyCovered(existing: LineRange[], selection: LineRange): boolean {
   return mergeRanges(existing).some(
     (range) => selection.startLine >= range.startLine && selection.endLine <= range.endLine
   );
@@ -46,7 +46,7 @@ export function isRangeFullyCovered(existing: LineRange[], selection: LineRange)
 const rangesOverlap = (first: LineRange, second: LineRange) =>
   first.endLine >= second.startLine && first.startLine <= second.endLine;
 
-export function subtractRange(existing: LineRange[], target: LineRange): LineRange[] {
+function subtractRange(existing: LineRange[], target: LineRange): LineRange[] {
   const remaining: LineRange[] = [];
   for (const range of mergeRanges(existing)) {
     if (!rangesOverlap(range, target)) {
@@ -72,9 +72,16 @@ export function toggleReviewedRange(existing: LineRange[], selection: LineRange)
 
 const ascending = (first: number, second: number) => first - second;
 
+function isStrictlyAscending(lines: readonly number[]): boolean {
+  for (let i = 1; i < lines.length; i++) {
+    if (lines[i]! <= lines[i - 1]!) return false;
+  }
+  return true;
+}
+
 export function linesToRanges(lines: number[]): LineRange[] {
   if (lines.length === 0) return [];
-  const sorted = Array.from(new Set(lines)).sort(ascending);
+  const sorted = isStrictlyAscending(lines) ? lines : Array.from(new Set(lines)).sort(ascending);
   const ranges: LineRange[] = [];
   let start = sorted[0]!;
   let end = sorted[0]!;
@@ -199,7 +206,6 @@ function summaryWithoutTargetLines(
     totalLines: 0,
     reviewedLines: 0,
     classification,
-    wholeFileReviewed,
   };
 }
 

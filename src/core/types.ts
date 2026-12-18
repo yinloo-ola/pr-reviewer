@@ -62,7 +62,6 @@ export interface FileReviewSummary {
   totalLines: number;
   reviewedLines: number;
   classification: PrFileClassification | 'offline';
-  wholeFileReviewed?: boolean;
 }
 
 export interface PrReviewState {

@@ -8,6 +8,7 @@ import {
   mapRangesToDoc,
   mapRangeToPr,
   nearestDocLine,
+  splitLines,
 } from '../core/lineMap';
 import type { LineRange, PrContext } from '../core/types';
 
@@ -18,6 +19,7 @@ const FAILED_PR_TEXT_RETRY_MS = 30_000;
 interface MappedDocument {
   headSha: string;
   text: string;
+  docVersion?: number;
   map: LineMap | undefined;
 }
 
@@ -36,6 +38,7 @@ export class LocalDrift implements vscode.Disposable {
   private readonly typingPauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly failedReads = new Set<string>();
   private prTextReads: PrTextReads = new Map();
+  private prLinesCache = new Map<string, readonly string[]>();
   private prTextReadsHeadSha: string | undefined;
 
   constructor(
@@ -49,33 +52,59 @@ export class LocalDrift implements vscode.Disposable {
   ) {}
 
   track(doc: vscode.TextDocument, delayMs = TYPING_PAUSE_MS): void {
+    if (doc.uri?.scheme && doc.uri.scheme !== 'file') return;
     const filePath = this.deps.fileKeyOf(doc);
     if (!filePath) return;
+    const pr = this.deps.getPr();
+    const previous = this.mappedDocuments.get(filePath);
+    if (pr && this.matchesDocumentVersion(previous, pr.headSha, doc)) return;
     clearTimeout(this.typingPauseTimers.get(filePath));
     const timer = setTimeout(() => this.syncAfterTypingPause(filePath, doc), delayMs);
     this.typingPauseTimers.set(filePath, timer);
   }
 
   async sync(doc: vscode.TextDocument): Promise<void> {
+    if (doc.uri?.scheme && doc.uri.scheme !== 'file') return;
     const filePath = this.deps.fileKeyOf(doc);
     if (!filePath || typeof doc.getText !== 'function') return;
-    await this.syncWith(filePath, () => doc.getText());
+    const docVersion = typeof doc.version === 'number' ? doc.version : undefined;
+    await this.syncWith(filePath, () => doc.getText(), docVersion);
   }
 
   async syncText(filePath: string, text: string): Promise<void> {
-    await this.syncWith(filePath, () => text);
+    await this.syncWith(filePath, () => text, undefined);
   }
 
-  private async syncWith(filePath: string, readText: () => string): Promise<void> {
+  private matchesDocumentVersion(
+    previous: MappedDocument | undefined,
+    headSha: string,
+    doc: vscode.TextDocument
+  ): boolean {
+    return Boolean(
+      previous && previous.headSha === headSha && typeof doc.version === 'number' && previous.docVersion === doc.version
+    );
+  }
+
+  private async syncWith(
+    filePath: string,
+    readText: () => string,
+    docVersion: number | undefined
+  ): Promise<void> {
     const pr = this.deps.getPr();
     const previous = this.mappedDocuments.get(filePath);
     if (!pr || !isMappableInPr(pr, filePath)) {
       this.dropMap(filePath, previous);
       return;
     }
+    if (previous && previous.headSha === pr.headSha && docVersion !== undefined && previous.docVersion === docVersion) {
+      return;
+    }
     const text = readText();
-    if (previous && previous.headSha === pr.headSha && previous.text === text) return;
-    await this.remap(pr, filePath, text, previous);
+    if (previous && previous.headSha === pr.headSha && previous.text === text) {
+      if (docVersion !== undefined) previous.docVersion = docVersion;
+      return;
+    }
+    await this.remap(pr, filePath, text, docVersion, previous);
   }
 
   retryFailedReads(): void {
@@ -119,7 +148,13 @@ export class LocalDrift implements vscode.Disposable {
     this.sync(doc).catch(keepPreviousMapOnFailure);
   }
 
-  private async remap(pr: PrContext, filePath: string, text: string, previous: MappedDocument | undefined) {
+  private async remap(
+    pr: PrContext,
+    filePath: string,
+    text: string,
+    docVersion: number | undefined,
+    previous: MappedDocument | undefined
+  ) {
     const prText = await this.prText(pr, filePath);
     // A newer head took over meanwhile.
     if (this.isNoLongerHead(pr.headSha)) return;
@@ -129,10 +164,24 @@ export class LocalDrift implements vscode.Disposable {
       return;
     }
     const latest = this.mappedDocuments.get(filePath);
-    if (latest && latest.headSha === pr.headSha && latest.text === text) return;
-    const map = buildLineMap(prText, text);
-    this.mappedDocuments.set(filePath, { headSha: pr.headSha, text, map });
+    if (latest && latest.headSha === pr.headSha && latest.text === text) {
+      if (docVersion !== undefined) latest.docVersion = docVersion;
+      return;
+    }
+    const prLines = prText === text ? undefined : this.cachedPrLines(pr.headSha, filePath, prText);
+    const map = buildLineMap(prText, text, undefined, prLines);
+    this.mappedDocuments.set(filePath, { headSha: pr.headSha, text, docVersion, map });
     if (map || previous?.map) this.deps.onChanged(filePath);
+  }
+
+  private cachedPrLines(headSha: string, filePath: string, prText: string): readonly string[] {
+    if (this.prTextReadsHeadSha !== headSha) return splitLines(prText);
+    let lines = this.prLinesCache.get(filePath);
+    if (!lines) {
+      lines = splitLines(prText);
+      this.prLinesCache.set(filePath, lines);
+    }
+    return lines;
   }
 
   private isNoLongerHead(headSha: string): boolean {
@@ -165,6 +214,7 @@ export class LocalDrift implements vscode.Disposable {
   private prTextReadsFor(headSha: string): PrTextReads {
     if (this.prTextReadsHeadSha !== headSha) {
       this.prTextReads = new Map();
+      this.prLinesCache = new Map();
       this.failedReads.clear();
       this.prTextReadsHeadSha = headSha;
     }

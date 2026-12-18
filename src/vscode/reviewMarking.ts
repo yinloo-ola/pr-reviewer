@@ -97,8 +97,8 @@ export class ReviewMarking {
     const reviewedBefore = new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
     await change();
     const [onlyFile] = filePaths;
-    if (redrawEverything || onlyFile === undefined) this.ui.refreshMarksAndTree();
-    else this.ui.refreshFile(onlyFile);
+    if (!redrawEverything && onlyFile !== undefined) this.ui.refreshFile(onlyFile);
+    else this.ui.refreshMarksAndTree();
     await this.syncViewedOnGitHub(filePaths, reviewedBefore);
   }
 

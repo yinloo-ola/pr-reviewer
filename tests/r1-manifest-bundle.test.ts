@@ -1,8 +1,8 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
 import * as path from 'node:path';
+import { createForkVscodeMock, loadBundledExtension } from './helpers/vscodeMock';
 
 const ROOT = path.resolve(import.meta.dir, '..');
 
@@ -26,10 +26,7 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
     ];
 
     const declaredCommands = (pkg.contributes?.commands ?? []).map((c: any) => c.command);
-    for (const cmd of expectedCommands) {
-      expect(declaredCommands).toContain(cmd);
-      expect(pkg.activationEvents).toContain(`onCommand:${cmd}`);
-    }
+    for (const cmd of expectedCommands) expect(declaredCommands).toContain(cmd);
     expect(pkg.activationEvents).toContain('onView:prReview.reviewTree');
     for (const cmd of declaredCommands) {
       expect(pkg.activationEvents).toContain(`onCommand:${cmd}`);
@@ -59,79 +56,24 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
   });
 
   test('dist/extension.js activates cleanly in a minimal CJS vscode stub without comments, auth, or secrets', () => {
-    const bundlePath = path.join(ROOT, 'dist', 'extension.js');
-    const registeredCommands = new Set<string>();
-    const registeredTrees = new Set<string>();
-
-    const vscodeStub = {
-      EventEmitter: class {
-        readonly event = () => ({ dispose: () => {} });
-        fire() {}
-      },
-      TreeItem: class {},
-      ThemeIcon: class {},
-      ThemeColor: class {},
-      MarkdownString: class {},
-      Position: class {
-        constructor(public line: number, public character: number) {}
-      },
-      Range: class {},
-      Selection: class {},
-      TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
-      OverviewRulerLane: { Right: 4 },
-      TextEditorRevealType: { InCenter: 1 },
-      Uri: { file: (p: string) => ({ fsPath: p }) },
-      commands: {
-        registerCommand(id: string) {
-          registeredCommands.add(id);
-          return { dispose: () => {} };
-        },
-      },
-      window: {
-        activeTextEditor: undefined,
-        visibleTextEditors: [],
-        createTextEditorDecorationType: () => ({ dispose: () => {} }),
-        createTreeView(id: string) {
-          registeredTrees.add(id);
-          return { dispose: () => {} };
-        },
-        onDidChangeActiveTextEditor: () => ({ dispose: () => {} }),
-        onDidChangeVisibleTextEditors: () => ({ dispose: () => {} }),
-      },
-      workspace: {
-        workspaceFolders: [],
-        textDocuments: [],
-        asRelativePath: (p: any) => String(p),
-      },
-    };
-
-    const baseRequire = createRequire(bundlePath);
-    const code = readFileSync(bundlePath, 'utf8');
-    const mod = { exports: {} as any };
-    const customRequire = (id: string) => (id === 'vscode' ? vscodeStub : baseRequire(id));
-    const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', code);
-    fn(mod.exports, customRequire, mod, bundlePath, path.dirname(bundlePath));
-    const ext = mod.exports;
-
-    const context = {
-      subscriptions: [] as any[],
-      workspaceState: {
-        get: (_k: string, def: any) => def,
-        update: async () => {},
-      },
-    };
+    const { vscodeMock, context, state } = createForkVscodeMock();
+    const ext = loadBundledExtension(vscodeMock);
 
     expect(() => ext.activate(context)).not.toThrow();
-    expect(registeredTrees.has('prReview.reviewTree')).toBe(true);
-    expect(registeredCommands.has('prReview.markReviewed')).toBe(true);
-    expect(registeredCommands.has('prReview.addComment')).toBe(true);
-    expect(registeredCommands.has('prReview.managePendingComments')).toBe(true);
-    expect(registeredCommands.has('prReview.submitReview')).toBe(true);
-    expect(registeredCommands.has('prReview.selectPr')).toBe(true);
-    expect(registeredCommands.has('prReview.resetPrState')).toBe(true);
-    expect(registeredCommands.has('prReview.refreshTree')).toBe(true);
-    expect(registeredCommands.has('prReview.openUnreviewed')).toBe(true);
-    expect(registeredCommands.has('prReview.toggleFileReviewed')).toBe(true);
+    expect(state.createdTreeViews.has('prReview.reviewTree')).toBe(true);
+    for (const cmd of [
+      'prReview.markReviewed',
+      'prReview.addComment',
+      'prReview.managePendingComments',
+      'prReview.submitReview',
+      'prReview.selectPr',
+      'prReview.resetPrState',
+      'prReview.refreshTree',
+      'prReview.openUnreviewed',
+      'prReview.toggleFileReviewed',
+    ]) {
+      expect(state.commands.has(cmd)).toBe(true);
+    }
   });
 
   test('manifest is publishable: files, trust, scoped keys, types match engine, theme colours declared', () => {

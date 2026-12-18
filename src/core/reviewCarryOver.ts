@@ -28,19 +28,15 @@ interface HeadChanges {
 }
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
-const OMITTED_HUNK_LENGTH = 1;
-
-const hunkLength = (lengthText: string | undefined) =>
-  lengthText === undefined ? OMITTED_HUNK_LENGTH : Number(lengthText);
 
 function parseHunkHeader(line: string): Hunk | undefined {
   const header = line.match(HUNK_HEADER);
   if (!header) return undefined;
   return {
     oldStart: Number(header[1]),
-    oldLen: hunkLength(header[2]),
+    oldLen: Number(header[2] ?? 1),
     newStart: Number(header[3]),
-    newLen: hunkLength(header[4]),
+    newLen: Number(header[4] ?? 1),
     body: [],
   };
 }

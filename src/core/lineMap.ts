@@ -28,16 +28,18 @@ interface MyersSearch {
 
 const MAX_EDITS_BEFORE_GIVING_UP = 2000;
 
-const splitLines = (text: string) => text.split(/\r?\n/);
+export const splitLines = (text: string) => text.split(/\r?\n/);
 
 // Undefined when the texts are identical or differ by more than maxEdits lines:
 // callers then use line numbers as they are.
 export function buildLineMap(
   prText: string,
   docText: string,
-  maxEdits = MAX_EDITS_BEFORE_GIVING_UP
+  maxEdits = MAX_EDITS_BEFORE_GIVING_UP,
+  preSplitPrLines?: readonly string[]
 ): LineMap | undefined {
-  const prLines = splitLines(prText);
+  if (prText === docText) return undefined;
+  const prLines = preSplitPrLines ?? splitLines(prText);
   const docLines = splitLines(docText);
   const window = findChangedWindow(prLines, docLines);
   if (window.start === window.prEnd && window.start === window.docEnd) return undefined;
@@ -104,10 +106,11 @@ function createSearch(
 }
 
 function myersMatches(search: MyersSearch): MatchedPair[] | undefined {
-  // ponytail: one snapshot per edit step, O(edits²) memory; fine under the maxEdits cap.
+  // Store only the active [-d-1 .. +d+1] diagonal band per step instead of the full array.
   const snapshots: Int32Array[] = [];
+  const offset = search.diagonalOffset;
   for (let editCount = 0; editCount <= search.maxEditCount; editCount++) {
-    snapshots.push(search.furthestPrIndexByDiagonal.slice());
+    snapshots.push(search.furthestPrIndexByDiagonal.slice(offset - editCount - 1, offset + editCount + 2));
     if (extendDiagonals(search, editCount)) return backtrack(search, snapshots);
   }
   return undefined;
@@ -149,11 +152,11 @@ function linesMatch(search: MyersSearch, prIndex: number, docIndex: number): boo
 
 function backtrack(search: MyersSearch, snapshots: readonly Int32Array[]): MatchedPair[] {
   const matches: MatchedPair[] = [];
-  const offset = search.diagonalOffset;
   let prIndex = search.prLength;
   let docIndex = search.docLength;
   for (let editCount = snapshots.length - 1; editCount >= 0; editCount--) {
     const furthest = snapshots[editCount]!;
+    const offset = editCount + 1;
     const diagonal = prIndex - docIndex;
     const cameFromHigher = comesFromHigherDiagonal(furthest, offset, diagonal, editCount);
     const previousDiagonal = cameFromHigher ? diagonal + 1 : diagonal - 1;

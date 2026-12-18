@@ -3,7 +3,7 @@ import type { LineRange } from '../core/types';
 
 const UNREVIEWED_LABEL_TEXT = '  ← unreviewed';
 
-export interface EditorDecorationProvider {
+interface EditorDecorationProvider {
   getReviewedRanges(filePath: string): readonly LineRange[];
   getUnreviewedRanges(filePath: string): readonly LineRange[];
   toEditorRanges(filePath: string, prRanges: readonly LineRange[]): readonly LineRange[];
@@ -17,13 +17,18 @@ function zeroWidthRangeAtLine(oneBasedLine: number): vscode.Range {
   return new vscode.Range(oneBasedLine - 1, 0, oneBasedLine - 1, 0);
 }
 
-// VS Code reads a whole-line range ending at column 0 as including that line, RSCode excludes it,
-// so multi-line ranges lost their last line there. Per-line ranges mean the same in both.
-function oneRangePerLine(ranges: readonly LineRange[]): vscode.Range[] {
+// End at a non-zero column on each line so hosts that coalesce adjacent whole-line ranges and
+// treat column-0 ends as exclusive (RSCode) never drop the last line.
+function oneRangePerLine(document: vscode.TextDocument, ranges: readonly LineRange[]): vscode.Range[] {
   const perLineRanges: vscode.Range[] = [];
   for (const range of ranges) {
     for (let line = range.startLine; line <= range.endLine; line++) {
-      perLineRanges.push(zeroWidthRangeAtLine(line));
+      const lineIndex = line - 1;
+      const lineLength =
+        typeof document.lineAt === 'function' && lineIndex >= 0 && lineIndex < document.lineCount
+          ? document.lineAt(lineIndex).text.length
+          : 0;
+      perLineRanges.push(new vscode.Range(lineIndex, 0, lineIndex, Math.max(1, lineLength)));
     }
   }
   return perLineRanges;
@@ -69,6 +74,23 @@ function createUnreviewedEndOfRangeLabel(): vscode.TextEditorDecorationType {
   });
 }
 
+interface EditorDrawState {
+  stateKey: string;
+  reviewedSig?: string;
+  unreviewedSig?: string;
+  labelSig?: string;
+}
+
+function rangesSignature(ranges: readonly LineRange[]): string {
+  if (ranges.length === 0) return '';
+  let sig = '';
+  for (let i = 0; i < ranges.length; i++) {
+    const r = ranges[i]!;
+    sig += i === 0 ? `${r.startLine}-${r.endLine}` : `,${r.startLine}-${r.endLine}`;
+  }
+  return sig;
+}
+
 export class DecorationManager implements vscode.Disposable {
   private readonly reviewedDecoration = createReviewedDecoration();
   private readonly unreviewedDecoration = createUnreviewedLeftBarDecoration();
@@ -79,7 +101,7 @@ export class DecorationManager implements vscode.Disposable {
   private globalRevision = 0;
   // A re-shown editor is a new object with its decorations cleared, so it misses here and is redrawn.
   // Never key by editor.id: it survives that reset.
-  private readonly lastDrawnByEditorObject = new WeakMap<vscode.TextEditor, string>();
+  private readonly lastDrawnByEditorObject = new WeakMap<vscode.TextEditor, EditorDrawState>();
 
   constructor(
     private readonly resolveFileKey: (document: vscode.TextDocument) => string | undefined,
@@ -138,30 +160,45 @@ export class DecorationManager implements vscode.Disposable {
     if (isDocumentClosed(editor.document)) return;
     const fileKey = this.resolveFileKey(editor.document);
     if (!fileKey) return;
-    if (!force && this.lastDrawnByEditorObject.get(editor) === this.drawStateKey(fileKey)) return;
+    const stateKey = this.drawStateKey(fileKey);
+    const cache = this.lastDrawnByEditorObject.get(editor);
+    if (!force && cache?.stateKey === stateKey) return;
 
-    this.drawReviewed(editor, fileKey);
+    const nextCache: EditorDrawState = cache ?? { stateKey };
+    nextCache.stateKey = stateKey;
+    this.drawReviewed(editor, fileKey, nextCache);
     if (this.filesWithAmberEnabled.has(fileKey)) {
-      this.drawUnreviewed(editor, fileKey);
+      this.drawUnreviewed(editor, fileKey, nextCache);
     } else {
-      this.clearUnreviewed(editor);
+      this.clearUnreviewed(editor, nextCache);
     }
-    this.lastDrawnByEditorObject.set(editor, this.drawStateKey(fileKey));
+    this.lastDrawnByEditorObject.set(editor, nextCache);
   }
 
-  private drawReviewed(editor: vscode.TextEditor, fileKey: string): void {
+  private drawReviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
     const reviewed = this.provider.toEditorRanges(fileKey, this.provider.getReviewedRanges(fileKey));
-    editor.setDecorations(this.reviewedDecoration, oneRangePerLine(reviewed));
+    const sig = rangesSignature(reviewed);
+    if (cache.reviewedSig === sig) return;
+    cache.reviewedSig = sig;
+    editor.setDecorations(this.reviewedDecoration, oneRangePerLine(editor.document, reviewed));
   }
 
-  private drawUnreviewed(editor: vscode.TextEditor, fileKey: string): void {
+  private drawUnreviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
     const prUnreviewed = this.provider.getUnreviewedRanges(fileKey);
     if (prUnreviewed.length === 0) {
       this.filesWithAmberEnabled.delete(fileKey);
     }
     const unreviewed = this.provider.toEditorRanges(fileKey, prUnreviewed);
-    editor.setDecorations(this.unreviewedDecoration, oneRangePerLine(unreviewed));
-    editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(unreviewed));
+    const unreviewedSig = rangesSignature(unreviewed);
+    if (cache.unreviewedSig !== unreviewedSig) {
+      cache.unreviewedSig = unreviewedSig;
+      editor.setDecorations(this.unreviewedDecoration, oneRangePerLine(editor.document, unreviewed));
+    }
+    const labelSig = this.showUnreviewedLabel ? unreviewedSig : '';
+    if (cache.labelSig !== labelSig) {
+      cache.labelSig = labelSig;
+      editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(unreviewed));
+    }
   }
 
   private labelRangesAtEndOf(unreviewed: readonly LineRange[]): vscode.Range[] {
@@ -169,8 +206,14 @@ export class DecorationManager implements vscode.Disposable {
     return unreviewed.map((range) => zeroWidthRangeAtLine(range.endLine));
   }
 
-  private clearUnreviewed(editor: vscode.TextEditor): void {
-    editor.setDecorations(this.unreviewedDecoration, []);
-    editor.setDecorations(this.unreviewedLabelDecoration, []);
+  private clearUnreviewed(editor: vscode.TextEditor, cache: EditorDrawState): void {
+    if (cache.unreviewedSig !== '') {
+      cache.unreviewedSig = '';
+      editor.setDecorations(this.unreviewedDecoration, []);
+    }
+    if (cache.labelSig !== '') {
+      cache.labelSig = '';
+      editor.setDecorations(this.unreviewedLabelDecoration, []);
+    }
   }
 }

@@ -60,6 +60,20 @@ describe('lineMap: PR-head lines ↔ editor lines through local edits', () => {
     ]);
   });
 
+  test('large file with 100-line drift maps quickly and preSplitPrLines matches', () => {
+    const base = Array.from({ length: 2500 }, (_, i) => `line_${i}`);
+    const drifted = [...base];
+    drifted.splice(100, 0, ...Array.from({ length: 90 }, (_, i) => `inserted_${i}`));
+    drifted.splice(1800, 0, 'local_edit');
+    const prText = base.join('\n');
+    const docText = drifted.join('\n');
+    const t0 = performance.now();
+    const map = buildLineMap(prText, docText, undefined, base)!;
+    const elapsedMs = performance.now() - t0;
+    expect(docLineOf(map, 1750)).toBe(1841);
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
   test('too many edits to map cheaply: no map, callers keep the line numbers as they are', () => {
     const many = Array.from({ length: 50 }, (_, i) => `x${i}`);
     expect(buildLineMap(PR, text(...many), 10)).toBeUndefined();
