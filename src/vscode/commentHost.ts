@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { linesToRanges } from '../core/rangeMath';
 import type { PendingComment, PrContext } from '../core/types';
-import { getAllOpenEditors } from './decorations';
+import { EditorRenderCache, getAllOpenEditors } from './decorations';
 
 export interface CommentHostCallbacks {
   resolveFileKey: (docOrUri: vscode.TextDocument | vscode.Uri) => string | undefined;
@@ -25,7 +25,7 @@ export class CommentHost implements vscode.Disposable {
   private readonly fallbackDecoration: vscode.TextEditorDecorationType;
   private readonly threadsByKey = new Map<string, vscode.CommentThread>();
   private revision = 0;
-  private readonly renderedKeyByEditor = new WeakMap<vscode.TextEditor, string>();
+  private readonly renderedCache = new EditorRenderCache();
 
   constructor(private readonly callbacks: CommentHostCallbacks) {
     this.fallbackDecoration = vscode.window.createTextEditorDecorationType({
@@ -153,7 +153,7 @@ export class CommentHost implements vscode.Disposable {
       if (!fileKey) continue;
 
       const renderKey = `${fileKey}:${this.revision}`;
-      if (!force && this.renderedKeyByEditor.get(editor) === renderKey) {
+      if (!force && this.renderedCache.get(editor) === renderKey) {
         continue;
       }
 
@@ -174,7 +174,7 @@ export class CommentHost implements vscode.Disposable {
         };
       });
       editor.setDecorations(this.fallbackDecoration, options);
-      this.renderedKeyByEditor.set(editor, renderKey);
+      this.renderedCache.set(editor, renderKey);
     }
   }
 

@@ -14,9 +14,30 @@ export function getAllOpenEditors(): vscode.TextEditor[] {
   return Array.from(editors);
 }
 
+/** Tracks rendered keys per editor using `editor.id` when available (survives RPC proxy wrappers) or WeakMap fallback. */
+export class EditorRenderCache {
+  private readonly byId = new Map<string, string>();
+  private readonly byObj = new WeakMap<vscode.TextEditor, string>();
+
+  get(editor: vscode.TextEditor): string | undefined {
+    const id = (editor as { id?: string }).id;
+    return typeof id === 'string' ? this.byId.get(id) : this.byObj.get(editor);
+  }
+
+  set(editor: vscode.TextEditor, key: string): void {
+    const id = (editor as { id?: string }).id;
+    if (typeof id === 'string') {
+      if (this.byId.size > 200) this.byId.clear();
+      this.byId.set(id, key);
+    } else {
+      this.byObj.set(editor, key);
+    }
+  }
+}
+
 /**
  * Manages green reviewed highlights and active amber unreviewed highlights across visible editors.
- * Tracks per-file/global revisions to skip redundant `setDecorations` IPC calls on unchanged tab switches.
+ * Tracks per-file/global revisions to skip redundant `setDecorations` IPC calls on tab and pane switches.
  */
 export class DecorationManager implements vscode.Disposable {
   readonly reviewedDecoration: vscode.TextEditorDecorationType;
@@ -24,7 +45,7 @@ export class DecorationManager implements vscode.Disposable {
   private readonly amberActiveFiles = new Set<string>();
   private readonly fileRevisions = new Map<string, number>();
   private globalRevision = 0;
-  private readonly renderedKeyByEditor = new WeakMap<vscode.TextEditor, string>();
+  private readonly renderedCache = new EditorRenderCache();
 
   constructor(
     private readonly resolveFileKey: (document: vscode.TextDocument) => string | undefined,
@@ -75,7 +96,7 @@ export class DecorationManager implements vscode.Disposable {
 
     const amberFlag = this.amberActiveFiles.has(fileKey) ? 1 : 0;
     const renderKey = `${fileKey}:${this.globalRevision}:${this.fileRevisions.get(fileKey) ?? 0}:${amberFlag}`;
-    if (!force && this.renderedKeyByEditor.get(editor) === renderKey) {
+    if (!force && this.renderedCache.get(editor) === renderKey) {
       return;
     }
 
@@ -87,7 +108,7 @@ export class DecorationManager implements vscode.Disposable {
 
     if (!amberFlag) {
       editor.setDecorations(this.unreviewedDecoration, []);
-      this.renderedKeyByEditor.set(editor, renderKey);
+      this.renderedCache.set(editor, renderKey);
       return;
     }
 
@@ -100,7 +121,7 @@ export class DecorationManager implements vscode.Disposable {
       unreviewed.map((r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, 0))
     );
     const updatedKey = `${fileKey}:${this.globalRevision}:${this.fileRevisions.get(fileKey) ?? 0}:${this.amberActiveFiles.has(fileKey) ? 1 : 0}`;
-    this.renderedKeyByEditor.set(editor, updatedKey);
+    this.renderedCache.set(editor, updatedKey);
   }
 
   refreshFile(filePath: string): void {

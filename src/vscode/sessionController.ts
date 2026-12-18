@@ -180,7 +180,6 @@ export class ReviewSessionController implements vscode.Disposable {
       this.commentHost,
       treeView,
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        this.refreshEditorVisuals();
         const fsPath = editor?.document.uri.scheme === 'file' ? editor.document.uri.fsPath : undefined;
         if (!fsPath) return;
         const dir = resolveDirectoryForTarget(fsPath);
