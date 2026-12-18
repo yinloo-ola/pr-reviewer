@@ -109,15 +109,19 @@ export class CommentHost implements vscode.Disposable {
         contextValue: 'pendingComment',
       }));
 
-      const existing = this.threadsByKey.get(key);
-      if (existing) {
-        existing.comments = nativeComments;
-        continue;
-      }
-
       const openDoc = vscode.workspace.textDocuments.find((d) => this.callbacks.resolveFileKey(d) === group.filePath);
       const uri = openDoc?.uri ?? (root ? vscode.Uri.file(path.join(root, group.filePath)) : undefined);
       if (!uri) continue;
+
+      const existing = this.threadsByKey.get(key);
+      if (existing && existing.uri.fsPath === uri.fsPath) {
+        existing.comments = nativeComments;
+        continue;
+      }
+      if (existing) {
+        existing.dispose();
+        this.threadsByKey.delete(key);
+      }
 
       const lineZero = Math.max(0, group.line - 1);
       const thread = this.controller.createCommentThread(

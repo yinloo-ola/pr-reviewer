@@ -37,6 +37,7 @@ function buildOfflineLines(lineCount: number): number[] {
 /** Coordinates PR state, decorations, inline comments, and sidebar tree across VS Code host events. */
 export class ReviewSessionController implements vscode.Disposable {
   private readonly store: ReviewStore;
+  private readonly tokenResolver: ReturnType<typeof createVscodeTokenResolver>;
   private readonly githubClient: GitHubClient;
   private readonly decorations: DecorationManager;
   private readonly commentHost: CommentHost;
@@ -45,15 +46,16 @@ export class ReviewSessionController implements vscode.Disposable {
   private activePr: PrContext | undefined;
   private activeRepoRoot: string | undefined;
   private activeBranch = 'HEAD';
+  private detectedForBranchKey: string | undefined;
   private readonly repoRootByDir = new Map<string, string>();
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(context: vscode.ExtensionContext) {
     this.store = new ReviewStore(context.workspaceState);
-    const tokenResolver = createVscodeTokenResolver(vscode, context);
+    this.tokenResolver = createVscodeTokenResolver(vscode, context);
     this.githubClient = new GitHubClient({
-      getToken: () => tokenResolver.getToken(),
-      onUnauthorized: () => tokenResolver.handleUnauthorized(),
+      getToken: () => this.tokenResolver.getToken(),
+      onUnauthorized: () => this.tokenResolver.handleUnauthorized(),
     });
 
     this.decorations = new DecorationManager(
@@ -142,6 +144,7 @@ export class ReviewSessionController implements vscode.Disposable {
   private switchRepoContext(repoRoot: string, branch: string, queriedDir: string): void {
     if (this.activeRepoRoot && this.activeRepoRoot !== repoRoot) {
       this.activePr = undefined;
+      this.detectedForBranchKey = undefined;
     }
     this.activeRepoRoot = repoRoot;
     this.activeBranch = branch;
@@ -150,6 +153,22 @@ export class ReviewSessionController implements vscode.Disposable {
       if (ws.uri.fsPath === queriedDir || queriedDir.startsWith(`${ws.uri.fsPath}${path.sep}`)) {
         this.repoRootByDir.set(ws.uri.fsPath, repoRoot);
       }
+    }
+  }
+
+  private async ensurePrDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
+    if (this.activePr) return;
+    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    if (!this.activeRepoRoot) return;
+
+    const branchKey = `${this.activeRepoRoot}:${this.activeBranch}`;
+    if (this.detectedForBranchKey === branchKey) return;
+    if (!options.allowInteractiveAuth && !(await this.tokenResolver.hasNonInteractiveToken())) return;
+
+    this.detectedForBranchKey = branchKey;
+    const res = await detectPrSession(this.githubClient);
+    if (res) {
+      await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
     }
   }
 
@@ -171,6 +190,7 @@ export class ReviewSessionController implements vscode.Disposable {
   }
 
   private async getSummaries(): Promise<FileReviewSummary[]> {
+    await this.ensurePrDetected({ allowInteractiveAuth: false });
     const state = this.store.getState(this.activeKey());
 
     if (this.activePr) {
@@ -346,6 +366,7 @@ export class ReviewSessionController implements vscode.Disposable {
     if (!editor) return;
 
     await this.warmRepoForPath(editor.document.uri.fsPath);
+    await this.ensurePrDetected({ allowInteractiveAuth: false });
     const filePath = this.resolveUriFileKey(editor.document);
     if (!filePath) return;
 
@@ -369,6 +390,7 @@ export class ReviewSessionController implements vscode.Disposable {
   async addComment(reply?: vscode.CommentReply): Promise<void> {
     if (reply) {
       await this.warmRepoForPath(reply.thread.uri.fsPath);
+      await this.ensurePrDetected({ allowInteractiveAuth: false });
       const filePath = this.resolveUriFileKey(reply.thread.uri);
       const lineOneBased = reply.thread.range ? reply.thread.range.start.line + 1 : 1;
       const text = reply.text.trim();
@@ -383,6 +405,7 @@ export class ReviewSessionController implements vscode.Disposable {
     if (!editor) return;
 
     await this.warmRepoForPath(editor.document.uri.fsPath);
+    await this.ensurePrDetected({ allowInteractiveAuth: false });
     const filePath = this.resolveUriFileKey(editor.document);
     if (!filePath) return;
 

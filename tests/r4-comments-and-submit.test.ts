@@ -225,5 +225,14 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
 
     expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(0);
     expect(createdThreads[0].comments.length).toBe(0);
+
+    // Add comment via keyboard fallback and delete via native deleteThreadComment command
+    inputQueue.push('Native thread delete check');
+    await commands.get('prReview.addComment')?.();
+    expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(1);
+    const activeThread = createdThreads.find((t) => t.comments.length > 0);
+    expect(activeThread).toBeDefined();
+    await commands.get('prReview.deleteThreadComment')?.({ comment: activeThread.comments[0] });
+    expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(0);
   });
 });

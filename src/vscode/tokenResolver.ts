@@ -36,6 +36,20 @@ export class TokenResolver {
 
   constructor(private readonly deps: TokenResolverDeps) {}
 
+  async hasNonInteractiveToken(): Promise<boolean> {
+    if (this.sessionOverride) return true;
+    if (!this.ignoreEnv && this.deps.getEnvToken()?.trim()) return true;
+    if (this.deps.secrets) {
+      try {
+        if ((await this.deps.secrets.get(SECRET_KEY))?.trim()) return true;
+      } catch {
+        // Ignore unavailable secrets.
+      }
+    }
+    if (!this.ignoreGh && (await this.deps.getGhToken())?.trim()) return true;
+    return Boolean(this.memoryPat);
+  }
+
   async getToken(): Promise<string | undefined> {
     if (this.sessionOverride) {
       this.lastSource = 'override';

@@ -7,9 +7,7 @@
       "devDependencies": {
         "@types/bun": "latest",
         "@types/node": "^26.6.12",
-        "@types/vscode": "^1.150.0",
-      },
-      "peerDependencies": {
+        "@types/vscode": "^1.70.0",
         "typescript": "^7.1.2",
       },
     },
