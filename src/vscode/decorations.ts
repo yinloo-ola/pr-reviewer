@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { LineRange } from '../core/types';
-import { endOfLineRange, getAllOpenEditors, isDocumentClosed, wholeLinesRange } from './vscodeCompat';
+import { endOfLineRange, getAllOpenEditors, isDocumentClosed, lineLengthOf, wholeLinesRange } from './vscodeCompat';
 
 const UNREVIEWED_LABEL_TEXT = '  ← unreviewed';
 
@@ -10,17 +10,21 @@ interface EditorDecorationProvider {
   toEditorRanges(filePath: string, prRanges: readonly LineRange[]): readonly LineRange[];
 }
 
-// End at a non-zero column on each line so hosts that coalesce adjacent whole-line ranges and
-// treat column-0 ends as exclusive (RSCode) never drop the last line.
-function oneRangePerLine(document: vscode.TextDocument, ranges: readonly LineRange[]): vscode.Range[] {
-  const perLineRanges: vscode.Range[] = [];
+// One range per block, ending past column 0 so RSCode (column-0 ends are exclusive) keeps the last line.
+// An empty line has no column past 0, so trailing empty lines get one range each.
+export function oneRangePerBlock(document: vscode.TextDocument, ranges: readonly LineRange[]): vscode.Range[] {
+  const blocks: vscode.Range[] = [];
   for (const range of ranges) {
-    for (let line = range.startLine; line <= range.endLine; line++) {
-      const lineIndex = line - 1;
-      perLineRanges.push(wholeLinesRange(document, lineIndex, lineIndex));
+    const start = range.startLine - 1;
+    let end = range.endLine - 1;
+    const trailingEmpty: vscode.Range[] = [];
+    while (end > start && lineLengthOf(document, end) === 0) {
+      trailingEmpty.unshift(wholeLinesRange(document, end, end));
+      end--;
     }
+    blocks.push(wholeLinesRange(document, start, end), ...trailingEmpty);
   }
-  return perLineRanges;
+  return blocks;
 }
 
 function createReviewedDecoration(): vscode.TextEditorDecorationType {
@@ -173,7 +177,7 @@ export class DecorationManager implements vscode.Disposable {
     const sig = rangesSignature(reviewed);
     if (cache.reviewedSig === sig) return;
     cache.reviewedSig = sig;
-    editor.setDecorations(this.reviewedDecoration, oneRangePerLine(editor.document, reviewed));
+    editor.setDecorations(this.reviewedDecoration, oneRangePerBlock(editor.document, reviewed));
   }
 
   private drawUnreviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
@@ -181,7 +185,7 @@ export class DecorationManager implements vscode.Disposable {
     const unreviewedSig = rangesSignature(unreviewed);
     if (cache.unreviewedSig !== unreviewedSig) {
       cache.unreviewedSig = unreviewedSig;
-      editor.setDecorations(this.unreviewedDecoration, oneRangePerLine(editor.document, unreviewed));
+      editor.setDecorations(this.unreviewedDecoration, oneRangePerBlock(editor.document, unreviewed));
     }
     const labelSig = this.showUnreviewedLabel ? unreviewedSig : '';
     if (cache.labelSig !== labelSig) {

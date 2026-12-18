@@ -293,13 +293,13 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     const amberType = state.createdDecorationTypes.find(
       (t: any) => t.options?.overviewRulerColor?.id === 'prReview.unreviewedForeground'
     );
-    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(2);
-    expect(state.decorationsByEditor.get(pane2)?.get(amberType)?.length).toBe(2);
+    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(1);
+    expect(state.decorationsByEditor.get(pane2)?.get(amberType)?.length).toBe(1);
 
     const provider = state.treeProviders.get('prReview.reviewTree');
     const [groupNode] = await provider.getChildren();
     await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', groupNode);
-    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(2);
+    expect(state.decorationsByEditor.get(pane1)?.get(amberType)?.length).toBe(1);
 
     await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', 'src/open.ts');
     expect(state.decorationsByEditor.get(pane1)?.get(amberType)).toEqual([]);

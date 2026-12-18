@@ -16,7 +16,7 @@ import {
 describe('E2E: editor decorations, local drift, and head carry-over', () => {
   const { createTrackedTempRepo, openPrFile } = setupE2eHooks();
 
-  test('highlights are drawn one range per line: RSCode drops the last line of a range ending at column 0', async () => {
+  test('highlights are drawn one range per block ending past column 0: RSCode drops a last line ending at column 0', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const { vscodeMock, state, editor } = await openPrFile(subWorkspace, headSha);
     await vscodeMock.commands.executeCommand('prReview.selectPr');
@@ -27,16 +27,16 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
       state.createdDecorationTypes.find((t: any) => t.options?.overviewRulerColor?.id === id);
     const drawn = (type: any) => state.decorationsByEditor.get(editor)!.get(type) ?? [];
     for (const [id, lines] of [
-      ['prReview.unreviewedForeground', [3, 4, 5]],
+      ['prReview.unreviewedForeground', [3, 5]],
       ['prReview.reviewedForeground', [1, 2]],
     ] as const) {
       const ranges = drawn(byRuler(id));
-      expect(ranges.map((r: any) => [r.start.line + 1, r.end.line + 1])).toEqual(lines.map((l) => [l, l]));
+      expect(ranges.map((r: any) => [r.start.line + 1, r.end.line + 1])).toEqual([[...lines]]);
       expect(ranges.every((r: any) => r.end.character > 0)).toBe(true);
     }
   });
 
-  test('highlights end at line length (or column 1 on empty lines) and skip redundant redraws when hunks do not move', async () => {
+  test('highlights end at line length, trailing empty lines get their own range, and redraws skip unmoved hunks', async () => {
     const { repoRoot, subWorkspace } = createTrackedTempRepo();
     const git = gitIn(repoRoot);
     const absFile = path.join(subWorkspace, 'src', 'index.ts');
@@ -70,10 +70,8 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
     );
     const amberRanges = state.decorationsByEditor.get(editor)!.get(amberType) ?? [];
     expect(amberRanges.map((r: any) => [r.start.line + 1, r.end.line + 1, r.end.character])).toEqual([
-      [2, 2, '  if (!name) {'.length],
-      [3, 3, '    return "hi"'.length],
-      [4, 4, '  }'.length],
-      [5, 5, 1], // Empty line still uses column 1 so RSCode cannot drop it.
+      [2, 4, '  }'.length],
+      [5, 5, 1], // An empty last line has no column past 0, so it is drawn alone with column 1.
     ]);
 
     let decorationCalls = 0;
@@ -98,7 +96,10 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
     const amber = state.createdDecorationTypes.find(
       (t: any) => t.options?.overviewRulerColor?.id === 'prReview.unreviewedForeground'
     );
-    const drawn = () => (state.decorationsByEditor.get(editor)!.get(amber) ?? []).map((r: any) => r.start.line + 1);
+    const drawn = () =>
+      (state.decorationsByEditor.get(editor)!.get(amber) ?? []).flatMap((r: any) =>
+        Array.from({ length: r.end.line - r.start.line + 1 }, (_, i) => r.start.line + 1 + i)
+      );
     const prChangedLines = [3, 4, 5];
     expect(drawn()).toEqual(prChangedLines);
 

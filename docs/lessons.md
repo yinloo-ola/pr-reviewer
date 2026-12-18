@@ -39,14 +39,14 @@ For RSCode, run `bun run test:rscode`. Note that RSCode ignores `--extensionDeve
 
 ## Forks disagree on whole-line ranges and `after` decorations at column 0
 
-VS Code draws an `isWholeLine` decoration `Range(start, 0, end, 0)` on every line from `start` to `end`. RSCode treats column-0 ends as exclusive and skips line `end`, and renders `after` decorations on column-0 ranges at the start of the line before the code. Highlights use one non-zero-width range per line (`oneRangePerLine` via `wholeLinesRange`), commenting ranges use `wholeLinesRange` so the end line finishes past column 0, and `after` decorations (`← unreviewed`, fallback `💬` badges) use `endOfLineRange`.
+VS Code draws an `isWholeLine` decoration `Range(start, 0, end, 0)` on every line from `start` to `end`. RSCode treats column-0 ends as exclusive and skips line `end`, and renders `after` decorations on column-0 ranges at the start of the line before the code. Highlights use one range per block (`oneRangePerBlock` via `wholeLinesRange`) ending past column 0. An empty line has no column past 0: RSCode clamps column 1 back to 0 and drops it, so trailing empty lines of a block get one single-line range each (checked by screenshots in RSCode 1.151). Commenting ranges use `wholeLinesRange` so the end line finishes past column 0, and `after` decorations (`← unreviewed`, fallback `💬` badges) use `endOfLineRange`.
 
 ## Facts the code relies on
 
 The source has few inline comments; these are the reasons behind code that would otherwise look arbitrary.
 
 **Editor hosts**
-- Highlights use `oneRangePerLine` (`wholeLinesRange`), and commenting ranges use `wholeLinesRange`, so RSCode keeps the last line of each range; `after` decorations use `endOfLineRange` so RSCode renders them after the line text rather than at column 0.
+- Highlights use `oneRangePerBlock` (`wholeLinesRange`, trailing empty lines drawn alone), and commenting ranges use `wholeLinesRange`, so RSCode keeps the last line of each range; `after` decorations use `endOfLineRange` so RSCode renders them after the line text rather than at column 0.
 - The decoration render cache is keyed by the `TextEditor` object (`lastDrawnByEditorObject`), never `editor.id`: a re-shown editor keeps its id but is a new object with its decorations cleared.
 - Stripped-down forks may lack parts of `vscode.workspace`, comments or secret storage, so those are feature-checked in `src/vscode/vscodeCompat.ts` (`partialWorkspaceApi`, `createCommentControllerIfSupported`, `secretStorageIfSupported`).
 - The unreviewed highlight is a left-edge bar, not inline text, because inline text collided with GitLens blame annotations.

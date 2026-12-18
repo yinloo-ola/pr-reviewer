@@ -4,12 +4,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import type { PrContext, PrFileDiff } from '../src/core/types';
+import { vscodeModule } from './helpers/vscodeModuleMock';
 
-mock.module('vscode', () => ({
-  Uri: {
-    from: (parts: { scheme: string; path: string; query?: string }) => ({ ...parts, query: parts.query ?? '' }),
-  },
-}));
+mock.module('vscode', () => vscodeModule);
 const { buildPrBaseUri, PrBaseContentProvider } = await import('../src/vscode/baseContentProvider');
 
 function makeRepoWhereMainMovesOnAfterFeatBranches() {

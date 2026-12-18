@@ -18,7 +18,7 @@ export function zeroWidthRangeAt(zeroBasedLine: number): vscode.Range {
   return new vscode.Range(zeroBasedLine, 0, zeroBasedLine, 0);
 }
 
-function lineLengthOf(document: vscode.TextDocument, lineIndex: number): number {
+export function lineLengthOf(document: vscode.TextDocument, lineIndex: number): number {
   return typeof document.lineAt === 'function' && lineIndex >= 0 && lineIndex < document.lineCount
     ? document.lineAt(lineIndex).text.length
     : 0;
