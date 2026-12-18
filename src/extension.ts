@@ -17,7 +17,7 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('prReview.managePendingComments', () => controller.managePendingComments()),
     vscode.commands.registerCommand('prReview.submitReview', () => controller.submitReview()),
-    vscode.commands.registerCommand('prReview.refreshTree', () => controller.treeProvider.refresh()),
+    vscode.commands.registerCommand('prReview.refreshTree', () => controller.refreshTree()),
     vscode.commands.registerCommand(
       'prReview.openUnreviewed',
       (

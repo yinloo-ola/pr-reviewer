@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import { computeFileSummary } from '../src/core/rangeMath';
 
@@ -152,11 +154,14 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     // Offline fallback lists open.ts as Partially Reviewed (2/4 lines)
     const groups = await provider.getChildren();
     expect(groups.length).toBe(1);
+    expect(groups[0].id).toBe('group:partial');
     expect(String(groups[0].label)).toContain('Partially Reviewed');
     const files = await provider.getChildren(groups[0]);
+    expect(files[0].id).toBe('file:src/open.ts');
     expect(files[0].summary.filePath).toBe('src/open.ts');
     const childRanges = await provider.getChildren(files[0]);
     expect(childRanges.length).toBe(1);
+    expect(childRanges[0].id).toBe('range:src/open.ts:3-4');
     expect(childRanges[0].label).toBe('Lines 3–4');
 
     // Calling openUnreviewed on a removed file notifies user without calling openTextDocument
@@ -182,5 +187,144 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     ];
     await commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
     expect(storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts']).toBeUndefined();
+  });
+
+  test('concurrent getChildren calls deduplicate PR detection without dropping files and tab switches avoid redundant tree refreshes', async () => {
+    const repo = mkdtempSync(path.join(tmpdir(), 'tree-race-'));
+    const origFetch = globalThis.fetch;
+    const origToken = process.env.GITHUB_TOKEN;
+    try {
+      process.env.GITHUB_TOKEN = 'test-token';
+      writeFileSync(path.join(repo, 'a.ts'), 'export const a = 1;\n');
+      writeFileSync(path.join(repo, 'b.ts'), 'export const b = 2;\n');
+      const git = (args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+      git(['init', '-b', 'main']);
+      git(['config', 'user.email', 't@example.com']);
+      git(['config', 'user.name', 'Test']);
+      git(['remote', 'add', 'origin', 'https://github.com/acme/widget.git']);
+      git(['add', '.']);
+      git(['commit', '-m', 'init']);
+      git(['checkout', '-b', 'feat/race']);
+      const sha = git(['rev-parse', 'HEAD']);
+
+      let pullsFetchCount = 0;
+      globalThis.fetch = (async (input: any) => {
+        const url = typeof input === 'string' ? input : input.url;
+        if (url.includes('/pulls?')) {
+          pullsFetchCount++;
+          await new Promise((r) => setTimeout(r, 25));
+          return new Response(
+            JSON.stringify([{ number: 7, title: 'PR 7', head: { ref: 'feat/race', sha }, base: { ref: 'main' } }]),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/pulls/7/files')) {
+          return new Response(
+            JSON.stringify([{ filename: 'a.ts', status: 'modified', patch: '@@ -1,1 +1,1 @@\n-old\n+export const a = 1;' }]),
+            { status: 200 }
+          );
+        }
+        return new Response('Not Found', { status: 404 });
+      }) as unknown as typeof fetch;
+
+      const bundlePath = path.resolve(import.meta.dir, '..', 'dist', 'extension.js');
+      const baseRequire = createRequire(bundlePath);
+      const code = readFileSync(bundlePath, 'utf8');
+      const treeProviders = new Map<string, any>();
+      const activeListeners: Array<(e: any) => any> = [];
+      const docA = { uri: { scheme: 'file', fsPath: path.join(repo, 'a.ts') }, lineCount: 1 };
+      const docB = { uri: { scheme: 'file', fsPath: path.join(repo, 'b.ts') }, lineCount: 1 };
+
+      const vscodeStub = {
+        Position: class { constructor(public line: number, public character: number) {} },
+        Range: class { constructor(public start: any, public end?: any) {} },
+        Selection: class { constructor(public start: any, public end: any) {} },
+        EventEmitter: class {
+          private listeners: Array<(...a: any[]) => any> = [];
+          readonly event = (l: (...a: any[]) => any) => {
+            this.listeners.push(l);
+            return { dispose: () => {} };
+          };
+          fire(v?: any) {
+            for (const l of this.listeners) l(v);
+          }
+        },
+        TreeItem: class { constructor(public label: string, public collapsibleState = 0) {} },
+        ThemeIcon: class {},
+        ThemeColor: class {},
+        MarkdownString: class {},
+        TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+        OverviewRulerLane: { Right: 4 },
+        TextEditorRevealType: { InCenter: 1 },
+        Uri: { file: (p: string) => ({ scheme: 'file', fsPath: p }) },
+        commands: { registerCommand: () => ({ dispose: () => {} }) },
+        window: {
+          activeTextEditor: { document: docA, setDecorations: () => {} },
+          visibleTextEditors: [{ document: docA, setDecorations: () => {} }],
+          createTextEditorDecorationType: () => ({ dispose: () => {} }),
+          createTreeView: (id: string, opts: any) => {
+            treeProviders.set(id, opts.treeDataProvider);
+            return { dispose: () => {} };
+          },
+          onDidChangeActiveTextEditor: (l: (e: any) => any) => {
+            activeListeners.push(l);
+            return { dispose: () => {} };
+          },
+          onDidChangeVisibleTextEditors: () => ({ dispose: () => {} }),
+          showInformationMessage: async () => undefined,
+          showWarningMessage: async () => undefined,
+          showErrorMessage: async () => undefined,
+        },
+        workspace: {
+          workspaceFolders: [{ uri: { scheme: 'file', fsPath: repo } }],
+          textDocuments: [docA, docB],
+          getWorkspaceFolder: () => ({ uri: { scheme: 'file', fsPath: repo } }),
+          asRelativePath: (u: any) => path.relative(repo, u.fsPath ?? String(u)).replace(/\\/g, '/'),
+        },
+      };
+
+      const storeMap = new Map<string, any>();
+      const mod = { exports: {} as any };
+      new Function('exports', 'require', 'module', '__filename', '__dirname', code)(
+        mod.exports,
+        (id: string) => (id === 'vscode' ? vscodeStub : baseRequire(id)),
+        mod,
+        bundlePath,
+        path.dirname(bundlePath)
+      );
+
+      mod.exports.activate({
+        subscriptions: [],
+        workspaceState: {
+          get: (k: string, d: any) => (storeMap.has(k) ? storeMap.get(k) : d),
+          update: async (k: string, v: any) => {
+            storeMap.set(k, structuredClone(v));
+          },
+        },
+      });
+
+      const provider = treeProviders.get('prReview.reviewTree');
+      let refreshCount = 0;
+      provider.onDidChangeTreeData(() => {
+        refreshCount++;
+      });
+
+      // Concurrent getChildren calls both await the single detection and return identical non-empty PR groups
+      const [g1, g2] = await Promise.all([provider.getChildren(), provider.getChildren()]);
+      expect(pullsFetchCount).toBe(1);
+      expect(g1.length).toBe(1);
+      expect(g2.length).toBe(1);
+
+      // Switching tabs within the same repo must not trigger any tree refresh
+      refreshCount = 0;
+      for (const l of activeListeners) await l({ document: docB, setDecorations: () => {} });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(refreshCount).toBe(0);
+    } finally {
+      globalThis.fetch = origFetch;
+      if (origToken === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = origToken;
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

@@ -26,6 +26,7 @@ export class GroupNode extends vscode.TreeItem {
         ? vscode.TreeItemCollapsibleState.Collapsed
         : vscode.TreeItemCollapsibleState.Expanded
     );
+    this.id = `group:${status}`;
     this.contextValue = 'reviewGroup';
   }
 }
@@ -56,6 +57,7 @@ export class FileNode extends vscode.TreeItem {
       this.tooltip = `${summary.filePath} — ${summary.reviewedLines}/${summary.totalLines} lines reviewed`;
     }
 
+    this.id = `file:${summary.filePath}`;
     this.contextValue = 'reviewFile';
     this.iconPath =
       summary.status === 'reviewed'
@@ -85,6 +87,7 @@ export class RangeNode extends vscode.TreeItem {
         ? `Line ${range.startLine}`
         : `Lines ${range.startLine}–${range.endLine}`;
     super(label, vscode.TreeItemCollapsibleState.None);
+    this.id = `range:${filePath}:${range.startLine}-${range.endLine}`;
     this.description = 'Unreviewed';
     this.contextValue = 'reviewRange';
     this.iconPath = new vscode.ThemeIcon('arrow-right');

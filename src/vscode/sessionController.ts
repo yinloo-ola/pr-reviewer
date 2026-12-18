@@ -47,6 +47,7 @@ export class ReviewSessionController implements vscode.Disposable {
   private activeRepoRoot: string | undefined;
   private activeBranch = 'HEAD';
   private detectedForBranchKey: string | undefined;
+  private detectionPromise: Promise<void> | undefined;
   private readonly repoRootByDir = new Map<string, string>();
   private readonly disposables: vscode.Disposable[] = [];
 
@@ -88,15 +89,28 @@ export class ReviewSessionController implements vscode.Disposable {
       this.commentHost,
       treeView,
       vscode.window.onDidChangeActiveTextEditor((editor) => {
-        void this.warmRepoForPath(editor?.document.uri.fsPath).then(() => this.refreshAllUi());
+        this.refreshEditorVisuals();
+        const fsPath = editor?.document.uri.scheme === 'file' ? editor.document.uri.fsPath : undefined;
+        if (!fsPath) return;
+        const dir = resolveDirectoryForTarget(fsPath);
+        const cachedRoot = this.repoRootByDir.get(dir);
+        if (cachedRoot !== undefined && cachedRoot === this.activeRepoRoot) return;
+        const prevRoot = this.activeRepoRoot;
+        void this.warmRepoForPath(fsPath).then((resolvedRoot) => {
+          this.refreshEditorVisuals();
+          if (resolvedRoot && resolvedRoot !== prevRoot) {
+            this.treeProvider.refresh();
+          }
+        });
       }),
       vscode.window.onDidChangeVisibleTextEditors(() => {
-        this.decorations.refreshAllVisible();
-        this.commentHost.syncAll();
+        this.refreshEditorVisuals();
       })
     );
 
-    void this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath).then(() => this.refreshAllUi());
+    void this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath).then(() => {
+      this.refreshEditorVisuals();
+    });
     this.commentHost.syncAll();
   }
 
@@ -124,6 +138,13 @@ export class ReviewSessionController implements vscode.Disposable {
     const target = fsPath ?? resolveActiveWorkspacePath();
     if (!target) return this.activeRepoRoot;
     const dir = resolveDirectoryForTarget(target);
+    const cachedRoot = this.repoRootByDir.get(dir);
+    if (cachedRoot) {
+      if (cachedRoot !== this.activeRepoRoot) {
+        this.switchRepoContext(cachedRoot, this.activeBranch, dir);
+      }
+      return cachedRoot;
+    }
 
     try {
       const ctx = await getRepoContext(dir);
@@ -158,18 +179,31 @@ export class ReviewSessionController implements vscode.Disposable {
 
   private async ensurePrDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
     if (this.activePr) return;
-    await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
-    if (!this.activeRepoRoot) return;
-
-    const branchKey = `${this.activeRepoRoot}:${this.activeBranch}`;
-    if (this.detectedForBranchKey === branchKey) return;
-    if (!options.allowInteractiveAuth && !(await this.tokenResolver.hasNonInteractiveToken())) return;
-
-    this.detectedForBranchKey = branchKey;
-    const res = await detectPrSession(this.githubClient);
-    if (res) {
-      await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
+    if (this.detectionPromise) {
+      await this.detectionPromise;
+      return;
     }
+
+    this.detectionPromise = (async () => {
+      try {
+        await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+        if (!this.activeRepoRoot) return;
+
+        const branchKey = `${this.activeRepoRoot}:${this.activeBranch}`;
+        if (this.detectedForBranchKey === branchKey) return;
+        if (!options.allowInteractiveAuth && !(await this.tokenResolver.hasNonInteractiveToken())) return;
+
+        const res = await detectPrSession(this.githubClient);
+        this.detectedForBranchKey = branchKey;
+        if (res) {
+          await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
+          this.refreshEditorVisuals();
+        }
+      } finally {
+        this.detectionPromise = undefined;
+      }
+    })();
+    await this.detectionPromise;
   }
 
   private getUnreviewedRangesForFile(filePath: string): LineRange[] {
@@ -231,9 +265,13 @@ export class ReviewSessionController implements vscode.Disposable {
     return summaries;
   }
 
-  private refreshAllUi(): void {
+  private refreshEditorVisuals(): void {
     this.decorations.refreshAllVisible();
     this.commentHost.syncAll();
+  }
+
+  private refreshAllUi(): void {
+    this.refreshEditorVisuals();
     this.treeProvider.refresh();
   }
 
@@ -530,6 +568,23 @@ export class ReviewSessionController implements vscode.Disposable {
     }
   }
 
+  async refreshTree(): Promise<void> {
+    if (this.activePr) {
+      try {
+        await this.reloadActivePr();
+        return;
+      } catch (err) {
+        vscode.window.showWarningMessage(
+          `Could not refresh PR from GitHub (${err instanceof Error ? err.message : String(err)}).`
+        );
+      }
+    } else {
+      this.detectedForBranchKey = undefined;
+      await this.ensurePrDetected({ allowInteractiveAuth: false });
+    }
+    this.refreshAllUi();
+  }
+
   async openUnreviewed(
     filePath: string,
     unreviewedRanges: LineRange[],
@@ -561,7 +616,7 @@ export class ReviewSessionController implements vscode.Disposable {
     } else {
       this.decorations.clearAmberForFile(filePath);
     }
-    this.refreshAllUi();
+    this.refreshEditorVisuals();
 
     if (status === 'reviewed' || unreviewedRanges.length === 0) {
       vscode.window.showInformationMessage(

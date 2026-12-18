@@ -29,12 +29,21 @@ type TokenSource = 'override' | 'env' | 'secrets' | 'gh' | 'memory';
 export class TokenResolver {
   private memoryPat: string | undefined;
   private sessionOverride: string | undefined;
+  private cachedGhToken: string | null | undefined;
   private ignoreEnv = false;
   private ignoreGh = false;
   private lastSource: TokenSource | undefined;
   private pendingReauth: Promise<string | undefined> | undefined;
 
   constructor(private readonly deps: TokenResolverDeps) {}
+
+  private async resolveGhToken(): Promise<string | undefined> {
+    if (this.ignoreGh) return undefined;
+    if (this.cachedGhToken !== undefined) return this.cachedGhToken ?? undefined;
+    const token = (await this.deps.getGhToken())?.trim() || null;
+    this.cachedGhToken = token;
+    return token ?? undefined;
+  }
 
   async hasNonInteractiveToken(): Promise<boolean> {
     if (this.sessionOverride) return true;
@@ -46,7 +55,7 @@ export class TokenResolver {
         // Ignore unavailable secrets.
       }
     }
-    if (!this.ignoreGh && (await this.deps.getGhToken())?.trim()) return true;
+    if (await this.resolveGhToken()) return true;
     return Boolean(this.memoryPat);
   }
 
@@ -76,12 +85,10 @@ export class TokenResolver {
       }
     }
 
-    if (!this.ignoreGh) {
-      const ghToken = (await this.deps.getGhToken())?.trim();
-      if (ghToken) {
-        this.lastSource = 'gh';
-        return ghToken;
-      }
+    const ghToken = await this.resolveGhToken();
+    if (ghToken) {
+      this.lastSource = 'gh';
+      return ghToken;
     }
 
     if (this.memoryPat) {
@@ -109,7 +116,10 @@ export class TokenResolver {
   private async performReauth(): Promise<string | undefined> {
     const failedSource = this.lastSource;
     if (failedSource === 'env') this.ignoreEnv = true;
-    if (failedSource === 'gh') this.ignoreGh = true;
+    if (failedSource === 'gh') {
+      this.ignoreGh = true;
+      this.cachedGhToken = undefined;
+    }
 
     this.sessionOverride = undefined;
     this.memoryPat = undefined;
