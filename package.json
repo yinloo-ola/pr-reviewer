@@ -1,0 +1,151 @@
+{
+  "name": "fork-pr-reviewer",
+  "displayName": "GitHub PR Reviewer (Fork-Compatible)",
+  "description": "Lightweight GitHub Pull Request reviewer using core VS Code Extension APIs for VS Code forks.",
+  "version": "0.1.0",
+  "publisher": "fork-pr-reviewer",
+  "engines": {
+    "vscode": "^1.70.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "activationEvents": [
+    "onView:prReview.reviewTree",
+    "onCommand:prReview.markReviewed",
+    "onCommand:prReview.addComment",
+    "onCommand:prReview.managePendingComments",
+    "onCommand:prReview.submitReview",
+    "onCommand:prReview.selectPr",
+    "onCommand:prReview.resetPrState",
+    "onCommand:prReview.refreshTree",
+    "onCommand:prReview.openUnreviewed",
+    "onCommand:prReview.toggleFileReviewed"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "prReview",
+          "title": "PR Review",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "prReview": [
+        {
+          "id": "prReview.reviewTree",
+          "name": "PR Review Progress"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "prReview.markReviewed",
+        "title": "PR Review: Toggle Section Reviewed"
+      },
+      {
+        "command": "prReview.addComment",
+        "title": "PR Review: Add Inline Comment"
+      },
+      {
+        "command": "prReview.managePendingComments",
+        "title": "PR Review: Manage Pending Comments",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "prReview.submitReview",
+        "title": "PR Review: Submit Review to GitHub",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "prReview.selectPr",
+        "title": "PR Review: Select Pull Request",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "prReview.resetPrState",
+        "title": "PR Review: Reset PR Review State",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "prReview.refreshTree",
+        "title": "PR Review: Refresh Sidebar",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "prReview.openUnreviewed",
+        "title": "PR Review: Open Unreviewed Section"
+      },
+      {
+        "command": "prReview.toggleFileReviewed",
+        "title": "PR Review: Toggle File Reviewed"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "prReview.markReviewed",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "prReview.addComment",
+        "key": "ctrl+shift+c",
+        "mac": "cmd+shift+c",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "prReview.selectPr",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.refreshTree",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.submitReview",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.managePendingComments",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
+        },
+        {
+          "command": "prReview.resetPrState",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "prReview.toggleFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^reviewFile/",
+          "group": "inline"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "bun build src/extension.ts --outfile dist/extension.js --external vscode --format cjs --target node",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test",
+    "package": "bun run build && bunx @vscode/vsce package --allow-missing-repository"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "^1.150.0",
+    "typescript": "^7.1.2"
+  }
+}
