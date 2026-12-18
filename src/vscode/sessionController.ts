@@ -32,7 +32,7 @@ function resolveDirectoryForTarget(targetPath: string): string {
   }
 }
 
-const PR_CACHE_KEY = 'prReview.prCache.v1';
+const PR_CACHE_KEY = 'prReview.prCache.v2';
 
 interface CachedPrEntry {
   owner: string;
@@ -49,6 +49,7 @@ interface CachedPrEntry {
     status: string;
     isBinary: boolean;
     classification: PrFileClassification;
+    changedLines: number[];
     commentableLines: number[];
   }>;
 }
@@ -79,6 +80,7 @@ function serializePrContext(pr: PrContext): CachedPrEntry {
       status: f.status,
       isBinary: f.isBinary,
       classification: f.classification,
+      changedLines: Array.from(f.changedLines),
       commentableLines: Array.from(f.commentableLines),
     })),
   };
@@ -92,6 +94,7 @@ function deserializePrContext(cached: CachedPrEntry): PrContext {
       status: f.status,
       isBinary: f.isBinary,
       classification: f.classification,
+      changedLines: new Set(f.changedLines),
       commentableLines: new Set(f.commentableLines),
     });
   }
@@ -351,7 +354,7 @@ export class ReviewSessionController implements vscode.Disposable {
     const prFile = this.activePr?.files.get(filePath);
     if (prFile) {
       const state = this.store.getState(key);
-      return computeFileSummary(filePath, [...reviewed], Array.from(prFile.commentableLines), {
+      return computeFileSummary(filePath, [...reviewed], Array.from(prFile.changedLines), {
         classification: prFile.classification,
         wholeFileReviewed: state.wholeFileReviewed[filePath],
       }).unreviewedRanges;
@@ -367,7 +370,7 @@ export class ReviewSessionController implements vscode.Disposable {
     const reviewed = state.reviewedByFile[filePath] ?? [];
     const prFile = this.activePr?.files.get(filePath);
     if (prFile) {
-      return computeFileSummary(filePath, reviewed, Array.from(prFile.commentableLines), {
+      return computeFileSummary(filePath, reviewed, Array.from(prFile.changedLines), {
         classification: prFile.classification,
         wholeFileReviewed: state.wholeFileReviewed[filePath],
       });
@@ -391,7 +394,7 @@ export class ReviewSessionController implements vscode.Disposable {
 
     if (this.activePr) {
       return Array.from(this.activePr.files.values()).map((file) =>
-        computeFileSummary(file.filePath, state.reviewedByFile[file.filePath] ?? [], Array.from(file.commentableLines), {
+        computeFileSummary(file.filePath, state.reviewedByFile[file.filePath] ?? [], Array.from(file.changedLines), {
           classification: file.classification,
           wholeFileReviewed: state.wholeFileReviewed[file.filePath],
         })
@@ -759,6 +762,29 @@ export class ReviewSessionController implements vscode.Disposable {
     this.refreshAllUi();
   }
 
+  private useSideBySideDiff = true;
+
+  private shouldOpenDiffView(): boolean {
+    const wsApi = vscode.workspace as Partial<typeof vscode.workspace>;
+    if (typeof wsApi.getConfiguration === 'function') {
+      return wsApi.getConfiguration('prReview').get<boolean>('openInDiffView', this.useSideBySideDiff);
+    }
+    return this.useSideBySideDiff;
+  }
+
+  async toggleDiffView(): Promise<void> {
+    const current = this.shouldOpenDiffView();
+    const next = !current;
+    this.useSideBySideDiff = next;
+    const wsApi = vscode.workspace as Partial<typeof vscode.workspace>;
+    if (typeof wsApi.getConfiguration === 'function') {
+      await wsApi.getConfiguration('prReview').update('openInDiffView', next, true);
+    }
+    vscode.window.showInformationMessage(
+      `PR Review: Side-by-side diff view ${next ? 'enabled' : 'disabled'}.`
+    );
+  }
+
   async openUnreviewed(
     filePath: string,
     passedUnreviewedRanges: LineRange[] | undefined,
@@ -767,9 +793,10 @@ export class ReviewSessionController implements vscode.Disposable {
     classification?: PrFileClassification | 'offline'
   ): Promise<void> {
     await this.warmRepoForPath(vscode.window.activeTextEditor?.document.uri.fsPath);
+    const diffEnabled = Boolean(this.activePr && this.baseProviderRegistered && this.shouldOpenDiffView());
 
     if (classification === 'removed') {
-      if (this.activePr && this.baseProviderRegistered) {
+      if (diffEnabled && this.activePr) {
         try {
           const leftUri = buildPrBaseUri(this.activePr, filePath, { status: 'removed' });
           const rightUri = buildPrBaseUri(this.activePr, filePath, { empty: true });
@@ -800,8 +827,21 @@ export class ReviewSessionController implements vscode.Disposable {
       return;
     }
 
+    const unreviewedRanges = passedUnreviewedRanges ?? this.getUnreviewedRangesForFile(filePath);
+    if (status !== 'reviewed' && unreviewedRanges.length > 0) {
+      this.decorations.enableAmberForFile(filePath);
+    } else {
+      this.decorations.clearAmberForFile(filePath);
+    }
+
+    const target = focusRange ?? unreviewedRanges[0];
+    const jumpRange = target
+      ? new vscode.Range(Math.max(0, target.startLine - 1), 0, Math.max(0, target.endLine - 1), 0)
+      : undefined;
+
+    let openedInDiff = false;
     let editor: vscode.TextEditor | undefined;
-    if (this.activePr && this.baseProviderRegistered) {
+    if (diffEnabled && this.activePr) {
       try {
         const fileStatus = this.activePr.files.get(filePath)?.status;
         const leftUri = buildPrBaseUri(this.activePr, filePath, { status: fileStatus });
@@ -809,40 +849,35 @@ export class ReviewSessionController implements vscode.Disposable {
           'vscode.diff',
           leftUri,
           doc.uri,
-          `${path.posix.basename(filePath)} (${this.activePr.baseRef} ↔ PR #${this.activePr.pullNumber})`
+          `${path.posix.basename(filePath)} (${this.activePr.baseRef} ↔ PR #${this.activePr.pullNumber})`,
+          jumpRange ? { selection: jumpRange } : undefined
         );
+        openedInDiff = true;
         editor = getAllOpenEditors().find(
           (e) => e.document.uri.scheme === 'file' && e.document.uri.fsPath === doc.uri.fsPath
         );
       } catch {
-        editor = undefined;
+        openedInDiff = false;
       }
     }
 
-    if (!editor) {
+    if (!openedInDiff) {
       editor = await vscode.window.showTextDocument(doc);
     }
-    const unreviewedRanges = passedUnreviewedRanges ?? this.getUnreviewedRangesForFile(filePath);
-    if (status !== 'reviewed' && unreviewedRanges.length > 0) {
-      this.decorations.enableAmberForFile(filePath);
-    } else {
-      this.decorations.clearAmberForFile(filePath);
-    }
+
     this.decorations.refreshFile(filePath);
 
     if (status === 'reviewed' || unreviewedRanges.length === 0) {
       vscode.window.showInformationMessage(
-        `${filePath}: ${status === 'reviewed' ? 'fully reviewed.' : 'no inline lines to review.'}`
+        `${filePath}: ${status === 'reviewed' ? 'fully reviewed.' : 'no changed lines to review.'}`
       );
       return;
     }
 
-    const target = focusRange ?? unreviewedRanges[0]!;
-    const startZero = Math.max(0, target.startLine - 1);
-    const endZero = Math.max(startZero, target.endLine - 1);
-    const jumpRange = new vscode.Range(startZero, 0, endZero, 0);
-    editor.selection = new vscode.Selection(jumpRange.start, jumpRange.start);
-    editor.revealRange(jumpRange, vscode.TextEditorRevealType.InCenter);
+    if (editor && jumpRange && !openedInDiff) {
+      editor.selection = new vscode.Selection(jumpRange.start, jumpRange.start);
+      editor.revealRange(jumpRange, vscode.TextEditorRevealType.InCenter);
+    }
 
     const summaryText = unreviewedRanges
       .map((r) => (r.startLine === r.endLine ? `L${r.startLine}` : `L${r.startLine}–${r.endLine}`))
@@ -864,7 +899,7 @@ export class ReviewSessionController implements vscode.Disposable {
 
     const key = this.activeKey();
     const prFile = this.activePr?.files.get(filePath);
-    if (prFile && prFile.commentableLines.size === 0) {
+    if (prFile && prFile.changedLines.size === 0) {
       await this.store.toggleWholeFile(key, filePath);
       this.refreshSingleFileUi(filePath);
       return;

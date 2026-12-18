@@ -30,7 +30,8 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand('prReview.toggleFileReviewed', (arg?: FileNode | string) =>
       controller.toggleFileReviewed(arg)
-    )
+    ),
+    vscode.commands.registerCommand('prReview.toggleDiffView', () => controller.toggleDiffView())
   );
 }
 

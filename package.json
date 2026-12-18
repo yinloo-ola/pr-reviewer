@@ -88,8 +88,22 @@
         "command": "prReview.deleteThreadComment",
         "title": "Delete Pending Comment",
         "icon": "$(trash)"
+      },
+      {
+        "command": "prReview.toggleDiffView",
+        "title": "PR Review: Toggle Side-by-Side Diff View"
       }
     ],
+    "configuration": {
+      "title": "PR Reviewer",
+      "properties": {
+        "prReview.openInDiffView": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open PR files in the built-in side-by-side diff view when clicked in the sidebar."
+        }
+      }
+    },
     "keybindings": [
       {
         "command": "prReview.markReviewed",

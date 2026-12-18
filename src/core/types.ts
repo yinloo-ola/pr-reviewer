@@ -27,7 +27,9 @@ export interface PrFileDiff {
   status: 'added' | 'modified' | 'removed' | 'renamed' | string;
   isBinary: boolean;
   classification: PrFileClassification;
-  /** Valid 1-based RIGHT-side commentable line numbers from unified diff hunks. */
+  /** Valid 1-based RIGHT-side line numbers that actually changed (`+` lines) and require review. */
+  changedLines: Set<number>;
+  /** Valid 1-based RIGHT-side commentable line numbers from unified diff hunks (`+` and `' '` context lines). */
   commentableLines: Set<number>;
 }
 

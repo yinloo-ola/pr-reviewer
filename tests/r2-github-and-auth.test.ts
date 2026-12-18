@@ -57,6 +57,15 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(
       classifyPrFile({ filename: 'del.ts', status: 'modified', patch: '@@ -1,2 +1,0 @@\n-a\n-b' }).classification
     ).toBe('deletions-only');
+
+    // Context lines remain commentable for GitHub inline comments, while changedLines excludes unchanged context.
+    const mixed = classifyPrFile({
+      filename: 'mixed.ts',
+      status: 'modified',
+      patch: ['@@ -10,4 +10,4 @@', ' context 10', '-old', '+added 11', ' context 12'].join('\n'),
+    });
+    expect(Array.from(mixed.changedLines)).toEqual([11]);
+    expect(Array.from(mixed.commentableLines)).toEqual([10, 11, 12]);
   });
 
   test('matches open PRs by headSha -> same-owner headRef -> fork headRef disambiguation', () => {

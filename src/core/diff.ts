@@ -4,10 +4,14 @@ export function toPosixPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-/** Parses a GitHub unified diff patch into valid 1-based RIGHT-side line numbers. */
-export function parsePatchRightLines(patch?: string): Set<number> {
-  const validLines = new Set<number>();
-  if (!patch) return validLines;
+/** Parses a GitHub unified diff patch into 1-based RIGHT-side changed (`+`) lines and commentable (`+` + context) lines. */
+export function parsePatchLineSets(patch?: string): {
+  changedLines: Set<number>;
+  commentableLines: Set<number>;
+} {
+  const changedLines = new Set<number>();
+  const commentableLines = new Set<number>();
+  if (!patch) return { changedLines, commentableLines };
 
   let currentRightLine = 0;
   for (const line of patch.split(/\r?\n/)) {
@@ -19,16 +23,24 @@ export function parsePatchRightLines(patch?: string): Set<number> {
     if (currentRightLine <= 0) continue;
 
     if (line.startsWith('+')) {
-      validLines.add(currentRightLine++);
+      changedLines.add(currentRightLine);
+      commentableLines.add(currentRightLine);
+      currentRightLine++;
     } else if (line.startsWith('-')) {
       // Deletion exists only on the LEFT side; keep right-side cursor unchanged.
     } else if (line.startsWith(' ')) {
-      validLines.add(currentRightLine++);
+      commentableLines.add(currentRightLine);
+      currentRightLine++;
     } else if (line.startsWith('\\')) {
       // "\ No newline at end of file" marker; ignore.
     }
   }
-  return validLines;
+  return { changedLines, commentableLines };
+}
+
+/** Parses a GitHub unified diff patch into valid 1-based RIGHT-side commentable line numbers. */
+export function parsePatchRightLines(patch?: string): Set<number> {
+  return parsePatchLineSets(patch).commentableLines;
 }
 
 /** Classifies a GitHub PR file entry into diff-tracked vs 0-line whole-file review categories. */
@@ -41,7 +53,7 @@ export function classifyPrFile(file: {
   changes?: number;
 }): PrFileDiff {
   const filePath = toPosixPath(file.filename);
-  const commentableLines = parsePatchRightLines(file.patch);
+  const { changedLines, commentableLines } = parsePatchLineSets(file.patch);
   const totalChanges = (file.changes ?? 0) + (file.additions ?? 0) + (file.deletions ?? 0);
 
   let classification: PrFileClassification = 'diff';
@@ -58,7 +70,7 @@ export function classifyPrFile(file: {
       isBinary = true;
       classification = 'binary';
     }
-  } else if (commentableLines.size === 0) {
+  } else if (changedLines.size === 0) {
     classification = 'deletions-only';
   }
 
@@ -67,6 +79,7 @@ export function classifyPrFile(file: {
     status: file.status,
     isBinary,
     classification,
+    changedLines,
     commentableLines,
   };
 }

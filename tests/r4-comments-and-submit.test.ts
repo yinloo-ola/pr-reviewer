@@ -22,6 +22,7 @@ function makePr(headSha = 'sha-1'): PrContext {
           status: 'modified',
           isBinary: false,
           classification: 'diff',
+          changedLines: new Set([5, 6, 7]),
           commentableLines: new Set([5, 6, 7]),
         },
       ],
