@@ -71,7 +71,7 @@ export class FileNode extends vscode.TreeItem {
       title: 'Open File Review Status',
       arguments: [
         summary.filePath,
-        summary.unreviewedRanges,
+        undefined,
         summary.status,
         undefined,
         summary.classification,
@@ -81,7 +81,7 @@ export class FileNode extends vscode.TreeItem {
 }
 
 export class RangeNode extends vscode.TreeItem {
-  constructor(filePath: string, range: LineRange, allUnreviewed: LineRange[]) {
+  constructor(filePath: string, range: LineRange) {
     const label =
       range.startLine === range.endLine
         ? `Line ${range.startLine}`
@@ -94,7 +94,7 @@ export class RangeNode extends vscode.TreeItem {
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Jump to Unreviewed Range',
-      arguments: [filePath, allUnreviewed, 'partial', range, 'diff'],
+      arguments: [filePath, undefined, 'partial', range, 'diff'],
     };
   }
 }
@@ -105,11 +105,16 @@ type TreeNode = GroupNode | FileNode | RangeNode;
 export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<TreeNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
+  private cachedGroups: GroupNode[] = [];
 
   constructor(private readonly getSummaries: () => Promise<FileReviewSummary[]>) {}
 
-  refresh(): void {
-    this._onDidChangeTreeData.fire();
+  refresh(target?: TreeNode): void {
+    this._onDidChangeTreeData.fire(target);
+  }
+
+  getGroupForStatus(status: ReviewStatus): GroupNode | undefined {
+    return this.cachedGroups.find((g) => g.status === status);
   }
 
   getTreeItem(element: TreeNode): vscode.TreeItem {
@@ -127,6 +132,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       if (partial.length > 0) groups.push(new GroupNode('partial', partial));
       if (unreviewed.length > 0) groups.push(new GroupNode('unreviewed', unreviewed));
       if (reviewed.length > 0) groups.push(new GroupNode('reviewed', reviewed));
+      this.cachedGroups = groups;
       return groups;
     }
 
@@ -135,9 +141,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
 
     if (element instanceof FileNode && element.summary.status === 'partial') {
-      return element.summary.unreviewedRanges.map(
-        (r) => new RangeNode(element.summary.filePath, r, element.summary.unreviewedRanges)
-      );
+      return element.summary.unreviewedRanges.map((r) => new RangeNode(element.summary.filePath, r));
     }
 
     return [];

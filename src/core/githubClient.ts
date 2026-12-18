@@ -74,10 +74,11 @@ export function matchOpenPr(
   );
 }
 
-function parseNextLink(linkHeader: string | null): string | undefined {
+function parseLinkRel(linkHeader: string | null, rel: string): string | undefined {
   if (!linkHeader) return undefined;
+  const regex = new RegExp(`<([^>]+)>;\\s*rel="${rel}"`);
   for (const part of linkHeader.split(',')) {
-    const match = part.match(/<([^>]+)>;\s*rel="next"/);
+    const match = part.match(regex);
     if (!match?.[1]) continue;
     try {
       const parsed = new URL(match[1]);
@@ -87,6 +88,28 @@ function parseNextLink(linkHeader: string | null): string | undefined {
     }
   }
   return undefined;
+}
+
+function buildRemainingPageUrls(nextUrl: string, lastUrl: string): string[] | undefined {
+  try {
+    const nextParsed = new URL(nextUrl);
+    const lastParsed = new URL(lastUrl);
+    if (nextParsed.origin !== GITHUB_API_ORIGIN || lastParsed.origin !== GITHUB_API_ORIGIN) return undefined;
+    const startPage = Number.parseInt(nextParsed.searchParams.get('page') ?? '', 10);
+    const endPage = Number.parseInt(lastParsed.searchParams.get('page') ?? '', 10);
+    if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || endPage < startPage || endPage - startPage > 50) {
+      return undefined;
+    }
+    const urls: string[] = [];
+    for (let p = startPage; p <= endPage; p++) {
+      const u = new URL(nextParsed.toString());
+      u.searchParams.set('page', String(p));
+      urls.push(u.toString());
+    }
+    return urls;
+  } catch {
+    return undefined;
+  }
 }
 
 function mapPrSummary(raw: GitHubPullDto): PrSummary {
@@ -142,16 +165,45 @@ export class GitHubClient {
   }
 
   private async fetchAllPages<T>(initialUrl: string): Promise<T[]> {
-    const all: T[] = [];
-    let nextUrl: string | undefined = initialUrl;
+    const firstRes = await this.request(initialUrl);
+    const firstPage = (await firstRes.json()) as T[];
+    const linkHeader = firstRes.headers.get('link');
+    const nextUrl = parseLinkRel(linkHeader, 'next');
+    if (!nextUrl) return firstPage;
 
-    while (nextUrl) {
-      const res = await this.request(nextUrl);
-      const page = (await res.json()) as T[];
-      all.push(...page);
-      nextUrl = parseNextLink(res.headers.get('link'));
+    const lastUrl = parseLinkRel(linkHeader, 'last');
+    const parallelUrls = lastUrl ? buildRemainingPageUrls(nextUrl, lastUrl) : undefined;
+    if (parallelUrls && parallelUrls.length > 0) {
+      const all: T[] = [...firstPage];
+      for (let i = 0; i < parallelUrls.length; i += 4) {
+        const batch = parallelUrls.slice(i, i + 4);
+        const pages = await Promise.all(
+          batch.map(async (u) => (await (await this.request(u)).json()) as T[])
+        );
+        for (const p of pages) all.push(...p);
+      }
+      return all;
+    }
+
+    const all: T[] = [...firstPage];
+    let cursor: string | undefined = nextUrl;
+    while (cursor) {
+      const res = await this.request(cursor);
+      all.push(...((await res.json()) as T[]));
+      cursor = parseLinkRel(res.headers.get('link'), 'next');
     }
     return all;
+  }
+
+  /** Fast-path lookups matching `owner:branch` before falling back to full open-PR pagination (for fork PRs). */
+  async findOpenPrsForBranch(owner: string, repo: string, branch: string): Promise<PrSummary[]> {
+    const headFilter = encodeURIComponent(`${owner}:${branch}`);
+    const res = await this.request(
+      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls?state=open&head=${headFilter}&per_page=20`
+    );
+    const direct = ((await res.json()) as GitHubPullDto[]).map(mapPrSummary);
+    if (direct.length > 0) return direct;
+    return this.listOpenPrs(owner, repo);
   }
 
   async listOpenPrs(owner: string, repo: string): Promise<PrSummary[]> {

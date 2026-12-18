@@ -3,9 +3,9 @@ import { readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { toPosixPath } from '../core/diff';
-import { getLocalBranch, getRepoContext, normalizeRepoRelativePath, resolveRepoRoot } from '../core/gitCli';
+import { getLocalBranch, getRepoContext, normalizeRepoRelativePath, resolveRepoRoot, type RepoContext } from '../core/gitCli';
 import { GitHubApiError, GitHubClient, validateCommentsAgainstPr } from '../core/githubClient';
-import { computeFileSummary, normalizeSelectionToOneBased } from '../core/rangeMath';
+import { computeContiguousFileSummary, computeFileSummary, normalizeSelectionToOneBased } from '../core/rangeMath';
 import { localReviewKey, prReviewKey, ReviewStore } from '../core/reviewStore';
 import type {
   FileReviewSummary,
@@ -13,6 +13,7 @@ import type {
   PendingComment,
   PrContext,
   PrFileClassification,
+  PrFileDiff,
   ReviewEvent,
   ReviewStatus,
 } from '../core/types';
@@ -30,12 +31,83 @@ function resolveDirectoryForTarget(targetPath: string): string {
   }
 }
 
-function buildOfflineLines(lineCount: number): number[] {
-  return Array.from({ length: lineCount }, (_, i) => i + 1);
+const PR_CACHE_KEY = 'prReview.prCache.v1';
+
+interface CachedPrEntry {
+  owner: string;
+  repo: string;
+  pullNumber: number;
+  title: string;
+  headRef: string;
+  headSha: string;
+  baseRef: string;
+  headOwner?: string;
+  files: Array<{
+    filePath: string;
+    status: string;
+    isBinary: boolean;
+    classification: PrFileClassification;
+    commentableLines: number[];
+  }>;
+}
+
+function countFileLinesFast(fsPath: string): number {
+  const buf = readFileSync(fsPath);
+  if (buf.length === 0) return 1;
+  let lines = 1;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) lines++;
+  }
+  return lines;
+}
+
+function serializePrContext(pr: PrContext): CachedPrEntry {
+  return {
+    owner: pr.owner,
+    repo: pr.repo,
+    pullNumber: pr.pullNumber,
+    title: pr.title,
+    headRef: pr.headRef,
+    headSha: pr.headSha,
+    baseRef: pr.baseRef,
+    headOwner: pr.headOwner,
+    files: Array.from(pr.files.values()).map((f) => ({
+      filePath: f.filePath,
+      status: f.status,
+      isBinary: f.isBinary,
+      classification: f.classification,
+      commentableLines: Array.from(f.commentableLines),
+    })),
+  };
+}
+
+function deserializePrContext(cached: CachedPrEntry): PrContext {
+  const files = new Map<string, PrFileDiff>();
+  for (const f of cached.files) {
+    files.set(f.filePath, {
+      filePath: f.filePath,
+      status: f.status,
+      isBinary: f.isBinary,
+      classification: f.classification,
+      commentableLines: new Set(f.commentableLines),
+    });
+  }
+  return {
+    owner: cached.owner,
+    repo: cached.repo,
+    pullNumber: cached.pullNumber,
+    title: cached.title,
+    headRef: cached.headRef,
+    headSha: cached.headSha,
+    baseRef: cached.baseRef,
+    headOwner: cached.headOwner,
+    files,
+  };
 }
 
 /** Coordinates PR state, decorations, inline comments, and sidebar tree across VS Code host events. */
 export class ReviewSessionController implements vscode.Disposable {
+  private readonly workspaceState: vscode.Memento;
   private readonly store: ReviewStore;
   private readonly tokenResolver: ReturnType<typeof createVscodeTokenResolver>;
   private readonly githubClient: GitHubClient;
@@ -45,6 +117,7 @@ export class ReviewSessionController implements vscode.Disposable {
 
   private activePr: PrContext | undefined;
   private activeRepoRoot: string | undefined;
+  private activeRepoContext: RepoContext | undefined;
   private activeBranch = 'HEAD';
   private detectedForBranchKey: string | undefined;
   private detectionPromise: Promise<void> | undefined;
@@ -52,6 +125,7 @@ export class ReviewSessionController implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
 
   constructor(context: vscode.ExtensionContext) {
+    this.workspaceState = context.workspaceState;
     this.store = new ReviewStore(context.workspaceState);
     this.tokenResolver = createVscodeTokenResolver(vscode, context);
     this.githubClient = new GitHubClient({
@@ -148,13 +222,13 @@ export class ReviewSessionController implements vscode.Disposable {
 
     try {
       const ctx = await getRepoContext(dir);
-      this.switchRepoContext(ctx.repoRoot, ctx.branch, dir);
+      this.switchRepoContext(ctx.repoRoot, ctx.branch, dir, ctx);
       return ctx.repoRoot;
     } catch {
       try {
         const root = await resolveRepoRoot(dir);
         const branch = await getLocalBranch(root).catch(() => 'HEAD');
-        this.switchRepoContext(root, branch, dir);
+        this.switchRepoContext(root, branch, dir, undefined);
         return root;
       } catch {
         return undefined;
@@ -162,19 +236,39 @@ export class ReviewSessionController implements vscode.Disposable {
     }
   }
 
-  private switchRepoContext(repoRoot: string, branch: string, queriedDir: string): void {
+  private switchRepoContext(
+    repoRoot: string,
+    branch: string,
+    queriedDir: string,
+    repoCtx?: RepoContext
+  ): void {
     if (this.activeRepoRoot && this.activeRepoRoot !== repoRoot) {
       this.activePr = undefined;
       this.detectedForBranchKey = undefined;
     }
     this.activeRepoRoot = repoRoot;
     this.activeBranch = branch;
+    if (repoCtx) this.activeRepoContext = repoCtx;
+    else if (this.activeRepoContext?.repoRoot !== repoRoot) this.activeRepoContext = undefined;
+
     this.repoRootByDir.set(queriedDir, repoRoot);
     for (const ws of vscode.workspace.workspaceFolders ?? []) {
       if (ws.uri.fsPath === queriedDir || queriedDir.startsWith(`${ws.uri.fsPath}${path.sep}`)) {
         this.repoRootByDir.set(ws.uri.fsPath, repoRoot);
       }
     }
+  }
+
+  private readCachedPr(branchKey: string): PrContext | undefined {
+    const all = this.workspaceState.get<Record<string, CachedPrEntry>>(PR_CACHE_KEY, {});
+    const entry = all[branchKey];
+    return entry ? deserializePrContext(entry) : undefined;
+  }
+
+  private async writeCachedPr(branchKey: string, pr: PrContext): Promise<void> {
+    const all = { ...this.workspaceState.get<Record<string, CachedPrEntry>>(PR_CACHE_KEY, {}) };
+    all[branchKey] = serializePrContext(pr);
+    await this.workspaceState.update(PR_CACHE_KEY, all);
   }
 
   private async ensurePrDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
@@ -193,10 +287,19 @@ export class ReviewSessionController implements vscode.Disposable {
         if (this.detectedForBranchKey === branchKey) return;
         if (!options.allowInteractiveAuth && !(await this.tokenResolver.hasNonInteractiveToken())) return;
 
-        const res = await detectPrSession(this.githubClient);
+        // Stale-while-revalidate: render cached PR immediately if available, then refresh in background.
+        const cachedPr = this.readCachedPr(branchKey);
+        if (cachedPr) {
+          this.activePr = cachedPr;
+          this.detectedForBranchKey = branchKey;
+          void this.refreshDetectedPrInBackground(branchKey);
+          return;
+        }
+
+        const res = await detectPrSession(this.githubClient, undefined, this.activeRepoContext);
         this.detectedForBranchKey = branchKey;
         if (res) {
-          await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch);
+          await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch, res.repo);
           this.refreshEditorVisuals();
         }
       } finally {
@@ -204,6 +307,28 @@ export class ReviewSessionController implements vscode.Disposable {
       }
     })();
     await this.detectionPromise;
+  }
+
+  private async refreshDetectedPrInBackground(branchKey: string): Promise<void> {
+    try {
+      const prevSha = this.activePr?.headSha;
+      const prevFileCount = this.activePr?.files.size;
+      const res = await detectPrSession(this.githubClient, undefined, this.activeRepoContext);
+      if (this.activeRepoRoot && `${this.activeRepoRoot}:${this.activeBranch}` !== branchKey) return;
+      if (res?.pr) {
+        const changed = res.pr.headSha !== prevSha || res.pr.files.size !== prevFileCount;
+        await this.applyPrSession(res.pr, res.repo.repoRoot, res.repo.branch, res.repo);
+        if (changed) this.refreshAllUi();
+      } else if (res && !res.pr && this.activePr) {
+        this.activePr = undefined;
+        const all = { ...this.workspaceState.get<Record<string, CachedPrEntry>>(PR_CACHE_KEY, {}) };
+        delete all[branchKey];
+        await this.workspaceState.update(PR_CACHE_KEY, all);
+        this.refreshAllUi();
+      }
+    } catch {
+      // Background refresh failure keeps cached PR view usable.
+    }
   }
 
   private getUnreviewedRangesForFile(filePath: string): LineRange[] {
@@ -218,9 +343,7 @@ export class ReviewSessionController implements vscode.Disposable {
     }
     const openDoc = vscode.workspace.textDocuments.find((d) => this.resolveUriFileKey(d) === filePath);
     if (!openDoc) return [];
-    return computeFileSummary(filePath, reviewed, buildOfflineLines(openDoc.lineCount), {
-      classification: 'offline',
-    }).unreviewedRanges;
+    return computeContiguousFileSummary(filePath, reviewed, openDoc.lineCount).unreviewedRanges;
   }
 
   private async getSummaries(): Promise<FileReviewSummary[]> {
@@ -250,17 +373,13 @@ export class ReviewSessionController implements vscode.Disposable {
       let lineCount = openDoc?.lineCount;
       if (lineCount === undefined && root) {
         try {
-          lineCount = readFileSync(path.join(root, filePath), 'utf8').split(/\r?\n/).length;
+          lineCount = countFileLinesFast(path.join(root, filePath));
         } catch {
           continue;
         }
       }
       if (lineCount === undefined) continue;
-      summaries.push(
-        computeFileSummary(filePath, state.reviewedByFile[filePath] ?? [], buildOfflineLines(lineCount), {
-          classification: 'offline',
-        })
-      );
+      summaries.push(computeContiguousFileSummary(filePath, state.reviewedByFile[filePath] ?? [], lineCount));
     }
     return summaries;
   }
@@ -291,12 +410,19 @@ export class ReviewSessionController implements vscode.Disposable {
     editor.revealRange(new vscode.Range(pos, pos), vscode.TextEditorRevealType.InCenter);
   }
 
-  private async applyPrSession(pr: PrContext | undefined, repoRoot: string, branch: string): Promise<void> {
+  private async applyPrSession(
+    pr: PrContext | undefined,
+    repoRoot: string,
+    branch: string,
+    repoCtx?: RepoContext
+  ): Promise<void> {
     this.activeRepoRoot = repoRoot;
     this.activeBranch = branch;
+    if (repoCtx) this.activeRepoContext = repoCtx;
     this.activePr = pr;
     if (!pr) return;
 
+    await this.writeCachedPr(`${repoRoot}:${branch}`, pr);
     const { resetOccurred } = await this.store.syncPrHead(prReviewKey(pr), pr.headSha);
     if (resetOccurred) {
       vscode.window.showInformationMessage(
@@ -587,7 +713,7 @@ export class ReviewSessionController implements vscode.Disposable {
 
   async openUnreviewed(
     filePath: string,
-    unreviewedRanges: LineRange[],
+    passedUnreviewedRanges: LineRange[] | undefined,
     status: ReviewStatus,
     focusRange?: LineRange,
     classification?: PrFileClassification | 'offline'
@@ -611,6 +737,7 @@ export class ReviewSessionController implements vscode.Disposable {
     }
 
     const editor = await vscode.window.showTextDocument(doc);
+    const unreviewedRanges = passedUnreviewedRanges ?? this.getUnreviewedRangesForFile(filePath);
     if (status !== 'reviewed' && unreviewedRanges.length > 0) {
       this.decorations.enableAmberForFile(filePath);
     } else {

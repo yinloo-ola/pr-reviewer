@@ -101,6 +101,63 @@ export function linesToRanges(lines: number[]): LineRange[] {
   return ranges;
 }
 
+function isCoveredBinarySearch(merged: LineRange[], line: number): boolean {
+  let lo = 0;
+  let hi = merged.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const range = merged[mid]!;
+    if (line < range.startLine) hi = mid - 1;
+    else if (line > range.endLine) lo = mid + 1;
+    else return true;
+  }
+  return false;
+}
+
+/** Computes review progress for a contiguous `1..totalLines` file in `O(ranges)` without line-array allocation. */
+export function computeContiguousFileSummary(
+  filePath: string,
+  reviewedRanges: LineRange[],
+  totalLines: number
+): FileReviewSummary {
+  const mergedReviewed = mergeRanges(reviewedRanges);
+  if (totalLines <= 0) {
+    return {
+      filePath,
+      status: 'unreviewed',
+      reviewedRanges: mergedReviewed,
+      unreviewedRanges: [],
+      totalLines: 0,
+      reviewedLines: 0,
+      classification: 'offline',
+    };
+  }
+
+  let unreviewedRanges: LineRange[] = [{ startLine: 1, endLine: totalLines }];
+  let reviewedLines = 0;
+  for (const r of mergedReviewed) {
+    if (r.endLine < 1 || r.startLine > totalLines) continue;
+    const clampedStart = Math.max(1, r.startLine);
+    const clampedEnd = Math.min(totalLines, r.endLine);
+    reviewedLines += clampedEnd - clampedStart + 1;
+    unreviewedRanges = subtractRange(unreviewedRanges, { startLine: clampedStart, endLine: clampedEnd });
+  }
+
+  let status: ReviewStatus = 'unreviewed';
+  if (reviewedLines === totalLines) status = 'reviewed';
+  else if (reviewedLines > 0) status = 'partial';
+
+  return {
+    filePath,
+    status,
+    reviewedRanges: mergedReviewed,
+    unreviewedRanges,
+    totalLines,
+    reviewedLines,
+    classification: 'offline',
+  };
+}
+
 /** Computes review progress for a file using canonical 1-based target lines. */
 export function computeFileSummary(
   filePath: string,
@@ -125,17 +182,39 @@ export function computeFileSummary(
   }
 
   const mergedReviewed = mergeRanges(reviewedRanges);
-  const isReviewed = (line: number) => mergedReviewed.some((r) => line >= r.startLine && line <= r.endLine);
-
-  const unreviewedLineNums: number[] = [];
+  const unreviewedRanges: LineRange[] = [];
   let reviewedCount = 0;
+  let openStart = -1;
+  let openEnd = -1;
 
-  for (const line of targetLinesOneBased) {
-    if (isReviewed(line)) reviewedCount++;
-    else unreviewedLineNums.push(line);
+  // Ensure ascending order only if input isn't already strictly increasing.
+  let sorted = targetLinesOneBased;
+  for (let i = 1; i < targetLinesOneBased.length; i++) {
+    if (targetLinesOneBased[i]! <= targetLinesOneBased[i - 1]!) {
+      sorted = Array.from(new Set(targetLinesOneBased)).sort((a, b) => a - b);
+      break;
+    }
   }
 
-  const totalLines = targetLinesOneBased.length;
+  for (const line of sorted) {
+    if (isCoveredBinarySearch(mergedReviewed, line)) {
+      reviewedCount++;
+    } else if (openStart === -1) {
+      openStart = line;
+      openEnd = line;
+    } else if (line === openEnd + 1) {
+      openEnd = line;
+    } else {
+      unreviewedRanges.push({ startLine: openStart, endLine: openEnd });
+      openStart = line;
+      openEnd = line;
+    }
+  }
+  if (openStart !== -1) {
+    unreviewedRanges.push({ startLine: openStart, endLine: openEnd });
+  }
+
+  const totalLines = sorted.length;
   let status: ReviewStatus = 'unreviewed';
   if (totalLines > 0 && reviewedCount === totalLines) status = 'reviewed';
   else if (reviewedCount > 0) status = 'partial';
@@ -144,7 +223,7 @@ export function computeFileSummary(
     filePath,
     status,
     reviewedRanges: mergedReviewed,
-    unreviewedRanges: linesToRanges(unreviewedLineNums),
+    unreviewedRanges,
     totalLines,
     reviewedLines: reviewedCount,
     classification,

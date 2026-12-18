@@ -28,7 +28,8 @@ function formatPrQuickPickItem(pr: PrSummary, repo: RepoContext) {
   };
 }
 
-async function resolveRepoOrShowError(runGit?: GitRunner): Promise<RepoContext | undefined> {
+async function resolveRepoOrShowError(runGit?: GitRunner, knownRepo?: RepoContext): Promise<RepoContext | undefined> {
+  if (knownRepo) return knownRepo;
   const cwd = resolveActiveWorkspacePath();
   if (!cwd) {
     vscode.window.showErrorMessage('Open a git repository folder first.');
@@ -48,13 +49,14 @@ async function resolveRepoOrShowError(runGit?: GitRunner): Promise<RepoContext |
  */
 export async function detectPrSession(
   client: GitHubClient,
-  runGit?: GitRunner
+  runGit?: GitRunner,
+  knownRepo?: RepoContext
 ): Promise<PrSessionResult | undefined> {
-  const repo = await resolveRepoOrShowError(runGit);
+  const repo = await resolveRepoOrShowError(runGit, knownRepo);
   if (!repo) return undefined;
 
   try {
-    const openPrs = await client.listOpenPrs(repo.owner, repo.repo);
+    const openPrs = await client.findOpenPrsForBranch(repo.owner, repo.repo, repo.branch);
     const result = matchOpenPr(openPrs, {
       owner: repo.owner,
       branch: repo.branch,

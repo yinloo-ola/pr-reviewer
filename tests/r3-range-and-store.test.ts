@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
-import { computeFileSummary, mergeRanges, normalizeSelectionToOneBased, toggleReviewedRange } from '../src/core/rangeMath';
+import {
+  computeContiguousFileSummary,
+  computeFileSummary,
+  mergeRanges,
+  normalizeSelectionToOneBased,
+  toggleReviewedRange,
+} from '../src/core/rangeMath';
 import { localReviewKey, prReviewKey, ReviewStore } from '../src/core/reviewStore';
 
 function createMemoryStorage() {
@@ -121,5 +127,20 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
 
     await store.clearFileReviewed(key, 'src/a.ts');
     expect(store.getState(key).reviewedByFile['src/a.ts']).toBeUndefined();
+  });
+
+  test('computeContiguousFileSummary computes offline range progress in O(ranges) matching computeFileSummary', () => {
+    const partial = computeContiguousFileSummary('src/big.ts', [{ startLine: 3, endLine: 5 }], 10);
+    expect(partial.status).toBe('partial');
+    expect(partial.reviewedLines).toBe(3);
+    expect(partial.totalLines).toBe(10);
+    expect(partial.unreviewedRanges).toEqual([
+      { startLine: 1, endLine: 2 },
+      { startLine: 6, endLine: 10 },
+    ]);
+
+    const full = computeContiguousFileSummary('src/big.ts', [{ startLine: 1, endLine: 10 }], 10);
+    expect(full.status).toBe('reviewed');
+    expect(full.unreviewedRanges).toEqual([]);
   });
 });

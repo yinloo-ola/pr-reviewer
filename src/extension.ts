@@ -22,7 +22,7 @@ export function activate(context: vscode.ExtensionContext): void {
       'prReview.openUnreviewed',
       (
         filePath: string,
-        unreviewedRanges: LineRange[],
+        unreviewedRanges: LineRange[] | undefined,
         status: ReviewStatus,
         focusRange?: LineRange,
         classification?: PrFileClassification | 'offline'

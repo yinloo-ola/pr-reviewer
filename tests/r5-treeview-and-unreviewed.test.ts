@@ -163,6 +163,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     expect(childRanges.length).toBe(1);
     expect(childRanges[0].id).toBe('range:src/open.ts:3-4');
     expect(childRanges[0].label).toBe('Lines 3–4');
+    expect(childRanges[0].command.arguments[1]).toBeUndefined();
 
     // Calling openUnreviewed on a removed file notifies user without calling openTextDocument
     await commands.get('prReview.openUnreviewed')?.('gone.ts', [], 'unreviewed', undefined, 'removed');

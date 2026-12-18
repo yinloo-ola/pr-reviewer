@@ -236,4 +236,47 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(r2).toBe('new-override-pat');
     expect(promptCalls).toBe(1);
   });
+
+  test('findOpenPrsForBranch fast-paths head filter and fetchAllPages parallelizes rel=last pages', async () => {
+    const requested: string[] = [];
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any) => {
+        const url = typeof input === 'string' ? input : input.url;
+        requested.push(url);
+        if (url.includes('head=acme%3Afeat')) {
+          return new Response(
+            JSON.stringify([{ number: 88, title: 'Direct', head: { ref: 'feat', sha: 's88' }, base: { ref: 'main' } }]),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/pulls/88/files') && !url.includes('&page=')) {
+          return new Response(JSON.stringify([{ filename: '1.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+a' }]), {
+            status: 200,
+            headers: {
+              Link: '<https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=2>; rel="next", <https://api.github.com/repos/acme/repo/pulls/88/files?per_page=100&page=3>; rel="last"',
+            },
+          });
+        }
+        if (url.includes('page=2')) {
+          return new Response(JSON.stringify([{ filename: '2.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+b' }]), {
+            status: 200,
+          });
+        }
+        if (url.includes('page=3')) {
+          return new Response(JSON.stringify([{ filename: '3.ts', status: 'added', patch: '@@ -0,0 +1,1 @@\n+c' }]), {
+            status: 200,
+          });
+        }
+        return new Response('[]', { status: 200 });
+      }) as unknown as typeof fetch
+    );
+
+    const prs = await client.findOpenPrsForBranch('acme', 'repo', 'feat');
+    expect(prs.map((p) => p.pullNumber)).toEqual([88]);
+    expect(requested.length).toBe(1);
+
+    const pr = await client.loadPrContext('acme', 'repo', prs[0]!);
+    expect(Array.from(pr.files.keys())).toEqual(['1.ts', '2.ts', '3.ts']);
+  });
 });
