@@ -1,0 +1,151 @@
+import * as vscode from 'vscode';
+import { getMergeBase, readFileAtGitRef } from '../core/gitCli';
+import type { GitHubClient } from '../core/githubClient';
+import type { PrContext } from '../core/types';
+
+export const PR_BASE_SCHEME = 'pr-review-base';
+
+interface BaseFileRequest {
+  filePath: string;
+  owner: string;
+  repo: string;
+  baseRef: string;
+  baseSha: string;
+  headSha: string;
+}
+
+// A renamed file's base content lives at its old path.
+function pathOnBaseSide(pr: PrContext, filePath: string): string {
+  return pr.files.get(filePath)?.previousPath ?? filePath;
+}
+
+export function buildPrBaseUri(
+  pr: PrContext,
+  filePath: string,
+  options: { empty?: boolean; status?: string } = {}
+): vscode.Uri {
+  const params = new URLSearchParams({
+    owner: pr.owner,
+    repo: pr.repo,
+    pull: String(pr.pullNumber),
+    baseRef: pr.baseRef,
+    baseSha: pr.baseSha ?? '',
+    headSha: pr.headSha,
+    basePath: pathOnBaseSide(pr, filePath),
+    status: options.status ?? 'modified',
+    empty: options.empty ? '1' : '0',
+  });
+  return vscode.Uri.from({
+    scheme: PR_BASE_SCHEME,
+    path: `/${filePath.replace(/^\/+/, '')}`,
+    query: params.toString(),
+  });
+}
+
+function hasNoBaseSide(params: URLSearchParams): boolean {
+  return params.get('empty') === '1' || params.get('status') === 'added';
+}
+
+function parseBaseFileRequest(uri: vscode.Uri, params: URLSearchParams): BaseFileRequest {
+  return {
+    filePath: params.get('basePath') || uri.path.replace(/^\/+/, ''),
+    owner: params.get('owner') ?? '',
+    repo: params.get('repo') ?? '',
+    baseRef: params.get('baseRef') ?? '',
+    baseSha: params.get('baseSha') ?? '',
+    headSha: params.get('headSha') ?? '',
+  };
+}
+
+function cacheKeyOf(request: BaseFileRequest): string {
+  const base = request.baseSha || request.baseRef;
+  return `${request.owner}/${request.repo}@${base}...${request.headSha}:${request.filePath}`;
+}
+
+function readFromLocalGit(repoRoot: string, mergeBase: string | undefined, request: BaseFileRequest) {
+  const remoteBaseBranch = request.baseRef ? `origin/${request.baseRef}` : '';
+  const refsToTry = [mergeBase ?? '', request.baseSha, remoteBaseBranch, request.baseRef].filter(Boolean);
+  return readFileAtGitRef(repoRoot, refsToTry, request.filePath);
+}
+
+// The base side is the merge-base of the PR's base and head (what GitHub diffs against), so commits that landed on
+// the base branch after the PR branched never show up as reverse changes. Local git first, then GitHub.
+export class PrBaseContentProvider implements vscode.TextDocumentContentProvider {
+  private readonly cache = new Map<string, string>();
+  private readonly inFlight = new Map<string, Promise<string>>();
+  private readonly mergeBaseByPair = new Map<string, Promise<string | undefined>>();
+
+  constructor(
+    private readonly githubClient: Pick<GitHubClient, 'getFileContentAtRef' | 'getMergeBase'>,
+    private readonly getRepoRoot: () => string | undefined
+  ) {}
+
+  async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
+    const params = new URLSearchParams(uri.query);
+    if (hasNoBaseSide(params)) return '';
+
+    const request = parseBaseFileRequest(uri, params);
+    const cacheKey = cacheKeyOf(request);
+    const cached = this.cache.get(cacheKey);
+    if (cached !== undefined) return cached;
+
+    let pending = this.inFlight.get(cacheKey);
+    if (!pending) {
+      pending = this.loadAndCache(cacheKey, request).finally(() => this.inFlight.delete(cacheKey));
+      this.inFlight.set(cacheKey, pending);
+    }
+    return pending;
+  }
+
+  private async loadAndCache(cacheKey: string, request: BaseFileRequest): Promise<string> {
+    const content = await this.readBaseSide(request);
+    if (content === undefined) return '';
+    this.cache.set(cacheKey, content);
+    return content;
+  }
+
+  private async readBaseSide(request: BaseFileRequest): Promise<string | undefined> {
+    const repoRoot = this.getRepoRoot();
+    const mergeBase = await this.resolveMergeBase(repoRoot, request);
+    if (repoRoot) {
+      const localContent = await readFromLocalGit(repoRoot, mergeBase, request);
+      if (localContent !== undefined) return localContent;
+    }
+    return this.readFromGitHub(request, mergeBase);
+  }
+
+  private async readFromGitHub(request: BaseFileRequest, mergeBase: string | undefined): Promise<string | undefined> {
+    const remoteRef = mergeBase || request.baseSha || request.baseRef;
+    if (!request.owner || !request.repo || !remoteRef) return undefined;
+    try {
+      return await this.githubClient.getFileContentAtRef(request.owner, request.repo, request.filePath, remoteRef);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveMergeBase(repoRoot: string | undefined, request: BaseFileRequest): Promise<string | undefined> {
+    const base = request.baseSha || request.baseRef;
+    const head = request.headSha;
+    if (!base || !head) return Promise.resolve(undefined);
+    const pairKey = `${request.owner}/${request.repo}:${base}...${head}`;
+    let pending = this.mergeBaseByPair.get(pairKey);
+    if (!pending) {
+      pending = this.lookupMergeBase(repoRoot, request.owner, request.repo, base, head);
+      this.mergeBaseByPair.set(pairKey, pending);
+    }
+    return pending;
+  }
+
+  private async lookupMergeBase(
+    repoRoot: string | undefined,
+    owner: string,
+    repo: string,
+    base: string,
+    head: string
+  ): Promise<string | undefined> {
+    const localMergeBase = repoRoot ? await getMergeBase(repoRoot, base, head) : undefined;
+    if (localMergeBase !== undefined) return localMergeBase;
+    return this.githubClient.getMergeBase(owner, repo, base, head).catch(() => undefined);
+  }
+}

@@ -1,0 +1,135 @@
+import * as vscode from 'vscode';
+import { errorMessage } from '../core/errors';
+import { normalizeSelectionToOneBased } from '../core/rangeMath';
+import { createSerialQueue } from '../core/serialQueue';
+import type { LineRange, PrReviewState } from '../core/types';
+import type { PrLoader } from './prLoader';
+import type { ReviewProgress } from './reviewProgress';
+import type { ReviewSession, ReviewUi } from './reviewSession';
+import type { FileNode, FolderNode } from './reviewTree';
+
+export type ReviewTarget = string | FileNode | FolderNode;
+
+interface FileToggle {
+  filePath: string;
+  ranges: readonly LineRange[] | undefined;
+  isReviewed: boolean;
+}
+
+export class ReviewMarking {
+  // In order, so quick toggles never leave GitHub's "Viewed" box on a stale state.
+  private readonly viewedUpdatesInOrder = createSerialQueue();
+  private viewedFailureShown = false;
+
+  constructor(
+    private readonly session: ReviewSession,
+    private readonly loader: PrLoader,
+    private readonly progress: ReviewProgress,
+    private readonly ui: ReviewUi
+  ) {}
+
+  async markSelection(): Promise<void> {
+    const editor = vscode.window.activeTextEditor;
+    if (!editor) return;
+    await this.session.repo.switchTo(editor.document.uri.fsPath);
+    await this.loader.ensureDetected({ allowInteractiveAuth: true });
+    const filePath = this.session.fileKeyOf(editor.document);
+    if (!filePath) return;
+    await this.session.drift.sync(editor.document);
+    const prLines = this.session.drift.prRangeOf(filePath, normalizeSelectionToOneBased(editor.selection));
+    if (!prLines) {
+      vscode.window.showInformationMessage('The selected lines are local edits; they are not in the pull request yet.');
+      return;
+    }
+    const reviewKey = this.session.reviewKey();
+    await this.applyChange([filePath], () => this.session.store.toggleFileRange(reviewKey, filePath, prLines));
+  }
+
+  async toggleFiles(clicked?: ReviewTarget, selected?: readonly ReviewTarget[]): Promise<void> {
+    await this.session.switchToActiveEditorRepo();
+    const targets = targetsOfClick(clicked, selected);
+    const filePaths = [...new Set(targets.flatMap((target) => this.filePathsOf(target)))];
+    if (filePaths.length === 0) return;
+    const reviewKey = this.session.reviewKey();
+    const state = this.session.store.getStateView(reviewKey);
+    const toggles = filePaths.map((filePath) => this.toggleOf(filePath, state));
+    const markAsReviewed = !toggles.every((toggle) => toggle.isReviewed);
+    await this.applyChange(filePaths, () => this.session.store.setFilesReviewed(reviewKey, markAsReviewed, toggles));
+  }
+
+  async reset(): Promise<void> {
+    await this.session.switchToActiveEditorRepo();
+    const confirm = await vscode.window.showWarningMessage(
+      `Reset reviewed markers for ${this.session.reviewKey()}? (Pending comments will be preserved.)`,
+      'Reset',
+      'Cancel'
+    );
+    if (confirm !== 'Reset') return;
+    const reviewKey = this.session.reviewKey();
+    const prFiles = [...(this.session.pr?.files.keys() ?? [])];
+    await this.applyChange(prFiles, () => this.session.store.resetReviewedState(reviewKey), { redrawEverything: true });
+  }
+
+  private toggleOf(filePath: string, state: Readonly<PrReviewState>): FileToggle {
+    const hasNoChangedLines = this.session.pr?.files.get(filePath)?.changedLines.size === 0;
+    const summary = hasNoChangedLines ? undefined : this.progress.summaryFor(filePath);
+    // Files with no lines to mark are reviewed as a whole.
+    if (!summary || summary.totalLines === 0) {
+      return { filePath, ranges: undefined, isReviewed: Boolean(state.wholeFileReviewed[filePath]) };
+    }
+    return { filePath, ranges: summary.unreviewedRanges, isReviewed: summary.status === 'reviewed' };
+  }
+
+  private filePathsOf(target: ReviewTarget | undefined): string[] {
+    if (typeof target === 'string') return [target];
+    if (target && 'summary' in target) return [target.summary.filePath];
+    if (target && 'files' in target) return target.files.map((file) => file.filePath);
+    const editor = vscode.window.activeTextEditor;
+    const filePath = editor ? this.session.fileKeyOf(editor.document) : undefined;
+    return filePath ? [filePath] : [];
+  }
+
+  private async applyChange(
+    filePaths: readonly string[],
+    change: () => Promise<unknown>,
+    { redrawEverything = filePaths.length !== 1 } = {}
+  ): Promise<void> {
+    const reviewedBefore = new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
+    await change();
+    const [onlyFile] = filePaths;
+    if (!redrawEverything && onlyFile !== undefined) this.ui.refreshFile(onlyFile);
+    else this.ui.refreshMarksAndTree();
+    await this.syncViewedOnGitHub(filePaths, reviewedBefore);
+  }
+
+  private async syncViewedOnGitHub(filePaths: readonly string[], reviewedBefore: ReadonlySet<string>): Promise<void> {
+    const reviewedNow = new Set(filePaths.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath)));
+    const newlyReviewed = filePaths.filter((filePath) => reviewedNow.has(filePath) && !reviewedBefore.has(filePath));
+    const noLongerReviewed = filePaths.filter((filePath) => !reviewedNow.has(filePath) && reviewedBefore.has(filePath));
+    await Promise.all([this.setViewedOnGitHub(newlyReviewed, true), this.setViewedOnGitHub(noLongerReviewed, false)]);
+  }
+
+  private async setViewedOnGitHub(filePaths: readonly string[], viewed: boolean): Promise<void> {
+    // Best effort: local marks stand even if GitHub refuses. PRs cached before node ids were stored skip this
+    // until the background refresh fills the id in.
+    const pr = this.session.pr;
+    if (!pr?.nodeId) return;
+    const update = () => this.session.github.setFilesViewed(pr, filePaths, viewed);
+    await this.viewedUpdatesInOrder(update).catch((error) => this.warnViewedFailureOnce(error));
+  }
+
+  private warnViewedFailureOnce(error: unknown): void {
+    if (this.viewedFailureShown) return;
+    this.viewedFailureShown = true;
+    vscode.window.showWarningMessage(`Could not update the "Viewed" box on GitHub: ${errorMessage(error)}`);
+  }
+}
+
+function targetsOfClick(
+  clicked: ReviewTarget | undefined,
+  selected: readonly ReviewTarget[] | undefined
+): ReadonlyArray<ReviewTarget | undefined> {
+  // A tick on a row outside the selection means that row, not the selection.
+  if (clicked === undefined || !selected || selected.length < 2) return [clicked];
+  return selected.includes(clicked) ? selected : [clicked];
+}

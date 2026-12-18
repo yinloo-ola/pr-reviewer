@@ -1,0 +1,64 @@
+# GitHub PR Reviewer (Fork-Compatible)
+
+Review GitHub pull requests in VS Code and its forks (Cursor, Windsurf, VSCodium, …). It uses only core extension APIs, so it runs where the official GitHub Pull Requests extension is not available.
+
+## Features
+
+- **Line-level review progress.** Select lines and mark them reviewed. Reviewed lines turn green. Changed lines you have not reviewed get an amber bar on the left and an amber mark on the scrollbar.
+- **Sidebar progress tree.** PR files are grouped by status and folder, with a `reviewed/total` count on each folder and a badge with the number of files left. Toggle a file, a folder or a multi-selection as reviewed.
+- **Side-by-side diffs.** Clicking a file opens VS Code's built-in diff against the PR base.
+- **Inline comments.** A comment is posted to the PR as soon as you write it. Without a PR (offline), or if GitHub refuses it, it is kept as a pending comment and sent with **Submit Review** (comment, approve or request changes).
+- **GitHub "Viewed" sync.** A fully reviewed file is ticked as Viewed on GitHub, and unticked when it stops being fully reviewed.
+- **Survives new pushes.** When the PR head moves, marks and pending comments on unchanged code follow it; only lines that changed need review again.
+- **Open on GitHub.** One click opens the PR in your browser.
+- **Follows local edits.** Highlights, marks and comments stay on their code while your copy differs from the PR (unsaved edits, uncommitted changes, unpushed commits); lines you add yourself get no mark.
+
+## Requirements
+
+- VS Code 1.82 or newer, or a fork built on it.
+- A workspace opened on a local git checkout whose `origin` remote is on github.com.
+- A GitHub token. The extension tries, in order: the `GITHUB_TOKEN` environment variable, a token it saved before, `gh auth token` from the GitHub CLI, then a prompt. Prompted tokens are kept in VS Code secret storage (or in memory for the session, on hosts without it). The token needs read access to the repository and write access to pull requests.
+
+The extension is disabled in Restricted Mode, because it runs `git` and `gh` in the workspace.
+
+## Commands and keys
+
+| Command | Default key |
+|---|---|
+| PR Review: Toggle Section Reviewed | `Cmd/Ctrl+Shift+R` |
+| PR Review: Add Inline Comment | `Cmd/Ctrl+Shift+C` |
+| PR Review: Select Pull Request | |
+| PR Review: Submit Review to GitHub | |
+| PR Review: Manage Pending Comments | |
+| PR Review: Toggle Reviewed (file or folder) | |
+| PR Review: Open Unreviewed Section | |
+| PR Review: Open Pull Request on GitHub | |
+| PR Review: Reset PR Review State | |
+
+The keys work in any text editor. On Windows and Linux, `Ctrl+Shift+R` replaces VS Code's *Refactor…* and `Ctrl+Shift+C` its *Open New External Terminal*; rebind either in Keyboard Shortcuts (`prReview.markReviewed`, `prReview.addComment`).
+
+## Settings
+
+| Setting | Default | |
+|---|---|---|
+| `prReview.openInDiffView` | `true` | Open PR files in the side-by-side diff when clicked in the sidebar. |
+| `prReview.showUnreviewedLabel` | `false` | Also show `← unreviewed` text at the end of unreviewed ranges. |
+
+To change the highlight colours, set `prReview.reviewedBackground`, `prReview.reviewedForeground`, `prReview.unreviewedBackground` or `prReview.unreviewedForeground` under `workbench.colorCustomizations`.
+
+## Development
+
+```sh
+bun install
+bun run build && bun test   # unit and mock-host tests
+bun run test:host           # smoke tests in a real VS Code (the oldest supported version)
+bun run package             # builds fork-pr-reviewer-<version>.vsix
+```
+
+`VSCODE_VERSION=stable bun run test:host` runs the smoke tests on the newest VS Code instead.
+
+## Known limits
+
+- github.com only; GitHub Enterprise Server is not supported yet.
+- GitHub lists at most 3,000 files of a PR; larger PRs show a warning, and the rest must be reviewed on GitHub.
+- Review progress and pending comments are stored per workspace on this machine.

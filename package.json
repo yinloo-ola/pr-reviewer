@@ -1,0 +1,264 @@
+{
+  "name": "fork-pr-reviewer",
+  "displayName": "GitHub PR Reviewer (Fork-Compatible)",
+  "description": "Lightweight GitHub Pull Request reviewer using core VS Code Extension APIs for VS Code forks.",
+  "version": "0.1.0",
+  "publisher": "pr-reviewer",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yinloo-ola/pr-reviewer"
+  },
+  "bugs": {
+    "url": "https://github.com/yinloo-ola/pr-reviewer/issues"
+  },
+  "engines": {
+    "vscode": "^1.82.0"
+  },
+  "categories": [
+    "SCM Providers",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Runs git and the GitHub CLI in the workspace, which can execute repository hooks and config."
+    },
+    "virtualWorkspaces": false
+  },
+  "activationEvents": [
+    "onView:prReview.reviewTree",
+    "onCommand:prReview.markReviewed",
+    "onCommand:prReview.addComment",
+    "onCommand:prReview.managePendingComments",
+    "onCommand:prReview.submitReview",
+    "onCommand:prReview.selectPr",
+    "onCommand:prReview.resetPrState",
+    "onCommand:prReview.refreshTree",
+    "onCommand:prReview.openUnreviewed",
+    "onCommand:prReview.toggleFileReviewed",
+    "onCommand:prReview.deleteThreadComment",
+    "onCommand:prReview.toggleDiffView",
+    "onCommand:prReview.openPrOnGitHub"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "prReview",
+          "title": "PR Review",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "prReview": [
+        {
+          "id": "prReview.reviewTree",
+          "name": "PR Review Progress"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "prReview.markReviewed",
+        "title": "PR Review: Toggle Section Reviewed"
+      },
+      {
+        "command": "prReview.addComment",
+        "title": "PR Review: Add Inline Comment"
+      },
+      {
+        "command": "prReview.managePendingComments",
+        "title": "PR Review: Manage Pending Comments",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "prReview.submitReview",
+        "title": "PR Review: Submit Review to GitHub",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "prReview.selectPr",
+        "title": "PR Review: Select Pull Request",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "prReview.resetPrState",
+        "title": "PR Review: Reset PR Review State",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "prReview.refreshTree",
+        "title": "PR Review: Refresh Sidebar",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "prReview.openUnreviewed",
+        "title": "PR Review: Open Unreviewed Section"
+      },
+      {
+        "command": "prReview.toggleFileReviewed",
+        "title": "PR Review: Toggle Reviewed",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prReview.deleteThreadComment",
+        "title": "Delete Pending Comment",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "prReview.toggleDiffView",
+        "title": "PR Review: Toggle Side-by-Side Diff View"
+      },
+      {
+        "command": "prReview.openPrOnGitHub",
+        "title": "PR Review: Open Pull Request on GitHub",
+        "icon": "$(link-external)"
+      }
+    ],
+    "configuration": {
+      "title": "PR Reviewer",
+      "properties": {
+        "prReview.openInDiffView": {
+          "type": "boolean",
+          "default": true,
+          "description": "Open PR files in the built-in side-by-side diff view when clicked in the sidebar."
+        },
+        "prReview.showUnreviewedLabel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show \"← unreviewed\" text at the end of unreviewed ranges, in addition to the amber bar."
+        }
+      }
+    },
+    "keybindings": [
+      {
+        "command": "prReview.markReviewed",
+        "key": "ctrl+shift+r",
+        "mac": "cmd+shift+r",
+        "when": "editorTextFocus"
+      },
+      {
+        "command": "prReview.addComment",
+        "key": "ctrl+shift+c",
+        "mac": "cmd+shift+c",
+        "when": "editorTextFocus"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "prReview.openPrOnGitHub",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.selectPr",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.refreshTree",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.submitReview",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
+        {
+          "command": "prReview.managePendingComments",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
+        },
+        {
+          "command": "prReview.resetPrState",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "prReview.toggleFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
+          "group": "inline"
+        },
+        {
+          "command": "prReview.toggleFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
+          "group": "1_review"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "prReview.deleteThreadComment",
+          "when": "commentController == fork-pr-reviewer && comment == pendingComment",
+          "group": "inline"
+        }
+      ],
+      "comments/commentThread/context": [
+        {
+          "command": "prReview.addComment",
+          "when": "commentController == fork-pr-reviewer",
+          "group": "inline"
+        }
+      ]
+    },
+    "colors": [
+      {
+        "id": "prReview.reviewedBackground",
+        "description": "Background of lines marked reviewed.",
+        "defaults": {
+          "dark": "#2ea04326",
+          "light": "#1a7f371f",
+          "highContrast": "#2ea04333"
+        }
+      },
+      {
+        "id": "prReview.reviewedForeground",
+        "description": "Scrollbar marker for reviewed lines.",
+        "defaults": {
+          "dark": "#2ea043",
+          "light": "#1a7f37",
+          "highContrast": "#3fb950"
+        }
+      },
+      {
+        "id": "prReview.unreviewedBackground",
+        "description": "Background of changed lines not yet reviewed, and of pending comments when the host has no comments API.",
+        "defaults": {
+          "dark": "#d2992224",
+          "light": "#bf87002e",
+          "highContrast": "#d2992233"
+        }
+      },
+      {
+        "id": "prReview.unreviewedForeground",
+        "description": "Left bar, scrollbar marker and label of unreviewed lines.",
+        "defaults": {
+          "dark": "#d29922",
+          "light": "#9a6700",
+          "highContrast": "#e3b341"
+        }
+      }
+    ]
+  },
+  "scripts": {
+    "build": "bun build src/extension.ts --outfile dist/extension.js --external vscode --format cjs --target node",
+    "typecheck": "bunx tsc --noEmit",
+    "test": "bun test",
+    "package": "bun run build && bunx @vscode/vsce package --no-dependencies",
+    "test:host": "bun run build && bun build tests/host/suite.ts --outfile dist-test/suite.js --external vscode --format cjs --target node && bun tests/host/run.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "@types/node": "^26.6.12",
+    "@types/vscode": "1.82.0",
+    "@vscode/test-electron": "^4.0.0",
+    "typescript": "^7.1.2"
+  }
+}
