@@ -358,18 +358,17 @@ describe('Feature acceptance E2E (fork-pr-reviewer)', () => {
     const postedReviews: any[] = [];
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input.url;
+      const prPayload = {
+        number: 42,
+        title: 'Update greeting',
+        head: { ref: 'feat/add-greeting', sha: headSha, repo: { owner: { login: 'acme' } } },
+        base: { ref: 'main' },
+      };
       if (url.includes('/repos/acme/widget/pulls?') && (!init?.method || init.method === 'GET')) {
-        return new Response(
-          JSON.stringify([
-            {
-              number: 42,
-              title: 'Update greeting',
-              head: { ref: 'feat/add-greeting', sha: headSha, repo: { owner: { login: 'acme' } } },
-              base: { ref: 'main' },
-            },
-          ]),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify([prPayload]), { status: 200 });
+      }
+      if (url.endsWith('/repos/acme/widget/pulls/42') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(prPayload), { status: 200 });
       }
       if (url.includes('/repos/acme/widget/pulls/42/files')) {
         return new Response(
@@ -485,18 +484,17 @@ describe('Feature acceptance E2E (fork-pr-reviewer)', () => {
     let postCount = 0;
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input.url;
+      const prPayload = {
+        number: 42,
+        title: 'Update greeting',
+        head: { ref: 'feat/add-greeting', sha: headSha, repo: { owner: { login: 'acme' } } },
+        base: { ref: 'main' },
+      };
       if (url.includes('/repos/acme/widget/pulls?') && (!init?.method || init.method === 'GET')) {
-        return new Response(
-          JSON.stringify([
-            {
-              number: 42,
-              title: 'Update greeting',
-              head: { ref: 'feat/add-greeting', sha: headSha, repo: { owner: { login: 'acme' } } },
-              base: { ref: 'main' },
-            },
-          ]),
-          { status: 200 }
-        );
+        return new Response(JSON.stringify([prPayload]), { status: 200 });
+      }
+      if (url.endsWith('/repos/acme/widget/pulls/42') && (!init?.method || init.method === 'GET')) {
+        return new Response(JSON.stringify(prPayload), { status: 200 });
       }
       if (url.includes('/repos/acme/widget/pulls/42/files')) {
         return new Response(
