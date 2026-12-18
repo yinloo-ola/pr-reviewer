@@ -69,7 +69,7 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   refreshEditor(editor: vscode.TextEditor | undefined, force = false): void {
-    if (!editor) return;
+    if (!editor || (editor.document as { isClosed?: boolean }).isClosed) return;
     const fileKey = this.resolveFileKey(editor.document);
     if (!fileKey) return;
 
@@ -82,7 +82,7 @@ export class DecorationManager implements vscode.Disposable {
     const reviewed = this.provider.getReviewedRanges(fileKey);
     editor.setDecorations(
       this.reviewedDecoration,
-      reviewed.map((r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, Number.MAX_SAFE_INTEGER))
+      reviewed.map((r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, 0))
     );
 
     if (!amberFlag) {
@@ -97,7 +97,7 @@ export class DecorationManager implements vscode.Disposable {
     }
     editor.setDecorations(
       this.unreviewedDecoration,
-      unreviewed.map((r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, Number.MAX_SAFE_INTEGER))
+      unreviewed.map((r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, 0))
     );
     const updatedKey = `${fileKey}:${this.globalRevision}:${this.fileRevisions.get(fileKey) ?? 0}:${this.amberActiveFiles.has(fileKey) ? 1 : 0}`;
     this.renderedKeyByEditor.set(editor, updatedKey);

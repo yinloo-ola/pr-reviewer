@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { linesToRanges } from '../core/rangeMath';
 import type { PendingComment, PrContext } from '../core/types';
 import { getAllOpenEditors } from './decorations';
 
@@ -47,7 +48,10 @@ export class CommentHost implements vscode.Disposable {
             const fileKey = this.callbacks.resolveFileKey(document);
             const lines = fileKey ? pr.files.get(fileKey)?.commentableLines : undefined;
             if (!lines || lines.size === 0) return [];
-            return Array.from(lines).map((line) => new vscode.Range(line - 1, 0, line - 1, 0));
+            // Coalesce individual lines into contiguous hunk ranges so gutter hit-testing stays O(hunks).
+            return linesToRanges(Array.from(lines)).map(
+              (r) => new vscode.Range(r.startLine - 1, 0, r.endLine - 1, 0)
+            );
           },
         };
       }
@@ -144,6 +148,7 @@ export class CommentHost implements vscode.Disposable {
 
   private syncFallbackDecorations(comments: readonly PendingComment[], force: boolean): void {
     for (const editor of getAllOpenEditors()) {
+      if ((editor.document as { isClosed?: boolean }).isClosed) continue;
       const fileKey = this.callbacks.resolveFileKey(editor.document);
       if (!fileKey) continue;
 
@@ -157,7 +162,7 @@ export class CommentHost implements vscode.Disposable {
         const preview = c.body.length > 40 ? `${c.body.slice(0, 37)}...` : c.body;
         const lineZero = Math.max(0, c.line - 1);
         return {
-          range: new vscode.Range(lineZero, 0, lineZero, Number.MAX_SAFE_INTEGER),
+          range: new vscode.Range(lineZero, 0, lineZero, 0),
           hoverMessage: new vscode.MarkdownString(`**Pending PR Comment (L${c.line}):**\n\n${c.body}`),
           renderOptions: {
             after: {
