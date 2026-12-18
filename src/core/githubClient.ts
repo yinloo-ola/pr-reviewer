@@ -1,11 +1,28 @@
 import { classifyPrFile } from './diff';
+import type { HeadChangeFile } from './reviewCarryOver';
 import type { PendingComment, PrContext, PrFileDiff, PrSummary, ReviewEvent } from './types';
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const REQUEST_TIMEOUT_MS = 15_000;
+const GITHUB_COMPARE_MAX_LISTED_FILES = 300;
+const GITHUB_PR_MAX_LISTED_FILES = 3000;
+// One request per batch instead of per file, kept small enough for GraphQL limits.
+const FILES_PER_VIEWED_MUTATION = 50;
+const PAGES_FETCHED_IN_PARALLEL = 4;
+const MAX_PARALLEL_PAGE_SPAN = 50;
+const MS_PER_SECOND = 1000;
+const MS_PER_MINUTE = 60_000;
+const DEFAULT_RATE_LIMIT_WAIT_MS = MS_PER_MINUTE;
+
+const DEFAULT_HEADERS = {
+  Accept: 'application/vnd.github+json',
+  'X-GitHub-Api-Version': '2022-11-28',
+  'User-Agent': 'fork-pr-reviewer',
+};
 
 interface GitHubPullDto {
   number: number;
+  node_id?: string;
   title?: string;
   head?: {
     ref?: string;
@@ -14,10 +31,12 @@ interface GitHubPullDto {
     user?: { login?: string } | null;
   };
   base?: { ref?: string; sha?: string };
+  state?: string;
 }
 
 interface GitHubPullFileDto {
   filename: string;
+  previous_filename?: string;
   status: string;
   patch?: string;
   additions?: number;
@@ -25,9 +44,15 @@ interface GitHubPullFileDto {
   changes?: number;
 }
 
-/** Returns pending comments whose file or 1-based line is outside the PR's commentable diff hunks. */
-export function validateCommentsAgainstPr(pr: PrContext, comments: PendingComment[]): PendingComment[] {
-  return comments.filter((c) => !pr.files.get(c.filePath)?.commentableLines.has(c.line));
+interface GitHubCompareDto {
+  status?: string;
+  files?: GitHubPullFileDto[];
+  merge_base_commit?: { sha?: string };
+}
+
+interface GraphQlRequest {
+  query: string;
+  variables: Record<string, unknown>;
 }
 
 export interface TokenProvider {
@@ -51,80 +76,203 @@ export interface PrMatchResult {
   candidates: PrSummary[];
 }
 
-function selectMatch(candidates: PrSummary[]): PrMatchResult | undefined {
+export function findCommentsOutsideDiff(pr: PrContext, comments: PendingComment[]): PendingComment[] {
+  return comments.filter((comment) => !isCommentableLine(pr, comment));
+}
+
+function isCommentableLine(pr: PrContext, comment: PendingComment): boolean {
+  return pr.files.get(comment.filePath)?.commentableLines.has(comment.line) ?? false;
+}
+
+export function matchOpenPr(
+  prs: PrSummary[],
+  local: { owner: string; branch: string; headSha: string }
+): PrMatchResult {
+  const atLocalCommit = prs.filter((pr) => pr.headSha === local.headSha);
+  const fromLocalBranch = prs.filter((pr) => pr.headRef === local.branch);
+  const fromOwnBranch = fromLocalBranch.filter((pr) => pr.headOwner === local.owner);
+  // A reviewer on main is not reviewing a fork's main PR.
+  const fromForkBranchNotTargetingIt = fromLocalBranch.filter((pr) => pr.baseRef !== local.branch);
+  return (
+    toMatchResult(atLocalCommit) ??
+    toMatchResult(fromOwnBranch) ??
+    toMatchResult(fromForkBranchNotTargetingIt) ?? { candidates: [] }
+  );
+}
+
+function toMatchResult(candidates: PrSummary[]): PrMatchResult | undefined {
   if (candidates.length === 1) return { matched: candidates[0], candidates };
   if (candidates.length > 1) return { candidates };
   return undefined;
 }
 
-/**
- * Matches open PRs by precedence:
- * 1. Exact `headSha` match
- * 2. Same-owner `headRef` match
- * 3. Fork `headRef` matches (single auto-selected, multiple returned as candidates for QuickPick)
- */
-export function matchOpenPr(
-  prs: PrSummary[],
-  local: { owner: string; branch: string; headSha: string }
-): PrMatchResult {
-  return (
-    selectMatch(prs.filter((p) => p.headSha === local.headSha)) ??
-    selectMatch(prs.filter((p) => p.headRef === local.branch && p.headOwner === local.owner)) ??
-    selectMatch(prs.filter((p) => p.headRef === local.branch)) ?? { candidates: [] }
-  );
+function retryAfterSeconds(response: Response): number {
+  return Number(response.headers.get('retry-after'));
 }
 
-function parseLinkRel(linkHeader: string | null, rel: string): string | undefined {
-  if (!linkHeader) return undefined;
-  const regex = new RegExp(`<([^>]+)>;\\s*rel="${rel}"`);
-  for (const part of linkHeader.split(',')) {
-    const match = part.match(regex);
-    if (!match?.[1]) continue;
-    try {
-      const parsed = new URL(match[1]);
-      if (parsed.origin === GITHUB_API_ORIGIN) return parsed.toString();
-    } catch {
-      continue;
-    }
+function isQuotaExhausted(response: Response): boolean {
+  return response.headers.get('x-ratelimit-remaining') === '0';
+}
+
+function isRateLimited(response: Response, body: string): boolean {
+  if (response.status === 429) return true;
+  if (response.status !== 403) return false;
+  return Boolean(retryAfterSeconds(response)) || isQuotaExhausted(response) || /rate limit/i.test(body);
+}
+
+// Order follows GitHub's guidance: retry-after, then the primary-limit reset time, else a minute.
+function rateLimitWaitMs(response: Response, body: string): number | undefined {
+  if (!isRateLimited(response, body)) return undefined;
+  const retryAfter = retryAfterSeconds(response);
+  if (retryAfter) return retryAfter * MS_PER_SECOND;
+  const quotaResetEpochSeconds = Number(response.headers.get('x-ratelimit-reset'));
+  if (isQuotaExhausted(response) && quotaResetEpochSeconds) {
+    return Math.max(0, quotaResetEpochSeconds * MS_PER_SECOND - Date.now());
   }
-  return undefined;
+  return DEFAULT_RATE_LIMIT_WAIT_MS;
 }
 
-function buildRemainingPageUrls(nextUrl: string, lastUrl: string): string[] | undefined {
+async function toApiError(response: Response): Promise<GitHubApiError> {
+  const body = await response.text();
+  const waitMs = rateLimitWaitMs(response, body);
+  if (waitMs === undefined) return new GitHubApiError(response.status, body);
+  const waitMinutes = Math.max(1, Math.ceil(waitMs / MS_PER_MINUTE));
+  return new GitHubApiError(response.status, body, `GitHub rate limit reached; try again in ${waitMinutes} min.`);
+}
+
+function defaultTimeoutSignal(): AbortSignal | undefined {
+  if (typeof AbortSignal.timeout !== 'function') return undefined;
+  return AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+}
+
+function buildHeaders(token: string, extraHeaders: RequestInit['headers']) {
+  return { Authorization: `Bearer ${token}`, ...DEFAULT_HEADERS, ...(extraHeaders ?? {}) };
+}
+
+function parseGitHubApiUrl(text: string): URL | undefined {
   try {
-    const nextParsed = new URL(nextUrl);
-    const lastParsed = new URL(lastUrl);
-    if (nextParsed.origin !== GITHUB_API_ORIGIN || lastParsed.origin !== GITHUB_API_ORIGIN) return undefined;
-    const startPage = Number.parseInt(nextParsed.searchParams.get('page') ?? '', 10);
-    const endPage = Number.parseInt(lastParsed.searchParams.get('page') ?? '', 10);
-    if (!Number.isInteger(startPage) || !Number.isInteger(endPage) || endPage < startPage || endPage - startPage > 50) {
-      return undefined;
-    }
-    const urls: string[] = [];
-    for (let p = startPage; p <= endPage; p++) {
-      const u = new URL(nextParsed.toString());
-      u.searchParams.set('page', String(p));
-      urls.push(u.toString());
-    }
-    return urls;
+    const url = new URL(text);
+    return url.origin === GITHUB_API_ORIGIN ? url : undefined;
   } catch {
     return undefined;
   }
 }
 
-function mapPrSummary(raw: GitHubPullDto): PrSummary {
+function findLinkUrl(linkHeader: string | null, rel: string): string | undefined {
+  if (!linkHeader) return undefined;
+  const linkPattern = new RegExp(`<([^>]+)>;\\s*rel="${rel}"`);
+  for (const link of linkHeader.split(',')) {
+    const linkTarget = link.match(linkPattern)?.[1];
+    const githubUrl = linkTarget ? parseGitHubApiUrl(linkTarget) : undefined;
+    if (githubUrl) return githubUrl.toString();
+  }
+  return undefined;
+}
+
+function pageNumber(url: URL): number {
+  return Number.parseInt(url.searchParams.get('page') ?? '', 10);
+}
+
+function isParallelizablePageSpan(firstPage: number, lastPage: number): boolean {
+  if (!Number.isInteger(firstPage) || !Number.isInteger(lastPage)) return false;
+  return lastPage >= firstPage && lastPage - firstPage <= MAX_PARALLEL_PAGE_SPAN;
+}
+
+function withPage(url: URL, page: number): string {
+  const pageUrl = new URL(url.toString());
+  pageUrl.searchParams.set('page', String(page));
+  return pageUrl.toString();
+}
+
+function buildRemainingPageUrls(nextUrl: string, lastUrl: string): string[] | undefined {
+  const next = parseGitHubApiUrl(nextUrl);
+  const last = parseGitHubApiUrl(lastUrl);
+  if (!next || !last) return undefined;
+  const firstPage = pageNumber(next);
+  const lastPage = pageNumber(last);
+  if (!isParallelizablePageSpan(firstPage, lastPage)) return undefined;
+  const urls: string[] = [];
+  for (let page = firstPage; page <= lastPage; page++) urls.push(withPage(next, page));
+  return urls;
+}
+
+function chunk<T>(items: readonly T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let start = 0; start < items.length; start += size) chunks.push(items.slice(start, start + size));
+  return chunks;
+}
+
+function repoUrl(owner: string, repo: string): string {
+  return `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}`;
+}
+
+function compareUrl(owner: string, repo: string, base: string, head: string): string {
+  return `${repoUrl(owner, repo)}/compare/${encodeURIComponent(base)}...${encodeURIComponent(head)}`;
+}
+
+function pullUrl(pr: PrContext): string {
+  return `${repoUrl(pr.owner, pr.repo)}/pulls/${pr.pullNumber}`;
+}
+
+function encodeFilePath(filePath: string): string {
+  return filePath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+}
+
+function mapPrSummary(pull: GitHubPullDto): PrSummary {
   return {
-    pullNumber: raw.number,
-    title: raw.title ?? `PR #${raw.number}`,
-    headRef: raw.head?.ref ?? '',
-    headSha: raw.head?.sha ?? '',
-    baseRef: raw.base?.ref ?? '',
-    baseSha: raw.base?.sha,
-    headOwner: raw.head?.repo?.owner?.login ?? raw.head?.user?.login,
+    pullNumber: pull.number,
+    title: pull.title ?? `PR #${pull.number}`,
+    headRef: pull.head?.ref ?? '',
+    headSha: pull.head?.sha ?? '',
+    baseRef: pull.base?.ref ?? '',
+    baseSha: pull.base?.sha,
+    headOwner: pull.head?.repo?.owner?.login ?? pull.head?.user?.login,
+    ...(pull.node_id ? { nodeId: pull.node_id } : {}),
   };
 }
 
-/** GitHub REST client using `fetch`, validated pagination, request timeouts, and safe `401` single retry. */
+function classifyFiles(fileDtos: GitHubPullFileDto[]): Map<string, PrFileDiff> {
+  const files = new Map<string, PrFileDiff>();
+  for (const fileDto of fileDtos) {
+    const classified = classifyPrFile(fileDto);
+    files.set(classified.filePath, classified);
+  }
+  return files;
+}
+
+function toHeadChangeFile(file: GitHubPullFileDto): HeadChangeFile {
+  return {
+    filePath: file.filename,
+    ...(file.previous_filename ? { previousPath: file.previous_filename } : {}),
+    status: file.status,
+    ...(file.patch !== undefined ? { patch: file.patch } : {}),
+    ...(file.changes !== undefined ? { changes: file.changes } : {}),
+  };
+}
+
+function buildViewedMutation(
+  mutationName: string,
+  pullRequestId: string | undefined,
+  filePaths: string[]
+): GraphQlRequest {
+  const params = filePaths.map((_, i) => `$p${i}: String!`).join(', ');
+  const fields = filePaths
+    .map((_, i) => `f${i}: ${mutationName}(input: { pullRequestId: $id, path: $p${i} }) { clientMutationId }`)
+    .join(' ');
+  const pathVariables = Object.fromEntries(filePaths.map((filePath, i) => [`p${i}`, filePath]));
+  return {
+    query: `mutation($id: ID!, ${params}) { ${fields} }`,
+    variables: { id: pullRequestId, ...pathVariables },
+  };
+}
+
+function toReviewCommentDto(comment: PendingComment) {
+  return { path: comment.filePath, line: comment.line, side: 'RIGHT', body: comment.body };
+}
+
 export class GitHubClient {
   constructor(
     private readonly tokens: TokenProvider,
@@ -136,137 +284,194 @@ export class GitHubClient {
     if (!token) {
       throw new Error('GitHub authentication token is required.');
     }
-
-    const signal = init.signal ?? (typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined);
-    const res = await this.fetchFn(url, {
+    const response = await this.fetchFn(url, {
       ...init,
-      signal,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'fork-pr-reviewer',
-        ...(init.headers ?? {}),
-      },
+      signal: init.signal ?? defaultTimeoutSignal(),
+      headers: buildHeaders(token, init.headers),
     });
-
-    if (res.status === 401 && canRetryUnauthorized) {
-      const refreshed = await this.tokens.onUnauthorized();
-      if (refreshed) {
-        return this.request(url, init, false);
-      }
+    if (response.status === 401 && canRetryUnauthorized && (await this.tokens.onUnauthorized())) {
+      return this.request(url, init, false);
     }
+    if (!response.ok) throw await toApiError(response);
+    return response;
+  }
 
-    if (!res.ok) {
-      const errBody = await res.text();
-      throw new GitHubApiError(res.status, errBody);
+  private postJson(url: string, payload: unknown): Promise<Response> {
+    return this.request(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  private async fetchJson<T>(url: string): Promise<T> {
+    const response = await this.request(url);
+    return (await response.json()) as T;
+  }
+
+  private async requestUnlessNotFound(url: string): Promise<Response | undefined> {
+    try {
+      return await this.request(url);
+    } catch (error) {
+      if (error instanceof GitHubApiError && error.status === 404) return undefined;
+      throw error;
     }
-
-    return res;
   }
 
   private async fetchAllPages<T>(initialUrl: string): Promise<T[]> {
-    const firstRes = await this.request(initialUrl);
-    const firstPage = (await firstRes.json()) as T[];
-    const linkHeader = firstRes.headers.get('link');
-    const nextUrl = parseLinkRel(linkHeader, 'next');
+    const firstResponse = await this.request(initialUrl);
+    const firstPage = (await firstResponse.json()) as T[];
+    const linkHeader = firstResponse.headers.get('link');
+    const nextUrl = findLinkUrl(linkHeader, 'next');
     if (!nextUrl) return firstPage;
-
-    const lastUrl = parseLinkRel(linkHeader, 'last');
-    const parallelUrls = lastUrl ? buildRemainingPageUrls(nextUrl, lastUrl) : undefined;
-    if (parallelUrls && parallelUrls.length > 0) {
-      const all: T[] = [...firstPage];
-      for (let i = 0; i < parallelUrls.length; i += 4) {
-        const batch = parallelUrls.slice(i, i + 4);
-        const pages = await Promise.all(
-          batch.map(async (u) => (await (await this.request(u)).json()) as T[])
-        );
-        for (const p of pages) all.push(...p);
-      }
-      return all;
+    const lastUrl = findLinkUrl(linkHeader, 'last');
+    const remainingUrls = lastUrl ? buildRemainingPageUrls(nextUrl, lastUrl) : undefined;
+    if (remainingUrls && remainingUrls.length > 0) {
+      return [...firstPage, ...(await this.fetchPagesInParallel<T>(remainingUrls))];
     }
-
-    const all: T[] = [...firstPage];
-    let cursor: string | undefined = nextUrl;
-    while (cursor) {
-      const res = await this.request(cursor);
-      all.push(...((await res.json()) as T[]));
-      cursor = parseLinkRel(res.headers.get('link'), 'next');
-    }
-    return all;
+    return [...firstPage, ...(await this.fetchPagesFollowingLinks<T>(nextUrl))];
   }
 
-  /** Fast-path lookups matching `owner:branch` before falling back to full open-PR pagination (for fork PRs). */
+  private async fetchPagesInParallel<T>(urls: string[]): Promise<T[]> {
+    const items: T[] = [];
+    for (const batch of chunk(urls, PAGES_FETCHED_IN_PARALLEL)) {
+      const pages = await Promise.all(batch.map((url) => this.fetchJson<T[]>(url)));
+      for (const page of pages) items.push(...page);
+    }
+    return items;
+  }
+
+  private async fetchPagesFollowingLinks<T>(firstUrl: string): Promise<T[]> {
+    const items: T[] = [];
+    let pageUrl: string | undefined = firstUrl;
+    while (pageUrl) {
+      const response = await this.request(pageUrl);
+      items.push(...((await response.json()) as T[]));
+      pageUrl = findLinkUrl(response.headers.get('link'), 'next');
+    }
+    return items;
+  }
+
   async findOpenPrsForBranch(owner: string, repo: string, branch: string): Promise<PrSummary[]> {
-    const headFilter = encodeURIComponent(`${owner}:${branch}`);
-    const res = await this.request(
-      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls?state=open&head=${headFilter}&per_page=20`
-    );
-    const direct = ((await res.json()) as GitHubPullDto[]).map(mapPrSummary);
-    if (direct.length > 0) return direct;
+    const sameOwnerPrs = await this.listOpenPrsFromOwnerBranch(owner, repo, branch);
+    if (sameOwnerPrs.length > 0) return sameOwnerPrs;
+    // The full scan only finds fork PRs; on the default branch it would page every open PR for nothing.
+    if (await this.isDefaultBranch(owner, repo, branch)) return [];
     return this.listOpenPrs(owner, repo);
   }
 
-  async listOpenPrs(owner: string, repo: string): Promise<PrSummary[]> {
-    const raw = await this.fetchAllPages<GitHubPullDto>(
-      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls?state=open&per_page=100`
+  private async listOpenPrsFromOwnerBranch(owner: string, repo: string, branch: string): Promise<PrSummary[]> {
+    const headFilter = encodeURIComponent(`${owner}:${branch}`);
+    const pulls = await this.fetchJson<GitHubPullDto[]>(
+      `${repoUrl(owner, repo)}/pulls?state=open&head=${headFilter}&per_page=20`
     );
-    return raw.map(mapPrSummary);
+    return pulls.map(mapPrSummary);
+  }
+
+  private async isDefaultBranch(owner: string, repo: string, branch: string): Promise<boolean> {
+    const { default_branch } = await this.fetchJson<{ default_branch?: string }>(repoUrl(owner, repo));
+    return default_branch === branch;
+  }
+
+  async listOpenPrs(owner: string, repo: string): Promise<PrSummary[]> {
+    const pulls = await this.fetchAllPages<GitHubPullDto>(`${repoUrl(owner, repo)}/pulls?state=open&per_page=100`);
+    return pulls.map(mapPrSummary);
+  }
+
+  private fetchPull(owner: string, repo: string, pullNumber: number): Promise<GitHubPullDto> {
+    return this.fetchJson<GitHubPullDto>(`${repoUrl(owner, repo)}/pulls/${pullNumber}`);
+  }
+
+  async getOpenPr(owner: string, repo: string, pullNumber: number): Promise<PrSummary | undefined> {
+    const pull = await this.fetchPull(owner, repo, pullNumber);
+    return pull.state === 'open' ? mapPrSummary(pull) : undefined;
+  }
+
+  private async resolveSummary(
+    owner: string,
+    repo: string,
+    pullNumberOrSummary: number | PrSummary
+  ): Promise<PrSummary> {
+    if (typeof pullNumberOrSummary !== 'number') return pullNumberOrSummary;
+    return mapPrSummary(await this.fetchPull(owner, repo, pullNumberOrSummary));
   }
 
   async loadPrContext(owner: string, repo: string, pullNumberOrSummary: number | PrSummary): Promise<PrContext> {
-    let summary: PrSummary;
-    if (typeof pullNumberOrSummary === 'number') {
-      const prRes = await this.request(`${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${pullNumberOrSummary}`);
-      summary = mapPrSummary((await prRes.json()) as GitHubPullDto);
-    } else {
-      summary = pullNumberOrSummary;
-    }
-
-    const rawFiles = await this.fetchAllPages<GitHubPullFileDto>(
-      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/pulls/${summary.pullNumber}/files?per_page=100`
+    const summary = await this.resolveSummary(owner, repo, pullNumberOrSummary);
+    const fileDtos = await this.fetchAllPages<GitHubPullFileDto>(
+      `${repoUrl(owner, repo)}/pulls/${summary.pullNumber}/files?per_page=100`
     );
-    const files = new Map<string, PrFileDiff>();
-    for (const file of rawFiles) {
-      const classified = classifyPrFile(file);
-      files.set(classified.filePath, classified);
-    }
+    const files = classifyFiles(fileDtos);
+    const isTruncated = fileDtos.length >= GITHUB_PR_MAX_LISTED_FILES;
+    return { ...summary, owner, repo, files, ...(isTruncated ? { filesTruncated: true } : {}) };
+  }
 
-    return { ...summary, owner, repo, files };
+  async compareHeads(
+    owner: string,
+    repo: string,
+    fromSha: string,
+    toSha: string
+  ): Promise<HeadChangeFile[] | undefined> {
+    // 404 once fromSha is gone (force-push, rebase) means rewritten history: callers reset marks.
+    // Any other failure throws, as GitHub has not answered.
+    const response = await this.requestUnlessNotFound(compareUrl(owner, repo, fromSha, toSha));
+    if (!response) return undefined;
+    const comparison = (await response.json()) as GitHubCompareDto;
+    const files = comparison.files ?? [];
+    const isFastForward = comparison.status === 'ahead';
+    const isFileListComplete = files.length < GITHUB_COMPARE_MAX_LISTED_FILES;
+    if (!isFastForward || !isFileListComplete) return undefined;
+    return files.map(toHeadChangeFile);
+  }
+
+  // The commit GitHub diffs the PR against (merge-base of base and head), not the base branch tip.
+  async getMergeBase(owner: string, repo: string, base: string, head: string): Promise<string> {
+    const comparison = await this.fetchJson<GitHubCompareDto>(`${compareUrl(owner, repo, base, head)}?per_page=1`);
+    const sha = comparison.merge_base_commit?.sha;
+    if (!sha) throw new Error('GitHub compare response has no merge_base_commit');
+    return sha;
   }
 
   async getFileContentAtRef(owner: string, repo: string, filePath: string, ref: string): Promise<string> {
-    const encodedPath = filePath
-      .split('/')
-      .map((segment) => encodeURIComponent(segment))
-      .join('/');
-    const res = await this.request(
-      `${GITHUB_API_ORIGIN}/repos/${owner}/${repo}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+    const response = await this.request(
+      `${repoUrl(owner, repo)}/contents/${encodeFilePath(filePath)}?ref=${encodeURIComponent(ref)}`,
       { headers: { Accept: 'application/vnd.github.raw+json' } }
     );
-    return res.text();
+    return response.text();
   }
 
-  async submitReview(
-    pr: PrContext,
-    event: ReviewEvent,
-    body: string,
-    comments: PendingComment[]
-  ): Promise<void> {
-    await this.request(`${GITHUB_API_ORIGIN}/repos/${pr.owner}/${pr.repo}/pulls/${pr.pullNumber}/reviews`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        commit_id: pr.headSha,
-        event,
-        body,
-        comments: comments.map((c) => ({
-          path: c.filePath,
-          line: c.line,
-          side: 'RIGHT',
-          body: c.body,
-        })),
-      }),
+  async setFilesViewed(pr: PrContext, filePaths: readonly string[], viewed: boolean): Promise<void> {
+    const mutationName = viewed ? 'markFileAsViewed' : 'unmarkFileAsViewed';
+    for (const batch of chunk(filePaths, FILES_PER_VIEWED_MUTATION)) {
+      await this.runGraphQl(buildViewedMutation(mutationName, pr.nodeId, batch));
+    }
+  }
+
+  private async runGraphQl(graphQlRequest: GraphQlRequest): Promise<void> {
+    const response = await this.postJson(`${GITHUB_API_ORIGIN}/graphql`, graphQlRequest);
+    const result = (await response.json()) as { errors?: Array<{ message?: string }> };
+    if (result.errors?.length) {
+      throw new Error(result.errors.map((error) => error.message).join('; '));
+    }
+  }
+
+  async postReviewComment(pr: PrContext, comment: Pick<PendingComment, 'filePath' | 'line' | 'body'>): Promise<string> {
+    const response = await this.postJson(`${pullUrl(pr)}/comments`, {
+      body: comment.body,
+      commit_id: pr.headSha,
+      path: comment.filePath,
+      line: comment.line,
+      side: 'RIGHT',
+    });
+    return ((await response.json()) as { html_url?: string }).html_url ?? '';
+  }
+
+  async submitReview(pr: PrContext, event: ReviewEvent, body: string, comments: PendingComment[]): Promise<void> {
+    await this.postJson(`${pullUrl(pr)}/reviews`, {
+      commit_id: pr.headSha,
+      event,
+      body,
+      comments: comments.map(toReviewCommentDto),
     });
   }
 }

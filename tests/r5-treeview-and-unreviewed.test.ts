@@ -42,6 +42,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       {
         uri: { scheme: 'file', fsPath: '/tmp/repo/src/open.ts' },
         lineCount: 4,
+        lineAt: () => ({ text: 'x' }),
       },
     ];
 
@@ -114,7 +115,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
         asRelativePath: (u: any) => path.relative('/tmp/repo', u.fsPath ?? String(u)).replace(/\\/g, '/'),
         openTextDocument: async (u: any) => {
           openedPaths.push(u.fsPath ?? String(u));
-          return { uri: u, lineCount: 4 };
+          return { uri: u, lineCount: 4, lineAt: () => ({ text: 'x' }) };
         },
       },
     };
@@ -151,43 +152,37 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     const provider = treeProviders.get('prReview.reviewTree');
     expect(provider).toBeDefined();
 
-    // Offline fallback lists open.ts as Partially Reviewed (2/4 lines)
     const groups = await provider.getChildren();
     expect(groups.length).toBe(1);
     expect(groups[0].id).toBe('group:partial');
     expect(String(groups[0].label)).toContain('Partially Reviewed');
-    const files = await provider.getChildren(groups[0]);
+    const [srcFolder] = await provider.getChildren(groups[0]);
+    expect(srcFolder.label).toBe('src');
+    const files = await provider.getChildren(srcFolder);
     expect(files[0].id).toBe('file:src/open.ts');
     expect(files[0].summary.filePath).toBe('src/open.ts');
     const childRanges = await provider.getChildren(files[0]);
     expect(childRanges.length).toBe(1);
     expect(childRanges[0].id).toBe('range:src/open.ts:3-4');
     expect(childRanges[0].label).toBe('Lines 3–4');
-    expect(childRanges[0].command.arguments[1]).toBeUndefined();
+    const onlyThisRange = { startLine: 3, endLine: 4 };
+    expect(childRanges[0].command.arguments).toEqual(['src/open.ts', 'partial', onlyThisRange, 'diff']);
 
-    // Calling openUnreviewed on a removed file notifies user without calling openTextDocument
-    await commands.get('prReview.openUnreviewed')?.('gone.ts', [], 'unreviewed', undefined, 'removed');
+    await commands.get('prReview.openUnreviewed')?.('gone.ts', 'unreviewed', undefined, 'removed');
     expect(openedPaths.length).toBe(0);
     expect(infoMessages.some((m) => m.includes('gone.ts') && m.includes('deleted'))).toBe(true);
 
-    // toggleFileReviewed marks remaining lines reviewed, then cleanly unmarks disjoint reviewed ranges
+    const reviewedByFile = () => storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile;
     await commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
-    expect(storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts']).toEqual([
-      { startLine: 1, endLine: 4 },
-    ]);
+    expect(reviewedByFile()['src/open.ts']).toEqual([{ startLine: 1, endLine: 4 }]);
 
-    // Simulate disjoint reviewed ranges and verify toggleFileReviewed clears completely
-    storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts'] = [
-      { startLine: 1, endLine: 1 },
-      { startLine: 3, endLine: 4 },
-    ];
-    // With lines 1..4 all reviewed except line 2, mark line 2 then verify status === reviewed clears cleanly
-    storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts'] = [
+    const adjacentRangesCoveringWholeFile = [
       { startLine: 1, endLine: 2 },
       { startLine: 3, endLine: 4 },
     ];
+    reviewedByFile()['src/open.ts'] = adjacentRangesCoveringWholeFile;
     await commands.get('prReview.toggleFileReviewed')?.('src/open.ts');
-    expect(storeMap.get('prReview.state.v1')['local:HEAD'].reviewedByFile['src/open.ts']).toBeUndefined();
+    expect(reviewedByFile()['src/open.ts']).toBeUndefined();
   });
 
   test('concurrent getChildren calls deduplicate PR detection without dropping files and tab switches avoid redundant tree refreshes', async () => {
@@ -234,8 +229,18 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       const treeProviders = new Map<string, any>();
       const commandsMap = new Map<string, (...args: any[]) => any>();
       const activeListeners: Array<(e: any) => any> = [];
-      const docA = { uri: { scheme: 'file', fsPath: path.join(repo, 'a.ts') }, lineCount: 1 };
-      const docB = { uri: { scheme: 'file', fsPath: path.join(repo, 'b.ts') }, lineCount: 1 };
+      const docA = {
+        uri: { scheme: 'file', fsPath: path.join(repo, 'a.ts') },
+        lineCount: 1,
+        lineAt: () => ({ text: 'x' }),
+        getText: () => readFileSync(path.join(repo, 'a.ts'), 'utf8'),
+      };
+      const docB = {
+        uri: { scheme: 'file', fsPath: path.join(repo, 'b.ts') },
+        lineCount: 1,
+        lineAt: () => ({ text: 'x' }),
+        getText: () => readFileSync(path.join(repo, 'b.ts'), 'utf8'),
+      };
 
       let setDecCalls = 0;
       const editorA = {
@@ -255,7 +260,8 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
         },
       };
 
-      const diffCalls: Array<{ left: any; right: any; title: string }> = [];
+      const diffCalls: Array<{ left: any; right: any; title: string; options?: any }> = [];
+      let plainOpens = 0;
       const registeredContentProviders = new Map<string, any>();
 
       const vscodeStub = {
@@ -295,7 +301,7 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
           },
           executeCommand: async (id: string, ...args: any[]) => {
             if (id === 'vscode.diff') {
-              diffCalls.push({ left: args[0], right: args[1], title: args[2] });
+              diffCalls.push({ left: args[0], right: args[1], title: args[2], options: args[3] });
               return undefined;
             }
             return commandsMap.get(id)?.(...args);
@@ -314,7 +320,10 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
             return { dispose: () => {} };
           },
           onDidChangeVisibleTextEditors: () => ({ dispose: () => {} }),
-          showTextDocument: async (doc: any) => ({ document: doc, selection: undefined, setDecorations: () => {}, revealRange: () => {} }),
+          showTextDocument: async (doc: any) => {
+            plainOpens++;
+            return { document: doc, selection: undefined, setDecorations: () => {}, revealRange: () => {} };
+          },
           showInformationMessage: async () => undefined,
           showWarningMessage: async () => undefined,
           showErrorMessage: async () => undefined,
@@ -357,25 +366,26 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
         refreshCount++;
       });
 
-      // Concurrent getChildren calls both await the single detection and return identical non-empty PR groups
-      const [g1, g2] = await Promise.all([provider.getChildren(), provider.getChildren()]);
+      const [firstGroups, secondGroups] = await Promise.all([provider.getChildren(), provider.getChildren()]);
       expect(pullsFetchCount).toBe(1);
-      expect(g1.length).toBe(1);
-      expect(g2.length).toBe(1);
+      expect(firstGroups.length).toBe(1);
+      expect(secondGroups.length).toBe(1);
 
-      // Switching tabs within the same repo must not trigger any tree refresh or redundant setDecorations
       refreshCount = 0;
       setDecCalls = 0;
-      for (const l of activeListeners) await l(editorB);
+      const switchToTabInSameRepo = editorB;
+      for (const listener of activeListeners) await listener(switchToTabInSameRepo);
       await new Promise((r) => setTimeout(r, 20));
       expect(refreshCount).toBe(0);
       expect(setDecCalls).toBe(0);
 
-      // Clicking a PR file in the TreeView opens built-in vscode.diff side-by-side and serves base content
-      await commandsMap.get('prReview.openUnreviewed')?.('a.ts', undefined, 'unreviewed', undefined, 'diff');
+      await commandsMap.get('prReview.openUnreviewed')?.('a.ts', 'unreviewed', undefined, 'diff');
       expect(diffCalls.length).toBe(1);
       expect(diffCalls[0]!.left.scheme).toBe('pr-review-base');
       expect(diffCalls[0]!.right.fsPath).toBe(docA.uri.fsPath);
+      const firstUnreviewedLineAsRawRangeArgs = expect.objectContaining({ start: 0 });
+      expect(diffCalls[0]!.options?.selection).toEqual(firstUnreviewedLineAsRawRangeArgs);
+      expect(plainOpens).toBe(0);
 
       const baseProvider = registeredContentProviders.get('pr-review-base');
       expect(baseProvider).toBeDefined();

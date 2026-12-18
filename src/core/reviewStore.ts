@@ -1,4 +1,6 @@
 import { mergeRanges, toggleReviewedRange } from './rangeMath';
+import { carryOverReviewed, type HeadChangeFile } from './reviewCarryOver';
+import { createSerialQueue } from './serialQueue';
 import type { LineRange, PendingComment, PrReviewState } from './types';
 
 const STATE_KEY = 'prReview.state.v1';
@@ -16,8 +18,14 @@ export function localReviewKey(branch: string): string {
   return `local:${branch}`;
 }
 
-function cloneOrEmpty(raw?: PrReviewState): PrReviewState {
-  if (!raw) {
+const EMPTY_STATE: Readonly<PrReviewState> = Object.freeze({
+  reviewedByFile: {},
+  wholeFileReviewed: {},
+  pendingComments: [],
+});
+
+function copyOrCreateState(stored?: PrReviewState): PrReviewState {
+  if (!stored) {
     return {
       headSha: undefined,
       reviewedByFile: {},
@@ -26,19 +34,48 @@ function cloneOrEmpty(raw?: PrReviewState): PrReviewState {
     };
   }
   return {
-    headSha: raw.headSha,
-    reviewedByFile: { ...(raw.reviewedByFile ?? {}) },
-    wholeFileReviewed: { ...(raw.wholeFileReviewed ?? {}) },
-    pendingComments: [...(raw.pendingComments ?? [])],
+    headSha: stored.headSha,
+    reviewedByFile: { ...(stored.reviewedByFile ?? {}) },
+    wholeFileReviewed: { ...(stored.wholeFileReviewed ?? {}) },
+    pendingComments: [...(stored.pendingComments ?? [])],
   };
 }
 
-/**
- * Persists reviewed line ranges, whole-file toggles, and pending comments keyed by PR or local branch.
- * Serializes mutations to prevent lost concurrent updates; all lines are 1-based and paths are repo-relative POSIX.
- */
+function hasPendingComments(state: PrReviewState): boolean {
+  return (state.pendingComments?.length ?? 0) > 0;
+}
+
+function clearReviewMarks(state: PrReviewState): void {
+  state.reviewedByFile = {};
+  state.wholeFileReviewed = {};
+}
+
+function clearFileReviewMarks(state: PrReviewState, filePath: string): void {
+  delete state.reviewedByFile[filePath];
+  delete state.wholeFileReviewed[filePath];
+}
+
+function markFileReviewed(state: PrReviewState, filePath: string, ranges: readonly LineRange[] | undefined): void {
+  // Files with no changed lines have no ranges, so the whole file is marked.
+  const marksWholeFile = ranges === undefined;
+  if (marksWholeFile) {
+    state.wholeFileReviewed[filePath] = true;
+    return;
+  }
+  if (ranges.length === 0) return;
+  state.reviewedByFile[filePath] = mergeRanges([...(state.reviewedByFile[filePath] ?? []), ...ranges]);
+}
+
+function setFileRanges(state: PrReviewState, filePath: string, ranges: LineRange[]): void {
+  if (ranges.length === 0) {
+    delete state.reviewedByFile[filePath];
+    return;
+  }
+  state.reviewedByFile[filePath] = ranges;
+}
+
 export class ReviewStore {
-  private writeQueue: Promise<void> = Promise.resolve();
+  private readonly enqueue = createSerialQueue();
 
   constructor(private readonly storage: StateStorageLike) {}
 
@@ -46,11 +83,19 @@ export class ReviewStore {
     return this.storage.get<Record<string, PrReviewState>>(STATE_KEY, {});
   }
 
-  getState(key: string): PrReviewState {
-    return cloneOrEmpty(this.readAll()[key]);
+  private async writeAll(statesByKey: Record<string, PrReviewState>): Promise<void> {
+    await this.storage.update(STATE_KEY, statesByKey);
   }
 
-  /** Fast read-only accessors avoiding full state cloning on hot decoration/tree paths. */
+  getState(key: string): PrReviewState {
+    return copyOrCreateState(this.readAll()[key]);
+  }
+
+  // No copy: safe because writes replace stored states, never mutate them.
+  getStateView(key: string): Readonly<PrReviewState> {
+    return this.readAll()[key] ?? EMPTY_STATE;
+  }
+
   getReviewedRanges(key: string, filePath: string): readonly LineRange[] {
     return this.readAll()[key]?.reviewedByFile?.[filePath] ?? [];
   }
@@ -60,81 +105,71 @@ export class ReviewStore {
   }
 
   private mutateState<T>(key: string, mutator: (state: PrReviewState) => T): Promise<T> {
-    const task = this.writeQueue.then(async () => {
-      const all = { ...this.readAll() };
-      const state = cloneOrEmpty(all[key]);
+    return this.enqueue(async () => {
+      const statesByKey = { ...this.readAll() };
+      const state = copyOrCreateState(statesByKey[key]);
       const result = mutator(state);
-      all[key] = state;
-      await this.storage.update(STATE_KEY, all);
+      statesByKey[key] = state;
+      await this.writeAll(statesByKey);
       return result;
     });
-    this.writeQueue = task.then(
-      () => undefined,
-      () => undefined
-    );
-    return task;
   }
 
-  /**
-   * Synchronizes the stored `headSha` for a PR key.
-   * When `headSha` changes from a previously recorded SHA, resets reviewed markers while keeping pending comments.
-   */
-  syncPrHead(key: string, headSha: string): Promise<{ resetOccurred: boolean; previousSha?: string }> {
+  deleteIfNoPendingComments(key: string): Promise<void> {
+    return this.enqueue(async () => {
+      const statesByKey = { ...this.readAll() };
+      const state = statesByKey[key];
+      if (!state || hasPendingComments(state)) return;
+      delete statesByKey[key];
+      await this.writeAll(statesByKey);
+    });
+  }
+
+  syncPrHead(
+    key: string,
+    headSha: string,
+    changes?: { fromSha: string; files: readonly HeadChangeFile[] }
+  ): Promise<{ headChanged: boolean; carriedOver?: boolean; previousSha?: string }> {
     return this.mutateState(key, (state) => {
-      if (state.headSha && state.headSha !== headSha) {
-        const previousSha = state.headSha;
+      const previousSha = state.headSha;
+      if (!previousSha) {
         state.headSha = headSha;
-        state.reviewedByFile = {};
-        state.wholeFileReviewed = {};
-        return { resetOccurred: true, previousSha };
+        return { headChanged: false };
       }
-      if (!state.headSha) {
-        state.headSha = headSha;
+      if (previousSha === headSha) return { headChanged: false };
+      state.headSha = headSha;
+      if (changes?.fromSha === previousSha) {
+        Object.assign(state, carryOverReviewed(state, changes.files));
+        return { headChanged: true, carriedOver: true, previousSha };
       }
-      return { resetOccurred: false };
+      clearReviewMarks(state);
+      return { headChanged: true, carriedOver: false, previousSha };
     });
   }
 
   toggleFileRange(key: string, filePath: string, selection: LineRange): Promise<LineRange[]> {
     return this.mutateState(key, (state) => {
       const updated = toggleReviewedRange(state.reviewedByFile[filePath] ?? [], selection);
-      if (updated.length === 0) delete state.reviewedByFile[filePath];
-      else state.reviewedByFile[filePath] = updated;
+      setFileRanges(state, filePath, updated);
       return updated;
     });
   }
 
-  markRangesReviewed(key: string, filePath: string, ranges: LineRange[]): Promise<LineRange[]> {
+  setFilesReviewed(
+    key: string,
+    reviewed: boolean,
+    files: ReadonlyArray<{ filePath: string; ranges?: readonly LineRange[] }>
+  ): Promise<void> {
     return this.mutateState(key, (state) => {
-      const updated = mergeRanges([...(state.reviewedByFile[filePath] ?? []), ...ranges]);
-      if (updated.length === 0) delete state.reviewedByFile[filePath];
-      else state.reviewedByFile[filePath] = updated;
-      return updated;
+      for (const { filePath, ranges } of files) {
+        if (reviewed) markFileReviewed(state, filePath, ranges);
+        else clearFileReviewMarks(state, filePath);
+      }
     });
   }
 
-  clearFileReviewed(key: string, filePath: string): Promise<void> {
-    return this.mutateState(key, (state) => {
-      delete state.reviewedByFile[filePath];
-      delete state.wholeFileReviewed[filePath];
-    });
-  }
-
-  toggleWholeFile(key: string, filePath: string): Promise<boolean> {
-    return this.mutateState(key, (state) => {
-      const next = !state.wholeFileReviewed[filePath];
-      if (next) state.wholeFileReviewed[filePath] = true;
-      else delete state.wholeFileReviewed[filePath];
-      return next;
-    });
-  }
-
-  /** Clears reviewed line ranges and whole-file toggles while preserving pending comments. */
   resetReviewedState(key: string): Promise<void> {
-    return this.mutateState(key, (state) => {
-      state.reviewedByFile = {};
-      state.wholeFileReviewed = {};
-    });
+    return this.mutateState(key, clearReviewMarks);
   }
 
   addPendingComment(key: string, comment: PendingComment): Promise<void> {
@@ -145,13 +180,13 @@ export class ReviewStore {
 
   removePendingComment(key: string, commentId: string): Promise<void> {
     return this.mutateState(key, (state) => {
-      state.pendingComments = state.pendingComments.filter((c) => c.id !== commentId);
+      state.pendingComments = state.pendingComments.filter((comment) => comment.id !== commentId);
     });
   }
 
-  clearPendingComments(key: string): Promise<void> {
+  clearPendingComments(key: string, ids?: ReadonlySet<string>): Promise<void> {
     return this.mutateState(key, (state) => {
-      state.pendingComments = [];
+      state.pendingComments = ids ? state.pendingComments.filter((comment) => !ids.has(comment.id)) : [];
     });
   }
 }

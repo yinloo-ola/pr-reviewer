@@ -1,4 +1,3 @@
-/** Canonical 1-based inclusive line range in a file. */
 export interface LineRange {
   startLine: number;
   endLine: number;
@@ -6,12 +5,13 @@ export interface LineRange {
 
 export type ReviewEvent = 'COMMENT' | 'APPROVE' | 'REQUEST_CHANGES';
 
-/** Queued inline review comment using 1-based RIGHT-side line numbers and repo-relative POSIX paths. */
 export interface PendingComment {
   id: string;
   filePath: string;
   line: number;
   body: string;
+  /** Set once posted to GitHub: shown read-only for the session, never stored or submitted. */
+  url?: string;
 }
 
 export type PrFileClassification =
@@ -25,12 +25,11 @@ export type PrFileClassification =
 export interface PrFileDiff {
   filePath: string;
   status: 'added' | 'modified' | 'removed' | 'renamed' | string;
-  isBinary: boolean;
   classification: PrFileClassification;
-  /** Valid 1-based RIGHT-side line numbers that actually changed (`+` lines) and require review. */
   changedLines: Set<number>;
-  /** Valid 1-based RIGHT-side commentable line numbers from unified diff hunks (`+` and `' '` context lines). */
+  /** RIGHT-side `+` and context lines: the only lines GitHub accepts comments on. */
   commentableLines: Set<number>;
+  previousPath?: string;
 }
 
 export interface PrSummary {
@@ -41,12 +40,16 @@ export interface PrSummary {
   baseRef: string;
   baseSha?: string;
   headOwner?: string;
+  /** GraphQL id, needed to tick GitHub's per-file "Viewed" box. */
+  nodeId?: string;
 }
 
 export interface PrContext extends PrSummary {
   owner: string;
   repo: string;
   files: Map<string, PrFileDiff>;
+  /** GitHub listed only its first 3000 files; the PR has more. */
+  filesTruncated?: boolean;
 }
 
 export type ReviewStatus = 'reviewed' | 'partial' | 'unreviewed';

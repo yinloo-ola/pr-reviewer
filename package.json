@@ -3,15 +3,31 @@
   "displayName": "GitHub PR Reviewer (Fork-Compatible)",
   "description": "Lightweight GitHub Pull Request reviewer using core VS Code Extension APIs for VS Code forks.",
   "version": "0.1.0",
-  "publisher": "fork-pr-reviewer",
+  "publisher": "pr-reviewer",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yinloo-ola/pr-reviewer"
+  },
+  "bugs": {
+    "url": "https://github.com/yinloo-ola/pr-reviewer/issues"
+  },
   "engines": {
-    "vscode": "^1.70.0"
+    "vscode": "^1.82.0"
   },
   "categories": [
     "SCM Providers",
     "Other"
   ],
   "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Runs git and the GitHub CLI in the workspace, which can execute repository hooks and config."
+    },
+    "virtualWorkspaces": false
+  },
   "activationEvents": [
     "onView:prReview.reviewTree",
     "onCommand:prReview.markReviewed",
@@ -22,7 +38,10 @@
     "onCommand:prReview.resetPrState",
     "onCommand:prReview.refreshTree",
     "onCommand:prReview.openUnreviewed",
-    "onCommand:prReview.toggleFileReviewed"
+    "onCommand:prReview.toggleFileReviewed",
+    "onCommand:prReview.deleteThreadComment",
+    "onCommand:prReview.toggleDiffView",
+    "onCommand:prReview.openPrOnGitHub"
   ],
   "contributes": {
     "viewsContainers": {
@@ -82,7 +101,8 @@
       },
       {
         "command": "prReview.toggleFileReviewed",
-        "title": "PR Review: Toggle File Reviewed"
+        "title": "PR Review: Toggle Reviewed",
+        "icon": "$(check)"
       },
       {
         "command": "prReview.deleteThreadComment",
@@ -92,6 +112,11 @@
       {
         "command": "prReview.toggleDiffView",
         "title": "PR Review: Toggle Side-by-Side Diff View"
+      },
+      {
+        "command": "prReview.openPrOnGitHub",
+        "title": "PR Review: Open Pull Request on GitHub",
+        "icon": "$(link-external)"
       }
     ],
     "configuration": {
@@ -101,6 +126,11 @@
           "type": "boolean",
           "default": true,
           "description": "Open PR files in the built-in side-by-side diff view when clicked in the sidebar."
+        },
+        "prReview.showUnreviewedLabel": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show \"← unreviewed\" text at the end of unreviewed ranges, in addition to the amber bar."
         }
       }
     },
@@ -120,6 +150,11 @@
     ],
     "menus": {
       "view/title": [
+        {
+          "command": "prReview.openPrOnGitHub",
+          "when": "view == prReview.reviewTree",
+          "group": "navigation"
+        },
         {
           "command": "prReview.selectPr",
           "when": "view == prReview.reviewTree",
@@ -149,14 +184,19 @@
       "view/item/context": [
         {
           "command": "prReview.toggleFileReviewed",
-          "when": "view == prReview.reviewTree && viewItem =~ /^reviewFile/",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
           "group": "inline"
+        },
+        {
+          "command": "prReview.toggleFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
+          "group": "1_review"
         }
       ],
       "comments/comment/title": [
         {
           "command": "prReview.deleteThreadComment",
-          "when": "commentController == fork-pr-reviewer",
+          "when": "commentController == fork-pr-reviewer && comment == pendingComment",
           "group": "inline"
         }
       ],
@@ -167,18 +207,58 @@
           "group": "inline"
         }
       ]
-    }
+    },
+    "colors": [
+      {
+        "id": "prReview.reviewedBackground",
+        "description": "Background of lines marked reviewed.",
+        "defaults": {
+          "dark": "#2ea04326",
+          "light": "#1a7f371f",
+          "highContrast": "#2ea04333"
+        }
+      },
+      {
+        "id": "prReview.reviewedForeground",
+        "description": "Scrollbar marker for reviewed lines.",
+        "defaults": {
+          "dark": "#2ea043",
+          "light": "#1a7f37",
+          "highContrast": "#3fb950"
+        }
+      },
+      {
+        "id": "prReview.unreviewedBackground",
+        "description": "Background of changed lines not yet reviewed, and of pending comments when the host has no comments API.",
+        "defaults": {
+          "dark": "#d2992224",
+          "light": "#bf87002e",
+          "highContrast": "#d2992233"
+        }
+      },
+      {
+        "id": "prReview.unreviewedForeground",
+        "description": "Left bar, scrollbar marker and label of unreviewed lines.",
+        "defaults": {
+          "dark": "#d29922",
+          "light": "#9a6700",
+          "highContrast": "#e3b341"
+        }
+      }
+    ]
   },
   "scripts": {
     "build": "bun build src/extension.ts --outfile dist/extension.js --external vscode --format cjs --target node",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
-    "package": "bun run build && bunx @vscode/vsce package --allow-missing-repository"
+    "package": "bun run build && bunx @vscode/vsce package --no-dependencies",
+    "test:host": "bun run build && bun build tests/host/suite.ts --outfile dist-test/suite.js --external vscode --format cjs --target node && bun tests/host/run.ts"
   },
   "devDependencies": {
-    "@types/bun": "latest",
+    "@types/bun": "1.4.5",
     "@types/node": "^26.6.12",
-    "@types/vscode": "^1.70.0",
+    "@types/vscode": "1.82.0",
+    "@vscode/test-electron": "^4.0.0",
     "typescript": "^7.1.2"
   }
 }

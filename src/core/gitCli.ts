@@ -5,6 +5,8 @@ import { promisify } from 'node:util';
 import { toPosixPath } from './diff';
 
 const execFileAsync = promisify(execFile);
+// execFile's 1 MB default would silently push larger files to the GitHub API fallback.
+const GIT_SHOW_MAX_OUTPUT_BYTES = 64 * 1024 * 1024;
 
 export type GitRunner = (cwd: string, args: string[]) => Promise<string>;
 
@@ -25,7 +27,6 @@ function redactRemoteCredentials(remoteUrl: string): string {
   return remoteUrl.replace(/(https?:\/\/)([^/@\s]+)@/gi, '$1***@');
 }
 
-/** Parses owner and repository name from SSH or HTTPS GitHub remote URLs. */
 export function parseGitHubRemoteUrl(remoteUrl: string): { owner: string; repo: string } {
   const cleaned = remoteUrl.trim().replace(/\/+$/, '');
   const match = cleaned.match(/github\.com[:/]([^/]+)\/([^/]+?)(?:\.git)?$/);
@@ -35,7 +36,7 @@ export function parseGitHubRemoteUrl(remoteUrl: string): { owner: string; repo: 
   return { owner: match[1], repo: match[2] };
 }
 
-function safeRealpath(targetPath: string): string {
+function resolveSymlinks(targetPath: string): string {
   try {
     return realpathSync(targetPath);
   } catch {
@@ -43,39 +44,53 @@ function safeRealpath(targetPath: string): string {
   }
 }
 
-/** Converts an absolute or relative file path into a repo-root-relative POSIX path. */
+function toForwardSlashes(filePath: string): string {
+  return filePath.replace(/\\/g, '/');
+}
+
+function isInsideRoot(relativePath: string): boolean {
+  return relativePath !== '..' && !relativePath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativePath);
+}
+
 export function normalizeRepoRelativePath(repoRoot: string, targetPath: string): string {
   if (!path.isAbsolute(targetPath)) {
     return toPosixPath(targetPath.replace(/^\.\//, ''));
   }
-  const realRoot = safeRealpath(repoRoot);
-  const realTarget = safeRealpath(targetPath);
-  return path.relative(realRoot, realTarget).replace(/\\/g, '/');
+  // Hot path: plain paths inside the root need no filesystem calls.
+  const relativePath = path.relative(repoRoot, targetPath);
+  if (isInsideRoot(relativePath)) return toForwardSlashes(relativePath);
+  // Outside the root as written: one side may sit behind a symlink (/var vs /private/var on macOS).
+  return toForwardSlashes(path.relative(resolveSymlinks(repoRoot), resolveSymlinks(targetPath)));
 }
 
-/** Resolves the enclosing git repository root via `git rev-parse --show-toplevel`. */
 export async function resolveRepoRoot(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
   return runGit(cwd, ['rev-parse', '--show-toplevel']);
 }
 
-/** Reads the active local branch name even when no GitHub origin remote is configured. */
 export async function getLocalBranch(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
   return runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
 }
 
-/** Reads repository root, GitHub owner/repo, active branch, and HEAD commit SHA. */
 export async function getRepoContext(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<RepoContext> {
   const repoRoot = await resolveRepoRoot(cwd, runGit);
   const [remoteUrl, branch, headSha] = await Promise.all([
     runGit(repoRoot, ['config', '--get', 'remote.origin.url']),
-    runGit(repoRoot, ['rev-parse', '--abbrev-ref', 'HEAD']),
+    getLocalBranch(repoRoot, runGit),
     runGit(repoRoot, ['rev-parse', 'HEAD']),
   ]);
   const { owner, repo } = parseGitHubRemoteUrl(remoteUrl);
   return { repoRoot, owner, repo, branch, headSha };
 }
 
-/** Fetches a PR ref (`refs/pull/<n>/head`) and resets/checks out local branch `pr-<n>`. */
+export async function getMergeBase(
+  repoRoot: string,
+  firstCommit: string,
+  secondCommit: string,
+  runGit: GitRunner = defaultGitRunner
+): Promise<string | undefined> {
+  return runGit(repoRoot, ['merge-base', firstCommit, secondCommit]).catch(() => undefined);
+}
+
 export async function checkoutPrBranch(
   repoRoot: string,
   pullNumber: number,
@@ -86,24 +101,25 @@ export async function checkoutPrBranch(
   await runGit(repoRoot, ['checkout', '-B', localBranch, 'FETCH_HEAD']);
 }
 
-/** Reads a file's raw contents at the first available git ref, returning undefined if unavailable locally. */
 export async function readFileAtGitRef(
   repoRoot: string,
   refs: string[],
   filePath: string,
   runGit: GitRunner = defaultGitRunner
 ): Promise<string | undefined> {
-  for (const ref of refs) {
-    if (!ref) continue;
+  for (const ref of refs.filter(Boolean)) {
     try {
-      const { stdout } =
-        runGit === defaultGitRunner
-          ? await execFileAsync('git', ['show', `${ref}:${filePath}`], { cwd: repoRoot })
-          : { stdout: await runGit(repoRoot, ['show', `${ref}:${filePath}`]) };
-      return stdout;
+      return await showFileAtRef(repoRoot, ref, filePath, runGit);
     } catch {
       continue;
     }
   }
   return undefined;
+}
+
+async function showFileAtRef(repoRoot: string, ref: string, filePath: string, runGit: GitRunner): Promise<string> {
+  const args = ['show', `${ref}:${filePath}`];
+  if (runGit !== defaultGitRunner) return runGit(repoRoot, args);
+  const { stdout } = await execFileAsync('git', args, { cwd: repoRoot, maxBuffer: GIT_SHOW_MAX_OUTPUT_BYTES });
+  return stdout;
 }

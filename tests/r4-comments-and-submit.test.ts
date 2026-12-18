@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
-import { GitHubApiError, GitHubClient, validateCommentsAgainstPr } from '../src/core/githubClient';
+import { GitHubApiError, GitHubClient, findCommentsOutsideDiff } from '../src/core/githubClient';
 import type { PrContext } from '../src/core/types';
 
 function makePr(headSha = 'sha-1'): PrContext {
@@ -20,7 +20,6 @@ function makePr(headSha = 'sha-1'): PrContext {
         {
           filePath: 'src/app.ts',
           status: 'modified',
-          isBinary: false,
           classification: 'diff',
           changedLines: new Set([5, 6, 7]),
           commentableLines: new Set([5, 6, 7]),
@@ -39,8 +38,8 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
       { id: '3', filePath: 'src/other.ts', line: 1, body: 'File not in PR' },
     ];
 
-    expect(validateCommentsAgainstPr(pr, [...valid, ...invalid]).map((c) => c.id)).toEqual(['2', '3']);
-    expect(validateCommentsAgainstPr(pr, valid)).toEqual([]);
+    expect(findCommentsOutsideDiff(pr, [...valid, ...invalid]).map((c) => c.id)).toEqual(['2', '3']);
+    expect(findCommentsOutsideDiff(pr, valid)).toEqual([]);
 
     const sent: any[] = [];
     const client = new GitHubClient(
@@ -59,13 +58,12 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
       comments: [{ path: 'src/app.ts', line: 6, side: 'RIGHT', body: 'Good check' }],
     });
 
-    // 422 throws GitHubApiError with status 422
-    const errClient = new GitHubClient(
+    const unprocessableClient = new GitHubClient(
       { getToken: async () => 'tok', onUnauthorized: async () => undefined },
       (async () => new Response('Unprocessable Entity', { status: 422 })) as unknown as typeof fetch
     );
     try {
-      await errClient.submitReview(pr, 'COMMENT', '', valid);
+      await unprocessableClient.submitReview(pr, 'COMMENT', '', valid);
       expect.unreachable();
     } catch (err) {
       expect(err).toBeInstanceOf(GitHubApiError);
@@ -83,6 +81,7 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
     const quickPickQueue: Array<(items: any[]) => any> = [];
     const inputQueue: Array<string | undefined> = [];
     const warnings: string[] = [];
+    let commentController: any;
 
     const editorDoc = {
       uri: { scheme: 'file', fsPath: '/tmp/repo/src/app.ts' },
@@ -132,22 +131,24 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
       Uri: { file: (p: string) => ({ scheme: 'file', fsPath: p }) },
       comments: {
         createCommentController() {
-          return {
+          return (commentController = {
             commentingRangeProvider: undefined,
             createCommentThread(uri: any, range: any, comments: any[]) {
               const thread = {
                 uri,
                 range,
                 comments,
+                disposed: false,
                 dispose: () => {
                   thread.comments = [];
+                  thread.disposed = true;
                 },
               };
               createdThreads.push(thread);
               return thread;
             },
             dispose: () => {},
-          };
+          });
         },
       },
       commands: {
@@ -215,25 +216,38 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
 
     mod.exports.activate(context);
 
-    // Persisted comment hydrated into native CommentController thread
+    const pendingCount = () => storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length;
+    const addCommentFromKeyboard = () => commands.get('prReview.addComment')?.();
+
+    const persistedThread = createdThreads[0];
     expect(createdThreads.length).toBe(1);
-    expect(createdThreads[0].comments[0].body.value).toContain('Persisted comment');
+    expect(persistedThread.comments[0].body.value).toContain('Persisted comment');
 
-    // Delete individual comment via managePendingComments
-    quickPickQueue.push((items) => items.find((i) => i.comment?.id === 'c1'));
-    quickPickQueue.push((items) => items.find((i) => i.action === 'delete'));
+    const pickPersistedComment = (items: any[]) => items.find((i) => i.comment?.id === 'c1');
+    const pickDelete = (items: any[]) => items.find((i) => i.action === 'delete');
+    quickPickQueue.push(pickPersistedComment, pickDelete);
     await commands.get('prReview.managePendingComments')?.();
+    expect(pendingCount()).toBe(0);
+    expect(persistedThread.comments.length).toBe(0);
 
-    expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(0);
-    expect(createdThreads[0].comments.length).toBe(0);
-
-    // Add comment via keyboard fallback and delete via native deleteThreadComment command
     inputQueue.push('Native thread delete check');
-    await commands.get('prReview.addComment')?.();
-    expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(1);
+    await addCommentFromKeyboard();
+    expect(pendingCount()).toBe(1);
     const activeThread = createdThreads.find((t) => t.comments.length > 0);
     expect(activeThread).toBeDefined();
     await commands.get('prReview.deleteThreadComment')?.({ comment: activeThread.comments[0] });
-    expect(storeMap.get('prReview.state.v1')['local:HEAD'].pendingComments.length).toBe(0);
+    expect(pendingCount()).toBe(0);
+
+    const threadsOnScreen = () => createdThreads.filter((t) => !t.disposed && t.comments.length > 0);
+    inputQueue.push('first');
+    await addCommentFromKeyboard();
+    await commands.get('prReview.addComment')?.({ thread: threadsOnScreen()[0], text: 'reply' });
+    expect(threadsOnScreen().flatMap((t) => t.comments.map((c: any) => c.body.value))).toEqual(['first', 'reply']);
+
+    const commentingRangesWithNoPr = (uri: any) =>
+      commentController.commentingRangeProvider.provideCommentingRanges({ uri, lineCount: 20 });
+    expect(commentingRangesWithNoPr({ scheme: 'file', fsPath: '/tmp/repo/src/app.ts' })).toHaveLength(1);
+    expect(commentingRangesWithNoPr({ scheme: 'git', fsPath: '/tmp/repo/src/app.ts' })).toEqual([]);
+    expect(commentingRangesWithNoPr({ scheme: 'output', fsPath: 'extension-output-1' })).toEqual([]);
   });
 });

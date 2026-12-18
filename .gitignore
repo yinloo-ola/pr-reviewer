@@ -3,3 +3,5 @@ dist/
 *.vsix
 .DS_Store
 graft/
+.vscode-test/
+dist-test/

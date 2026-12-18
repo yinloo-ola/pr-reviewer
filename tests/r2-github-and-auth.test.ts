@@ -1,9 +1,10 @@
-import { describe, expect, test } from 'bun:test';
+import { describe, expect, spyOn, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import * as fs from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
-import { classifyPrFile, parsePatchRightLines } from '../src/core/diff';
+import { classifyPrFile, parsePatchLineSets } from '../src/core/diff';
 import {
   checkoutPrBranch,
   getRepoContext,
@@ -29,8 +30,8 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
       execFileSync('git', ['init', '-b', 'main'], { cwd: tmp });
 
       const root = await resolveRepoRoot(sub);
-      // Compare realpath-normalized bases (macOS /var -> /private/var)
-      expect(path.basename(root)).toBe(path.basename(tmp));
+      const realpathSafeName = (dir: string) => path.basename(dir);
+      expect(realpathSafeName(root)).toBe(realpathSafeName(tmp));
       expect(normalizeRepoRelativePath(root, path.join(root, 'packages', 'sub', 'a.ts'))).toBe('packages/sub/a.ts');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -47,25 +48,24 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
       '\\ No newline at end of file',
       ' context 15',
     ].join('\n');
-    expect(Array.from(parsePatchRightLines(patch))).toEqual([12, 13, 14, 15]);
+    expect(Array.from(parsePatchLineSets(patch).commentableLines)).toEqual([12, 13, 14, 15]);
 
     expect(classifyPrFile({ filename: 'a\\b.ts', status: 'removed', changes: 5 }).classification).toBe('removed');
     expect(classifyPrFile({ filename: 'a\\b.ts', status: 'removed', changes: 5 }).filePath).toBe('a/b.ts');
-    expect(classifyPrFile({ filename: 'logo.png', status: 'added', additions: 0, deletions: 0, changes: 0 }).isBinary).toBe(true);
+    expect(classifyPrFile({ filename: 'logo.png', status: 'added', additions: 0, deletions: 0, changes: 0 }).classification).toBe('binary');
     expect(classifyPrFile({ filename: 'big.json', status: 'modified', additions: 200, deletions: 10, changes: 210 }).classification).toBe('patch-omitted');
     expect(classifyPrFile({ filename: 'old.ts', status: 'renamed', additions: 0, deletions: 0, changes: 0 }).classification).toBe('renamed');
     expect(
       classifyPrFile({ filename: 'del.ts', status: 'modified', patch: '@@ -1,2 +1,0 @@\n-a\n-b' }).classification
     ).toBe('deletions-only');
 
-    // Context lines remain commentable for GitHub inline comments, while changedLines excludes unchanged context.
-    const mixed = classifyPrFile({
+    const contextAroundOneAddedLine = classifyPrFile({
       filename: 'mixed.ts',
       status: 'modified',
       patch: ['@@ -10,4 +10,4 @@', ' context 10', '-old', '+added 11', ' context 12'].join('\n'),
     });
-    expect(Array.from(mixed.changedLines)).toEqual([11]);
-    expect(Array.from(mixed.commentableLines)).toEqual([10, 11, 12]);
+    expect(Array.from(contextAroundOneAddedLine.changedLines)).toEqual([11]);
+    expect(Array.from(contextAroundOneAddedLine.commentableLines)).toEqual([10, 11, 12]);
   });
 
   test('matches open PRs by headSha -> same-owner headRef -> fork headRef disambiguation', () => {
@@ -82,6 +82,213 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     const ambiguous = matchOpenPr(forksOnly, { owner: 'acme', branch: 'fix', headSha: 'local-new' });
     expect(ambiguous.matched).toBeUndefined();
     expect(ambiguous.candidates.map((c) => c.pullNumber)).toEqual([1, 2]);
+  });
+
+  test('c6: readFileAtGitRef returns base files larger than execFile\'s 1 MB default buffer', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fork-pr-big-'));
+    try {
+      const git = (args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
+      git(['init', '-b', 'main']);
+      git(['config', 'user.email', 't@example.com']);
+      git(['config', 'user.name', 'T']);
+      const hundredByteLine = 'x'.repeat(99) + '\n';
+      const twoMegabytes = hundredByteLine.repeat(20_000);
+      writeFileSync(path.join(root, 'big.txt'), twoMegabytes);
+      git(['add', '.']);
+      git(['commit', '-m', 'big']);
+      expect((await readFileAtGitRef(root, ['HEAD'], 'big.txt'))?.length).toBe(2_000_000);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('c6: normalizeRepoRelativePath skips realpath syscalls for plain paths inside the root', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'fork-pr-rel-'));
+    const linked = `${root}-link`;
+    symlinkSync(root, linked);
+    const spy = spyOn(fs, 'realpathSync');
+    try {
+      expect(normalizeRepoRelativePath(root, path.join(root, 'src', 'a.ts'))).toBe('src/a.ts');
+      expect(spy).not.toHaveBeenCalled();
+      mkdirSync(path.join(root, 'src'));
+      writeFileSync(path.join(root, 'src', 'a.ts'), '');
+      const pathThroughSymlink = path.join(linked, 'src', 'a.ts');
+      expect(normalizeRepoRelativePath(root, pathThroughSymlink)).toBe('src/a.ts');
+    } finally {
+      spy.mockRestore();
+      rmSync(linked, { force: true });
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('S5: concurrent token lookups start `gh auth token` once', async () => {
+    let ghCalls = 0;
+    const resolver = new TokenResolver({
+      getEnvToken: () => undefined,
+      getGhToken: async () => {
+        ghCalls++;
+        await new Promise((r) => setTimeout(r, 10));
+        return 'gh-token';
+      },
+      promptForToken: async () => undefined,
+      notify: () => {},
+    });
+    const tokens = await Promise.all([resolver.getToken(), resolver.getToken(), resolver.hasNonInteractiveToken()]);
+    expect(tokens).toEqual(['gh-token', 'gh-token', true]);
+    expect(ghCalls).toBe(1);
+  });
+
+  test('setFilesViewed ticks / unticks many files in one aliased GraphQL mutation per 50 files and surfaces errors', async () => {
+    const calls: any[] = [];
+    let reply: any = { data: {} };
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any, init: any) => {
+        calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify(reply), { status: 200 });
+      }) as unknown as typeof fetch
+    );
+    const pr = { nodeId: 'PR_node', owner: 'acme', repo: 'repo', pullNumber: 1 } as any;
+    await client.setFilesViewed(pr, ['src/a.ts', 'src/b.ts'], true);
+    await client.setFilesViewed(pr, ['src/a.ts'], false);
+    expect(calls.map((c) => [c.url, c.method])).toEqual([
+      ['https://api.github.com/graphql', 'POST'],
+      ['https://api.github.com/graphql', 'POST'],
+    ]);
+    expect(calls[0].body.query.match(/markFileAsViewed/g)).toHaveLength(2);
+    expect(calls[0].body.variables).toEqual({ id: 'PR_node', p0: 'src/a.ts', p1: 'src/b.ts' });
+    expect(calls[1].body.query).toContain('unmarkFileAsViewed');
+
+    calls.length = 0;
+    await client.setFilesViewed(pr, Array.from({ length: 120 }, (_, i) => `f${i}.ts`), true);
+    expect(calls.map((c) => Object.keys(c.body.variables).length - 1)).toEqual([50, 50, 20]);
+
+    const graphqlErrorWithHttp200 = { errors: [{ message: 'Resource not accessible by integration' }] };
+    reply = graphqlErrorWithHttp200;
+    await expect(client.setFilesViewed(pr, ['src/a.ts'], true)).rejects.toThrow('Resource not accessible');
+  });
+
+  test('postReviewComment sends one inline comment straight to the PR (no pending review)', async () => {
+    const calls: any[] = [];
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any, init: any) => {
+        calls.push({ url: String(input), method: init?.method, body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ id: 9, html_url: 'https://github.com/acme/repo/pull/1#discussion_r9' }), {
+          status: 201,
+        });
+      }) as unknown as typeof fetch
+    );
+    const pr = { owner: 'acme', repo: 'repo', pullNumber: 1, headSha: 'abc' } as any;
+    const url = await client.postReviewComment(pr, { filePath: 'src/a.ts', line: 7, body: 'nit' });
+    expect(url).toBe('https://github.com/acme/repo/pull/1#discussion_r9');
+    expect(calls).toEqual([
+      {
+        url: 'https://api.github.com/repos/acme/repo/pulls/1/comments',
+        method: 'POST',
+        body: { body: 'nit', commit_id: 'abc', path: 'src/a.ts', line: 7, side: 'RIGHT' },
+      },
+    ]);
+  });
+
+  test('rate limits fail with a plain "try again in N min" message instead of the raw response', async () => {
+    let res: () => Response = () => new Response('{}');
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async () => res()) as unknown as typeof fetch
+    );
+    const load = () => client.listOpenPrs('acme', 'repo');
+    const resetIn = (s: number) => String(Math.floor(Date.now() / 1000) + s);
+
+    res = () => new Response('{"message":"API rate limit exceeded"}', {
+      status: 403,
+      headers: { 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': resetIn(600) },
+    });
+    await expect(load()).rejects.toThrow(/rate limit.*try again in 10 min/i);
+
+    res = () => new Response('{}', { status: 429, headers: { 'retry-after': '120' } });
+    await expect(load()).rejects.toThrow(/try again in 2 min/i);
+
+    res = () => new Response('{"message":"You have exceeded a secondary rate limit."}', { status: 403 });
+    await expect(load()).rejects.toThrow(/try again in 1 min/i);
+
+    res = () => new Response('{"message":"Resource not accessible"}', { status: 403 });
+    await expect(load()).rejects.toThrow('GitHub API error (403)');
+  });
+
+  test('loadPrContext flags a PR whose file list hit GitHub\'s 3000-file cap', async () => {
+    let count = 0;
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async () =>
+        new Response(JSON.stringify(Array.from({ length: count }, (_, i) => ({ filename: `f${i}`, status: 'added' })))
+        )) as unknown as typeof fetch
+    );
+    const summary = { pullNumber: 1, title: 't', headRef: 'h', headSha: 's', baseRef: 'main' };
+    count = 2999;
+    expect((await client.loadPrContext('acme', 'repo', summary)).filesTruncated).toBeUndefined();
+    count = 3000;
+    expect((await client.loadPrContext('acme', 'repo', summary)).filesTruncated).toBe(true);
+  });
+
+  test('compareHeads returns the old→new head diff only for a fast-forward, untruncated compare', async () => {
+    let body: any = {};
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any) => {
+        expect(String(input)).toContain('/repos/acme/repo/compare/old...new');
+        return new Response(JSON.stringify(body), { status: 200 });
+      }) as unknown as typeof fetch
+    );
+    body = {
+      status: 'ahead',
+      files: [{ filename: 'b.ts', previous_filename: 'a.ts', status: 'renamed', patch: '@@ -1 +1 @@', changes: 2 }],
+    };
+    expect(await client.compareHeads('acme', 'repo', 'old', 'new')).toEqual([
+      { filePath: 'b.ts', previousPath: 'a.ts', status: 'renamed', patch: '@@ -1 +1 @@', changes: 2 },
+    ]);
+    const forcePushed = { status: 'diverged', files: [] };
+    body = forcePushed;
+    expect(await client.compareHeads('acme', 'repo', 'old', 'new')).toBeUndefined();
+    const githubTruncationLimit = 300;
+    const truncatedFiles = Array.from({ length: githubTruncationLimit }, (_, i) => ({
+      filename: `f${i}`,
+      status: 'modified',
+    }));
+    body = { status: 'ahead', files: truncatedFiles };
+    expect(await client.compareHeads('acme', 'repo', 'old', 'new')).toBeUndefined();
+  });
+
+  test('c4: a fork PR whose head branch is named like your base branch is never matched by name', () => {
+    const contributorMain = [
+      { pullNumber: 7, title: 'Fork main', headRef: 'main', headSha: 'sha-7', baseRef: 'main', headOwner: 'contrib' },
+    ];
+    const onMain = matchOpenPr(contributorMain, { owner: 'acme', branch: 'main', headSha: 'local-main' });
+    expect(onMain.matched).toBeUndefined();
+    expect(onMain.candidates).toEqual([]);
+    const checkedOutAtForkHead = { owner: 'acme', branch: 'main', headSha: 'sha-7' };
+    expect(matchOpenPr(contributorMain, checkedOutAtForkHead).matched?.pullNumber).toBe(7);
+  });
+
+  test('c4: on the default branch, findOpenPrsForBranch does not page through every open PR', async () => {
+    const requested: string[] = [];
+    const client = new GitHubClient(
+      { getToken: async () => 'tok', onUnauthorized: async () => undefined },
+      (async (input: any) => {
+        const url = typeof input === 'string' ? input : input.url;
+        requested.push(url);
+        if (url.endsWith('/repos/acme/repo')) {
+          return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+        }
+        return new Response('[]', { status: 200 });
+      }) as unknown as typeof fetch
+    );
+    expect(await client.findOpenPrsForBranch('acme', 'repo', 'main')).toEqual([]);
+    expect(requested.some((u) => u.includes('pulls?state=open&per_page=100'))).toBe(false);
+
+    requested.length = 0;
+    await client.findOpenPrsForBranch('acme', 'repo', 'feature');
+    expect(requested.some((u) => u.includes('pulls?state=open&per_page=100'))).toBe(true);
   });
 
   test('paginates PR files, retries once on 401 with session override, and preserves credentials on 403', async () => {
@@ -137,19 +344,19 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(Array.from(pr.files.keys())).toEqual(['a.ts', 'b.ts']);
     expect(calls.some((c) => c.auth === 'Bearer fresh-pat-token')).toBe(true);
 
-    // 403 must NOT trigger onUnauthorized
-    await expect(client.listOpenPrs('acme', 'repo')).rejects.toBeInstanceOf(GitHubApiError);
-    expect(onUnauthorizedCalls).toBe(1);
+    const forbiddenRequest = client.listOpenPrs('acme', 'repo');
+    await expect(forbiddenRequest).rejects.toBeInstanceOf(GitHubApiError);
+    const unchangedBy403 = 1;
+    expect(onUnauthorizedCalls).toBe(unchangedBy403);
   });
 
   test('TokenResolver cascades sources, overrides failed env token on 401, and keeps PAT in memory when secrets missing', async () => {
     const prompts: string[] = [];
-    const workspaceWrites: string[] = [];
 
     const resolver = new TokenResolver({
       getEnvToken: () => 'env-stale',
       getGhToken: async () => undefined,
-      secrets: undefined, // stripped-down fork without secrets
+      secrets: undefined,
       promptForToken: async (prompt) => {
         prompts.push(prompt);
         return 'pat-entered-by-user';
@@ -162,7 +369,33 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(override).toBe('pat-entered-by-user');
     expect(await resolver.getToken()).toBe('pat-entered-by-user');
     expect(prompts.length).toBe(1);
-    expect(workspaceWrites.length).toBe(0);
+  });
+
+  test('TokenResolver: when secrets throws, an entered PAT is kept in memory for the session and the user is told', async () => {
+    const notes: string[] = [];
+    let storeAttempts = 0;
+    const resolver = new TokenResolver({
+      getEnvToken: () => undefined,
+      getGhToken: async () => undefined,
+      secrets: {
+        get: async () => {
+          throw new Error('SecretStorage unavailable');
+        },
+        store: async () => {
+          storeAttempts++;
+          throw new Error('SecretStorage unavailable');
+        },
+        delete: async () => {},
+      } as any,
+      promptForToken: async () => 'typed-pat',
+      notify: (m) => notes.push(m),
+    });
+
+    expect(await resolver.getToken()).toBe('typed-pat');
+    expect(storeAttempts).toBe(1);
+    expect(notes.some((m) => m.includes('in memory for this session only'))).toBe(true);
+    const tokenWithoutSecondPrompt = await resolver.getToken();
+    expect(tokenWithoutSecondPrompt).toBe('typed-pat');
   });
 
   test('checkoutPrBranch fetches refs/pull/<n>/head and switches to pr-<n>, and getRepoContext reads repo metadata', async () => {
@@ -201,7 +434,7 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
       ' context',
       '',
     ].join('\n');
-    expect(Array.from(parsePatchRightLines(patchWithDashesAndTrailingNewline))).toEqual([1, 2]);
+    expect(Array.from(parsePatchLineSets(patchWithDashesAndTrailingNewline).commentableLines)).toEqual([1, 2]);
 
     expect(() => parseGitHubRemoteUrl('https://user:supersecret@gitlab.example.com/a/b.git')).toThrow(
       'https://***@gitlab.example.com/a/b.git'
@@ -295,7 +528,6 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     const pr = await client.loadPrContext('acme', 'repo', prs[0]!);
     expect(Array.from(pr.files.keys())).toEqual(['1.ts', '2.ts', '3.ts']);
 
-    // getFileContentAtRef fetches raw file contents using raw+json accept header
     const rawClient = new GitHubClient(
       { getToken: async () => 'tok', onUnauthorized: async () => undefined },
       (async (_url: any, init?: any) => {
@@ -305,7 +537,6 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     );
     expect(await rawClient.getFileContentAtRef('acme', 'repo', 'src/a.ts', 'main')).toBe('base line 1\nbase line 2\n');
 
-    // readFileAtGitRef tries candidate refs in order and returns undefined if none exist
     const runner = async (_cwd: string, args: string[]) => {
       if (args[1] === 'origin/main:src/a.ts') return 'from origin/main';
       throw new Error('not found');

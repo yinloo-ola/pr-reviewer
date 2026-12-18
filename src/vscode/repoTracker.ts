@@ -1,0 +1,167 @@
+import { existsSync, statSync } from 'node:fs';
+import * as path from 'node:path';
+import * as vscode from 'vscode';
+import { getLocalBranch, getRepoContext, resolveRepoRoot, type RepoContext } from '../core/gitCli';
+import { resolveActiveWorkspacePath } from './prSession';
+
+const NO_BRANCH = 'HEAD';
+
+interface RepoLookup {
+  repoRoot: string;
+  branch: string;
+  repoContext?: RepoContext;
+}
+
+export function branchKeyOf(repoRoot: string, branch: string): string {
+  return `${repoRoot}:${branch}`;
+}
+
+function directoryOf(targetPath: string): string {
+  try {
+    return statSync(targetPath).isDirectory() ? targetPath : path.dirname(targetPath);
+  } catch {
+    return path.dirname(targetPath);
+  }
+}
+
+function hasOwnGitEntry(dir: string): boolean {
+  return existsSync(path.join(dir, '.git'));
+}
+
+function isFilesystemRoot(dir: string): boolean {
+  return path.dirname(dir) === dir;
+}
+
+function isSameOrInside(dir: string, folder: string): boolean {
+  return dir === folder || dir.startsWith(`${folder}${path.sep}`);
+}
+
+// Always re-read the branch: the active branch belongs to whichever repo was active before.
+async function lookupWithFreshBranch(repoRoot: string): Promise<RepoLookup> {
+  const branch = await getLocalBranch(repoRoot).catch(() => NO_BRANCH);
+  return { repoRoot, branch };
+}
+
+async function lookupRepo(dir: string, knownRoot: string | undefined): Promise<RepoLookup | undefined> {
+  try {
+    if (knownRoot) return await lookupWithFreshBranch(knownRoot);
+    const repoContext = await getRepoContext(dir).catch(() => undefined);
+    if (repoContext) return { repoRoot: repoContext.repoRoot, branch: repoContext.branch, repoContext };
+    return await lookupWithFreshBranch(await resolveRepoRoot(dir));
+  } catch {
+    return undefined;
+  }
+}
+
+export class RepoTracker {
+  private activeRoot: string | undefined;
+  private activeBranch = NO_BRANCH;
+  private cachedGithubContext: RepoContext | undefined;
+  private latestSwitchId = 0;
+  private readonly rootByDir = new Map<string, string>();
+  private readonly inFlightLookupByDir = new Map<string, Promise<RepoLookup | undefined>>();
+
+  constructor(private readonly onRepoOrBranchChanged: () => void) {}
+
+  get root(): string | undefined {
+    return this.activeRoot;
+  }
+
+  get branch(): string {
+    return this.activeBranch;
+  }
+
+  branchKey(): string | undefined {
+    return this.activeRoot ? branchKeyOf(this.activeRoot, this.activeBranch) : undefined;
+  }
+
+  isInActiveRepo(fsPath: string): boolean {
+    const root = this.knownRootFor(directoryOf(fsPath));
+    return root !== undefined && root === this.activeRoot;
+  }
+
+  async switchTo(fsPath: string | undefined): Promise<string | undefined> {
+    const target = fsPath ?? resolveActiveWorkspacePath();
+    if (!target) return this.activeRoot;
+    const dir = directoryOf(target);
+    // Latest call wins: a slow lookup for an editor the user already left must not switch the repo back.
+    const switchId = ++this.latestSwitchId;
+    const knownRoot = this.knownRootFor(dir);
+    if (knownRoot && knownRoot === this.activeRoot) return knownRoot;
+
+    const found = await this.sharedLookup(dir, knownRoot);
+    if (!found) return undefined;
+    this.remember(dir, found.repoRoot);
+    if (this.isLatestSwitch(switchId)) this.setActive(found.repoRoot, found.branch, found.repoContext);
+    return found.repoRoot;
+  }
+
+  knownRootFor(dir: string): string | undefined {
+    for (let candidate = dir; ; candidate = path.dirname(candidate)) {
+      const root = this.rootByDir.get(candidate);
+      if (root) {
+        this.rootByDir.set(dir, root);
+        return root;
+      }
+      // An unmapped .git is a nested repo or submodule not resolved yet.
+      if (hasOwnGitEntry(candidate) || isFilesystemRoot(candidate)) return undefined;
+    }
+  }
+
+  setActive(repoRoot: string, branch: string, repoCtx?: RepoContext): void {
+    const changed = this.activeRoot !== repoRoot || this.activeBranch !== branch;
+    this.updateCachedGithubContext(repoRoot, branch, repoCtx);
+    this.activeRoot = repoRoot;
+    this.activeBranch = branch;
+    if (changed) this.onRepoOrBranchChanged();
+  }
+
+  async syncCheckedOutBranch(): Promise<void> {
+    const root = this.activeRoot;
+    if (!root) return;
+    // ponytail: one git rev-parse per command/tree load; swap for a .git/HEAD watcher if it shows in profiles.
+    const branch = await getLocalBranch(root).catch(() => undefined);
+    if (branch && this.activeRoot === root) this.setActive(root, branch);
+  }
+
+  // Always the active repo, never whichever workspace folder is open.
+  async githubContext(): Promise<RepoContext | undefined> {
+    const root = this.activeRoot;
+    if (!root) return undefined;
+    if (this.cachedGithubContext?.repoRoot === root) return this.cachedGithubContext;
+    const repoContext = await getRepoContext(root).catch(() => undefined);
+    if (repoContext && this.activeRoot === root) this.cachedGithubContext = repoContext;
+    return repoContext;
+  }
+
+  private isLatestSwitch(switchId: number): boolean {
+    return switchId === this.latestSwitchId;
+  }
+
+  // Concurrent lookups for one folder (startup, editor change, detection) share one git run.
+  private sharedLookup(dir: string, knownRoot: string | undefined): Promise<RepoLookup | undefined> {
+    const inFlight = this.inFlightLookupByDir.get(dir);
+    if (inFlight) return inFlight;
+    const lookup = lookupRepo(dir, knownRoot).finally(() => this.inFlightLookupByDir.delete(dir));
+    this.inFlightLookupByDir.set(dir, lookup);
+    return lookup;
+  }
+
+  private remember(dir: string, repoRoot: string): void {
+    this.rootByDir.set(dir, repoRoot);
+    this.rootByDir.set(repoRoot, repoRoot);
+    for (const workspaceFolder of vscode.workspace.workspaceFolders ?? []) {
+      const folderPath = workspaceFolder.uri.fsPath;
+      if (isSameOrInside(dir, folderPath)) this.rootByDir.set(folderPath, repoRoot);
+    }
+  }
+
+  private updateCachedGithubContext(repoRoot: string, branch: string, freshContext: RepoContext | undefined): void {
+    if (freshContext) {
+      this.cachedGithubContext = freshContext;
+      return;
+    }
+    const cached = this.cachedGithubContext;
+    if (cached?.repoRoot !== repoRoot || cached?.branch !== branch) this.cachedGithubContext = undefined;
+  }
+}

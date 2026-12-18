@@ -4,6 +4,7 @@ import {
   computeFileSummary,
   mergeRanges,
   normalizeSelectionToOneBased,
+  rangesOfLines,
   toggleReviewedRange,
 } from '../src/core/rangeMath';
 import { localReviewKey, prReviewKey, ReviewStore } from '../src/core/reviewStore';
@@ -38,26 +39,24 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     let ranges = toggleReviewedRange([], { startLine: 2, endLine: 4 });
     expect(ranges).toEqual([{ startLine: 2, endLine: 4 }]);
 
-    // Adjacent/overlapping partial selection (4..7 has uncovered lines 5..7) -> merges entire selection
-    ranges = toggleReviewedRange(ranges, { startLine: 4, endLine: 7 });
+    const partlyUncoveredSelection = { startLine: 4, endLine: 7 };
+    ranges = toggleReviewedRange(ranges, partlyUncoveredSelection);
     expect(ranges).toEqual([{ startLine: 2, endLine: 7 }]);
 
-    // Selection spanning gap (1..9) -> merges
-    ranges = toggleReviewedRange([{ startLine: 2, endLine: 3 }, { startLine: 6, endLine: 8 }], {
-      startLine: 1,
-      endLine: 9,
-    });
+    const twoRangesWithGap = [{ startLine: 2, endLine: 3 }, { startLine: 6, endLine: 8 }];
+    const selectionSpanningGap = { startLine: 1, endLine: 9 };
+    ranges = toggleReviewedRange(twoRangesWithGap, selectionSpanningGap);
     expect(ranges).toEqual([{ startLine: 1, endLine: 9 }]);
 
-    // Fully covered sub-range (4..6 inside 1..9) -> splits into 1..3 and 7..9
-    ranges = toggleReviewedRange(ranges, { startLine: 4, endLine: 6 });
+    const fullyCoveredMiddle = { startLine: 4, endLine: 6 };
+    ranges = toggleReviewedRange(ranges, fullyCoveredMiddle);
     expect(ranges).toEqual([
       { startLine: 1, endLine: 3 },
       { startLine: 7, endLine: 9 },
     ]);
 
-    // Exact match -> removes completely
-    ranges = toggleReviewedRange(ranges, { startLine: 1, endLine: 3 });
+    const exactlyFirstRange = { startLine: 1, endLine: 3 };
+    ranges = toggleReviewedRange(ranges, exactlyFirstRange);
     expect(ranges).toEqual([{ startLine: 7, endLine: 9 }]);
 
     expect(mergeRanges([{ startLine: 5, endLine: 6 }, { startLine: 2, endLine: 3 }, { startLine: 4, endLine: 4 }])).toEqual([
@@ -72,30 +71,28 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
 
     await store.syncPrHead(prKey, 'sha-1');
     await store.toggleFileRange(prKey, 'src/a.ts', { startLine: 1, endLine: 5 });
-    await store.toggleWholeFile(prKey, 'assets/logo.png');
+    const wholeFile = { filePath: 'assets/logo.png' };
+    await store.setFilesReviewed(prKey, true, [wholeFile]);
     await store.addPendingComment(prKey, { id: 'c1', filePath: 'src/a.ts', line: 2, body: 'nit' });
 
-    // Local branch stays isolated
     await store.toggleFileRange(localKey, 'src/a.ts', { startLine: 10, endLine: 12 });
-    expect(store.getState(localKey).reviewedByFile['src/a.ts']).toEqual([{ startLine: 10, endLine: 12 }]);
+    const localBranchState = store.getState(localKey);
+    expect(localBranchState.reviewedByFile['src/a.ts']).toEqual([{ startLine: 10, endLine: 12 }]);
 
-    // headSha change resets reviewed ranges and wholeFileReviewed, preserves pendingComments
-    const syncRes = await store.syncPrHead(prKey, 'sha-2');
-    expect(syncRes.resetOccurred).toBe(true);
+    const newHeadSync = await store.syncPrHead(prKey, 'sha-2');
+    expect(newHeadSync.headChanged).toBe(true);
     const afterSha = store.getState(prKey);
     expect(afterSha.headSha).toBe('sha-2');
     expect(afterSha.reviewedByFile).toEqual({});
     expect(afterSha.wholeFileReviewed).toEqual({});
     expect(afterSha.pendingComments.length).toBe(1);
 
-    // Explicit resetPrState clears reviewed markers while preserving pendingComments
     await store.toggleFileRange(prKey, 'src/a.ts', { startLine: 1, endLine: 3 });
     await store.resetReviewedState(prKey);
     const afterReset = store.getState(prKey);
     expect(afterReset.reviewedByFile).toEqual({});
     expect(afterReset.pendingComments.length).toBe(1);
 
-    // computeFileSummary returns 1-based unreviewed ranges
     const summary = computeFileSummary('src/a.ts', [{ startLine: 2, endLine: 3 }], [1, 2, 3, 4, 6]);
     expect(summary.status).toBe('partial');
     expect(summary.unreviewedRanges).toEqual([
@@ -105,14 +102,19 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     ]);
   });
 
-  test('serializes concurrent mutations and supports markRangesReviewed / clearFileReviewed', async () => {
+  test('serializes concurrent mutations and supports setFilesReviewed (mark ranges, then clear)', async () => {
     const store = new ReviewStore(createMemoryStorage());
     const key = prReviewKey({ owner: 'acme', repo: 'widget', pullNumber: 99 });
 
     await Promise.all([
-      store.markRangesReviewed(key, 'src/a.ts', [
-        { startLine: 1, endLine: 2 },
-        { startLine: 10, endLine: 11 },
+      store.setFilesReviewed(key, true, [
+        {
+          filePath: 'src/a.ts',
+          ranges: [
+            { startLine: 1, endLine: 2 },
+            { startLine: 10, endLine: 11 },
+          ],
+        },
       ]),
       store.addPendingComment(key, { id: 'c1', filePath: 'src/a.ts', line: 1, body: 'first' }),
       store.addPendingComment(key, { id: 'c2', filePath: 'src/a.ts', line: 10, body: 'second' }),
@@ -125,7 +127,7 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     ]);
     expect(state.pendingComments.map((c) => c.id)).toEqual(['c1', 'c2']);
 
-    await store.clearFileReviewed(key, 'src/a.ts');
+    await store.setFilesReviewed(key, false, [{ filePath: 'src/a.ts' }]);
     expect(store.getState(key).reviewedByFile['src/a.ts']).toBeUndefined();
   });
 
@@ -143,4 +145,75 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(full.status).toBe('reviewed');
     expect(full.unreviewedRanges).toEqual([]);
   });
+
+  test('S2: a PR file\'s line set is turned into ranges once, however often it is read', () => {
+    let iterations = 0;
+    class CountingSet extends Set<number> {
+      override [Symbol.iterator]() {
+        iterations++;
+        return super[Symbol.iterator]();
+      }
+      override values() {
+        iterations++;
+        return super.values();
+      }
+    }
+    const changed = new CountingSet([1, 2, 3, 4, 6]);
+    expect(rangesOfLines(changed)).toBe(rangesOfLines(changed));
+    expect(rangesOfLines(changed)).toEqual([
+      { startLine: 1, endLine: 4 },
+      { startLine: 6, endLine: 6 },
+    ]);
+
+    const a = computeFileSummary('src/a.ts', [{ startLine: 2, endLine: 3 }], changed);
+    const b = computeFileSummary('src/a.ts', [{ startLine: 6, endLine: 6 }], changed);
+    expect(a.unreviewedRanges).toEqual([
+      { startLine: 1, endLine: 1 },
+      { startLine: 4, endLine: 4 },
+      { startLine: 6, endLine: 6 },
+    ]);
+    expect(a.reviewedLines).toBe(2);
+    expect(b.status).toBe('partial');
+    expect(iterations).toBe(1);
+  });
+
+  test('S2: state reads for rendering do not copy the stored state', async () => {
+    const store = new ReviewStore(createMemoryStorage());
+    await store.toggleFileRange('k', 'a.ts', { startLine: 1, endLine: 2 });
+    expect(store.getStateView('k')).toBe(store.getStateView('k'));
+    expect(store.getStateView('k').reviewedByFile['a.ts']).toEqual([{ startLine: 1, endLine: 2 }]);
+    expect(store.getStateView('missing').pendingComments).toEqual([]);
+  });
+
+  test('syncPrHead carries marks over a known old→new diff, and fully resets otherwise', async () => {
+    const store = new ReviewStore(createMemoryStorage());
+    await store.syncPrHead('k', 'sha1');
+    await store.toggleFileRange('k', 'keep.ts', { startLine: 1, endLine: 3 });
+    await store.toggleFileRange('k', 'edit.ts', { startLine: 1, endLine: 1 });
+
+    const changed = [{ filePath: 'edit.ts', status: 'modified', patch: '@@ -1,1 +1,1 @@\n-a\n+b' }];
+    const carriedOver = await store.syncPrHead('k', 'sha2', { fromSha: 'sha1', files: changed });
+    expect(carriedOver).toEqual({ headChanged: true, carriedOver: true, previousSha: 'sha1' });
+    expect(store.getStateView('k').reviewedByFile).toEqual({ 'keep.ts': [{ startLine: 1, endLine: 3 }] });
+
+    const diffFromStaleHead = { fromSha: 'sha1', files: [] };
+    const fullReset = await store.syncPrHead('k', 'sha3', diffFromStaleHead);
+    expect(fullReset.carriedOver).toBe(false);
+    expect(store.getStateView('k').reviewedByFile).toEqual({});
+  });
+
+  test('syncPrHead moves pending comments with their code, and keeps them in place on a full reset', async () => {
+    const store = new ReviewStore(createMemoryStorage());
+    await store.syncPrHead('k', 'sha1');
+    await store.addPendingComment('k', { id: 'c1', filePath: 'a.ts', line: 3, body: 'nit' });
+
+    const insertAtTop = [{ filePath: 'a.ts', status: 'modified', patch: '@@ -1,1 +1,2 @@\n+new\n one' }];
+    await store.syncPrHead('k', 'sha2', { fromSha: 'sha1', files: insertAtTop });
+    expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
+
+    const fullResetWithoutDiff = () => store.syncPrHead('k', 'sha3');
+    await fullResetWithoutDiff();
+    expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
+  });
 });
+

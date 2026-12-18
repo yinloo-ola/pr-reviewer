@@ -1,0 +1,241 @@
+import * as vscode from 'vscode';
+import { errorMessage } from '../core/errors';
+import type { HeadChangeFile } from '../core/reviewCarryOver';
+import { prReviewKey, localReviewKey } from '../core/reviewStore';
+import type { PrContext } from '../core/types';
+import { detectPrSession, type PrSessionResult, selectPrInteractively } from './prSession';
+import { branchKeyOf } from './repoTracker';
+import type { RepoContext } from '../core/gitCli';
+import type { ReviewSession, ReviewUi } from './reviewSession';
+
+export interface HeadChanges {
+  fromSha: string;
+  files: readonly HeadChangeFile[];
+}
+
+interface HeadSync {
+  headChanged: boolean;
+  carriedOver?: boolean;
+}
+
+const GITHUB_FILE_LIST_LIMIT = '3,000';
+
+export class PrLoader {
+  private runningLookup: Promise<void> | undefined;
+  private readonly announcedDrafts = new Set<string>();
+  private readonly announcedTruncation = new Set<string>();
+
+  constructor(
+    private readonly session: ReviewSession,
+    private readonly ui: ReviewUi,
+    private readonly onHeadMoved: (reviewKey: string, changes: HeadChanges) => void
+  ) {}
+
+  async ensureDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
+    if (this.runningLookup) return this.waitForRunningLookup(options);
+    this.runningLookup = this.lookUpPr(options).finally(() => {
+      this.runningLookup = undefined;
+    });
+    await this.runningLookup;
+  }
+
+  async lookUpAgain(): Promise<void> {
+    this.session.prLookedUpForBranch = undefined;
+    await this.ensureDetected({ allowInteractiveAuth: true });
+    this.ui.refreshAll();
+  }
+
+  async reload(): Promise<void> {
+    const pr = this.session.pr;
+    const githubRepo = await this.session.repo.githubContext();
+    if (!pr || !githubRepo) return;
+    const refreshed = await this.session.github.loadPrContext(pr.owner, pr.repo, pr.pullNumber);
+    await this.adopt({ repo: githubRepo, pr: refreshed });
+    this.ui.refreshAll();
+  }
+
+  async refresh(): Promise<void> {
+    if (!this.session.pr) return this.lookUpAgain();
+    try {
+      await this.reload();
+    } catch (error) {
+      vscode.window.showWarningMessage(`Could not refresh PR from GitHub (${errorMessage(error)}).`);
+      this.ui.refreshAll();
+    }
+  }
+
+  async openOnGitHub(): Promise<void> {
+    await this.session.switchToActiveEditorRepo();
+    await this.ensureDetected({ allowInteractiveAuth: true });
+    const pr = this.session.pr;
+    if (!pr) {
+      vscode.window.showInformationMessage('No pull request is loaded for this branch.');
+      return;
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(`https://github.com/${pr.owner}/${pr.repo}/pull/${pr.pullNumber}`));
+  }
+
+  async select(): Promise<void> {
+    try {
+      await this.selectInteractively();
+    } catch (error) {
+      vscode.window.showErrorMessage(errorMessage(error));
+    }
+  }
+
+  private async waitForRunningLookup(options: { allowInteractiveAuth: boolean }): Promise<void> {
+    await this.runningLookup;
+    // A silent tree-load lookup may have skipped for lack of a token; a user command still gets its prompt.
+    const silentLookupFoundNothing = options.allowInteractiveAuth && !this.session.pr;
+    if (silentLookupFoundNothing) return this.ensureDetected(options);
+  }
+
+  private async lookUpPr(options: { allowInteractiveAuth: boolean }): Promise<void> {
+    const { repo } = this.session;
+    await this.session.switchToActiveEditorRepo();
+    if (!repo.root) return;
+    await repo.syncCheckedOutBranch();
+    if (this.session.pr) return;
+    const branchKey = repo.branchKey();
+    if (!branchKey || this.session.prLookedUpForBranch === branchKey) return;
+    if (!options.allowInteractiveAuth && !(await this.session.tokens.hasNonInteractiveToken())) return;
+    // The editor may have moved to another repo during an await; never apply a result to the wrong repo.
+    if (repo.branchKey() !== branchKey) return;
+    if (this.useCachedPr(branchKey)) return;
+    await this.detectPr(branchKey);
+  }
+
+  private useCachedPr(branchKey: string): boolean {
+    // Stale-while-revalidate: show the cached PR at once, then check GitHub quietly.
+    const cachedPr = this.session.prCache.get(branchKey);
+    if (!cachedPr) return false;
+    this.session.pr = cachedPr;
+    this.session.prLookedUpForBranch = branchKey;
+    void this.revalidate(branchKey).catch(() => undefined);
+    return true;
+  }
+
+  private async detectPr(branchKey: string): Promise<void> {
+    const githubRepo = await this.session.repo.githubContext();
+    const detected = githubRepo ? await detectPrSession(this.session.github, githubRepo) : undefined;
+    if (this.session.repo.branchKey() !== branchKey) return;
+    this.session.prLookedUpForBranch = branchKey;
+    if (!detected) return;
+    try {
+      await this.adopt(detected);
+    } catch (error) {
+      vscode.window.showWarningMessage(
+        `Could not load PR #${detected.pr?.pullNumber} (${errorMessage(error)}). Your review marks are kept; refresh to try again.`
+      );
+      return;
+    }
+    this.ui.refreshEditors();
+  }
+
+  private async revalidate(branchKey: string): Promise<void> {
+    const previous = this.session.pr;
+    const githubRepo = await this.session.repo.githubContext();
+    if (!githubRepo) return;
+    const detected = await detectPrSession(this.session.github, githubRepo, { quiet: true });
+    if (this.session.repo.branchKey() !== branchKey || !detected) return;
+    // The branch leading to no PR does not mean it closed: it may have been picked from another branch.
+    const branchFoundNoPr = !detected.pr && !detected.lookupFailed;
+    const pr = branchFoundNoPr ? await this.reloadIfStillOpen(previous, branchKey) : detected.pr;
+    if (pr) await this.adoptInBackground(detected.repo, pr, previous);
+  }
+
+  private async reloadIfStillOpen(previous: PrContext | undefined, branchKey: string): Promise<PrContext | undefined> {
+    if (!previous) return undefined;
+    const { github } = this.session;
+    const openPr = await github.getOpenPr(previous.owner, previous.repo, previous.pullNumber);
+    if (this.session.repo.branchKey() !== branchKey) return undefined;
+    if (openPr) return github.loadPrContext(previous.owner, previous.repo, openPr);
+    await this.forgetClosedPr(previous, branchKey);
+    return undefined;
+  }
+
+  // Unsent comments are kept even when the PR is gone.
+  private async forgetClosedPr(closedPr: PrContext, branchKey: string): Promise<void> {
+    this.session.pr = undefined;
+    await this.session.prCache.delete(branchKey);
+    await this.session.store.deleteIfNoPendingComments(prReviewKey(closedPr));
+    this.ui.refreshAll();
+  }
+
+  private async adoptInBackground(repo: RepoContext, pr: PrContext, previous: PrContext | undefined): Promise<void> {
+    const changed = pr.headSha !== previous?.headSha || pr.files.size !== previous?.files.size;
+    await this.adopt({ repo, pr });
+    if (changed) this.ui.refreshAll();
+  }
+
+  private async selectInteractively(): Promise<void> {
+    await this.session.switchToActiveEditorRepo();
+    const githubRepo = await this.session.repo.githubContext();
+    if (this.session.repo.root && !githubRepo) {
+      vscode.window.showErrorMessage(`${this.session.repo.root} has no GitHub origin remote to list PRs from.`);
+      return;
+    }
+    const selected = await selectPrInteractively(this.session.github, githubRepo);
+    if (!selected) return;
+    await this.adopt(selected);
+    this.ui.refreshAll();
+    if (selected.pr) {
+      const { pullNumber, owner, repo } = selected.pr;
+      vscode.window.showInformationMessage(`Connected to PR #${pullNumber} (${owner}/${repo})`);
+    }
+  }
+
+  private async adopt({ repo, pr }: PrSessionResult): Promise<void> {
+    if (!pr) {
+      this.session.repo.setActive(repo.repoRoot, repo.branch, repo);
+      this.session.pr = undefined;
+      return;
+    }
+    // Marks move to the new head before it becomes active, so marks made meanwhile are not shifted twice. A
+    // failed compare throws here and changes nothing: the marks wait for the next refresh instead of resetting.
+    const reviewKey = prReviewKey(pr);
+    const changes = await this.changesSinceReviewedHead(reviewKey, pr);
+    const headSync = await this.session.store.syncPrHead(reviewKey, pr.headSha, changes);
+    if (headSync.carriedOver && changes) this.onHeadMoved(reviewKey, changes);
+    this.session.repo.setActive(repo.repoRoot, repo.branch, repo);
+    this.session.pr = pr;
+    await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
+    this.announceHeadSync(pr, headSync);
+    this.announceTruncatedFileList(pr, reviewKey);
+    this.announceOfflineDrafts(repo.branch);
+  }
+
+  private async changesSinceReviewedHead(reviewKey: string, pr: PrContext): Promise<HeadChanges | undefined> {
+    const reviewedSha = this.session.store.getStateView(reviewKey).headSha;
+    if (!reviewedSha || reviewedSha === pr.headSha) return undefined;
+    const files = await this.session.github.compareHeads(pr.owner, pr.repo, reviewedSha, pr.headSha);
+    return files && { fromSha: reviewedSha, files };
+  }
+
+  private announceHeadSync(pr: PrContext, { headChanged, carriedOver }: HeadSync): void {
+    if (!headChanged) return;
+    vscode.window.showInformationMessage(
+      carriedOver
+        ? `PR #${pr.pullNumber} has new commits — review marks and pending comments moved with unchanged code; changed lines need review again.`
+        : `PR #${pr.pullNumber} history was rewritten (or its new commits could not be compared) — reviewed markers were reset; pending comments were preserved.`
+    );
+  }
+
+  private announceTruncatedFileList(pr: PrContext, reviewKey: string): void {
+    if (!pr.filesTruncated || this.announcedTruncation.has(reviewKey)) return;
+    this.announcedTruncation.add(reviewKey);
+    vscode.window.showWarningMessage(
+      `PR #${pr.pullNumber} changes more than ${GITHUB_FILE_LIST_LIMIT} files. GitHub only lists the first ${GITHUB_FILE_LIST_LIMIT}, so the rest are not shown here; review them on GitHub.`
+    );
+  }
+
+  private announceOfflineDrafts(branch: string): void {
+    const localKey = localReviewKey(branch);
+    const offlineComments = this.session.store.getPendingComments(localKey);
+    if (offlineComments.length === 0 || this.announcedDrafts.has(localKey)) return;
+    this.announcedDrafts.add(localKey);
+    vscode.window.showInformationMessage(
+      `Note: ${offlineComments.length} offline draft comment(s) remain saved under local:${branch}.`
+    );
+  }
+}

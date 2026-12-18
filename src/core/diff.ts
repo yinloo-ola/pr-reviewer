@@ -1,10 +1,27 @@
 import type { PrFileClassification, PrFileDiff } from './types';
 
+interface GitHubPrFile {
+  filename: string;
+  previous_filename?: string;
+  status: string;
+  patch?: string;
+  additions?: number;
+  deletions?: number;
+  changes?: number;
+}
+
+const HUNK_HEADER_RIGHT_START = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
 export function toPosixPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
 }
 
-/** Parses a GitHub unified diff patch into 1-based RIGHT-side changed (`+`) lines and commentable (`+` + context) lines. */
+function hunkRightStart(line: string): number | undefined {
+  const header = line.match(HUNK_HEADER_RIGHT_START);
+  if (!header) return undefined;
+  return Number.parseInt(header[1] ?? '0', 10);
+}
+
 export function parsePatchLineSets(patch?: string): {
   changedLines: Set<number>;
   commentableLines: Set<number>;
@@ -13,73 +30,45 @@ export function parsePatchLineSets(patch?: string): {
   const commentableLines = new Set<number>();
   if (!patch) return { changedLines, commentableLines };
 
-  let currentRightLine = 0;
+  let rightLine = 0;
   for (const line of patch.split(/\r?\n/)) {
-    const hunkMatch = line.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
-    if (hunkMatch) {
-      currentRightLine = Number.parseInt(hunkMatch[1] ?? '0', 10);
+    const hunkStart = hunkRightStart(line);
+    if (hunkStart !== undefined) {
+      rightLine = hunkStart;
       continue;
     }
-    if (currentRightLine <= 0) continue;
-
-    if (line.startsWith('+')) {
-      changedLines.add(currentRightLine);
-      commentableLines.add(currentRightLine);
-      currentRightLine++;
-    } else if (line.startsWith('-')) {
-      // Deletion exists only on the LEFT side; keep right-side cursor unchanged.
-    } else if (line.startsWith(' ')) {
-      commentableLines.add(currentRightLine);
-      currentRightLine++;
-    } else if (line.startsWith('\\')) {
-      // "\ No newline at end of file" marker; ignore.
-    }
+    const isAddition = line.startsWith('+');
+    const isContext = line.startsWith(' ');
+    // Deletions exist only on the LEFT side; the "\ No newline at end of file" marker is ignored.
+    if (rightLine <= 0 || (!isAddition && !isContext)) continue;
+    if (isAddition) changedLines.add(rightLine);
+    commentableLines.add(rightLine);
+    rightLine++;
   }
   return { changedLines, commentableLines };
 }
 
-/** Parses a GitHub unified diff patch into valid 1-based RIGHT-side commentable line numbers. */
-export function parsePatchRightLines(patch?: string): Set<number> {
-  return parsePatchLineSets(patch).commentableLines;
+function totalChangesOf(file: GitHubPrFile): number {
+  return (file.changes ?? 0) + (file.additions ?? 0) + (file.deletions ?? 0);
 }
 
-/** Classifies a GitHub PR file entry into diff-tracked vs 0-line whole-file review categories. */
-export function classifyPrFile(file: {
-  filename: string;
-  status: string;
-  patch?: string;
-  additions?: number;
-  deletions?: number;
-  changes?: number;
-}): PrFileDiff {
-  const filePath = toPosixPath(file.filename);
+function classify(file: GitHubPrFile, changedLineCount: number): PrFileClassification {
+  if (file.status === 'removed') return 'removed';
+  if (file.patch !== undefined) return changedLineCount === 0 ? 'deletions-only' : 'diff';
+  const totalChanges = totalChangesOf(file);
+  if (file.status === 'renamed' && totalChanges === 0) return 'renamed';
+  if (totalChanges > 0) return 'patch-omitted';
+  return 'binary';
+}
+
+export function classifyPrFile(file: GitHubPrFile): PrFileDiff {
   const { changedLines, commentableLines } = parsePatchLineSets(file.patch);
-  const totalChanges = (file.changes ?? 0) + (file.additions ?? 0) + (file.deletions ?? 0);
-
-  let classification: PrFileClassification = 'diff';
-  let isBinary = false;
-
-  if (file.status === 'removed') {
-    classification = 'removed';
-  } else if (file.patch === undefined) {
-    if (file.status === 'renamed' && totalChanges === 0) {
-      classification = 'renamed';
-    } else if (totalChanges > 0) {
-      classification = 'patch-omitted';
-    } else {
-      isBinary = true;
-      classification = 'binary';
-    }
-  } else if (changedLines.size === 0) {
-    classification = 'deletions-only';
-  }
-
   return {
-    filePath,
+    filePath: toPosixPath(file.filename),
     status: file.status,
-    isBinary,
-    classification,
+    classification: classify(file, changedLines.size),
     changedLines,
     commentableLines,
+    ...(file.previous_filename ? { previousPath: toPosixPath(file.previous_filename) } : {}),
   };
 }

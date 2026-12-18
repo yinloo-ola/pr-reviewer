@@ -1,8 +1,13 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { checkoutPrBranch, getRepoContext, type GitRunner, type RepoContext } from '../core/gitCli';
+import { checkoutPrBranch, getRepoContext, type RepoContext } from '../core/gitCli';
 import { GitHubClient, matchOpenPr } from '../core/githubClient';
 import type { PrContext, PrSummary } from '../core/types';
+import { errorMessage } from '../core/errors';
+
+const FETCH_AND_CHECKOUT = 'Fetch & Checkout PR';
+const CONTINUE_ON_LOCAL_FILES = 'Continue on Local Files';
+const SHORT_SHA_LENGTH = 7;
 
 export function resolveActiveWorkspacePath(): string | undefined {
   const activeUri = vscode.window.activeTextEditor?.document.uri;
@@ -17,6 +22,11 @@ export function resolveActiveWorkspacePath(): string | undefined {
 export interface PrSessionResult {
   repo: RepoContext;
   pr?: PrContext;
+  lookupFailed?: boolean;
+}
+
+function shortSha(sha: string): string {
+  return sha.slice(0, SHORT_SHA_LENGTH);
 }
 
 function formatPrQuickPickItem(pr: PrSummary, repo: RepoContext) {
@@ -28,7 +38,13 @@ function formatPrQuickPickItem(pr: PrSummary, repo: RepoContext) {
   };
 }
 
-async function resolveRepoOrShowError(runGit?: GitRunner, knownRepo?: RepoContext): Promise<RepoContext | undefined> {
+async function pickPr(prs: PrSummary[], repo: RepoContext, placeHolder: string): Promise<PrSummary | undefined> {
+  const items = prs.map((pr) => formatPrQuickPickItem(pr, repo));
+  const pick = await vscode.window.showQuickPick(items, { placeHolder });
+  return pick?.pr;
+}
+
+async function resolveRepoOrShowError(knownRepo?: RepoContext): Promise<RepoContext | undefined> {
   if (knownRepo) return knownRepo;
   const cwd = resolveActiveWorkspacePath();
   if (!cwd) {
@@ -36,105 +52,99 @@ async function resolveRepoOrShowError(runGit?: GitRunner, knownRepo?: RepoContex
     return undefined;
   }
   try {
-    return await getRepoContext(cwd, runGit);
+    return await getRepoContext(cwd);
   } catch (err) {
-    vscode.window.showErrorMessage(err instanceof Error ? err.message : String(err));
+    vscode.window.showErrorMessage(errorMessage(err));
     return undefined;
   }
 }
 
-/**
- * Resolves the local git repository and auto-detects a matching open PR.
- * Returns `{ repo, pr: undefined }` when no open PR matches (local/offline fallback).
- */
+async function loadSession(client: GitHubClient, repo: RepoContext, summary: PrSummary): Promise<PrSessionResult> {
+  const pr = await client.loadPrContext(repo.owner, repo.repo, summary);
+  return { repo, pr };
+}
+
 export async function detectPrSession(
   client: GitHubClient,
-  runGit?: GitRunner,
-  knownRepo?: RepoContext
+  knownRepo?: RepoContext,
+  { quiet = false }: { quiet?: boolean } = {}
 ): Promise<PrSessionResult | undefined> {
-  const repo = await resolveRepoOrShowError(runGit, knownRepo);
+  const repo = await resolveRepoOrShowError(knownRepo);
   if (!repo) return undefined;
-
   try {
-    const openPrs = await client.findOpenPrsForBranch(repo.owner, repo.repo, repo.branch);
-    const result = matchOpenPr(openPrs, {
-      owner: repo.owner,
-      branch: repo.branch,
-      headSha: repo.headSha,
-    });
-
-    let chosen = result.matched;
-    if (!chosen && result.candidates.length > 1) {
-      const pick = await vscode.window.showQuickPick(
-        result.candidates.map((p) => formatPrQuickPickItem(p, repo)),
-        { placeHolder: 'Multiple fork PRs match this branch. Select one to review:' }
-      );
-      chosen = pick?.pr;
-    }
-
-    if (!chosen) {
-      vscode.window.showInformationMessage(
-        `No open PR found for "${repo.branch}" in ${repo.owner}/${repo.repo}. Using local:${repo.branch} mode.`
-      );
-      return { repo };
-    }
-
-    const pr = await client.loadPrContext(repo.owner, repo.repo, chosen);
-    return { repo, pr };
+    return await detectPrForBranch(client, repo, quiet);
   } catch (err) {
-    vscode.window.showWarningMessage(
-      `GitHub PR lookup unavailable (${err instanceof Error ? err.message : String(err)}). Using local:${repo.branch} mode.`
-    );
-    return { repo };
+    if (!quiet) {
+      vscode.window.showWarningMessage(
+        `GitHub PR lookup unavailable (${errorMessage(err)}). Using local:${repo.branch} mode.`
+      );
+    }
+    return { repo, lookupFailed: true };
   }
 }
 
-/**
- * Prompts the user to pick an open PR in the repository.
- * If local `HEAD` differs from the selected PR's `headSha`, offers optional `git fetch` + checkout.
- */
+async function detectPrForBranch(client: GitHubClient, repo: RepoContext, quiet: boolean): Promise<PrSessionResult> {
+  const openPrs = await client.findOpenPrsForBranch(repo.owner, repo.repo, repo.branch);
+  const match = matchOpenPr(openPrs, { owner: repo.owner, branch: repo.branch, headSha: repo.headSha });
+  const isAmbiguous = !match.matched && match.candidates.length > 1;
+  if (isAmbiguous && quiet) return { repo, lookupFailed: true };
+
+  const placeHolder = 'Multiple fork PRs match this branch. Select one to review:';
+  const chosen = isAmbiguous ? await pickPr(match.candidates, repo, placeHolder) : match.matched;
+  if (!chosen) {
+    if (!quiet) showLocalModeNotice(repo);
+    return { repo };
+  }
+  return loadSession(client, repo, chosen);
+}
+
+function showLocalModeNotice(repo: RepoContext): void {
+  vscode.window.showInformationMessage(
+    `No open PR found for "${repo.branch}" in ${repo.owner}/${repo.repo}. Using local:${repo.branch} mode.`
+  );
+}
+
 export async function selectPrInteractively(
   client: GitHubClient,
-  runGit?: GitRunner
+  knownRepo?: RepoContext
 ): Promise<PrSessionResult | undefined> {
-  const repo = await resolveRepoOrShowError(runGit);
+  const repo = await resolveRepoOrShowError(knownRepo);
   if (!repo) return undefined;
 
   const openPrs = await client.listOpenPrs(repo.owner, repo.repo);
   if (openPrs.length === 0) {
-    vscode.window.showInformationMessage(`No open PRs found in ${repo.owner}/${repo.repo}. Using local:${repo.branch} mode.`);
+    vscode.window.showInformationMessage(
+      `No open PRs found in ${repo.owner}/${repo.repo}. Using local:${repo.branch} mode.`
+    );
     return { repo };
   }
 
-  let selectedSummary: PrSummary | undefined;
-  if (openPrs.length === 1 && openPrs[0]?.headSha === repo.headSha) {
-    selectedSummary = openPrs[0];
-  } else {
-    const pick = await vscode.window.showQuickPick(
-      openPrs.map((p) => formatPrQuickPickItem(p, repo)),
-      { placeHolder: `Select an open PR in ${repo.owner}/${repo.repo}` }
-    );
-    selectedSummary = pick?.pr;
-  }
+  const selected = await chooseOpenPr(openPrs, repo);
+  if (!selected) return undefined;
+  if (selected.headSha === repo.headSha) return loadSession(client, repo, selected);
+  return resolveHeadMismatch(client, repo, selected);
+}
 
-  if (!selectedSummary) return undefined;
+async function chooseOpenPr(openPrs: PrSummary[], repo: RepoContext): Promise<PrSummary | undefined> {
+  const onlyPr = openPrs.length === 1 ? openPrs[0] : undefined;
+  if (onlyPr?.headSha === repo.headSha) return onlyPr;
+  return pickPr(openPrs, repo, `Select an open PR in ${repo.owner}/${repo.repo}`);
+}
 
-  if (selectedSummary.headSha !== repo.headSha) {
-    const choice = await vscode.window.showWarningMessage(
-      `Local HEAD (${repo.headSha.slice(0, 7)}) differs from PR #${selectedSummary.pullNumber} (${selectedSummary.headSha.slice(0, 7)}).`,
-      'Fetch & Checkout PR',
-      'Continue on Local Files'
-    );
-    if (!choice) return undefined;
+async function resolveHeadMismatch(
+  client: GitHubClient,
+  repo: RepoContext,
+  selected: PrSummary
+): Promise<PrSessionResult | undefined> {
+  const choice = await vscode.window.showWarningMessage(
+    `Local HEAD (${shortSha(repo.headSha)}) differs from PR #${selected.pullNumber} (${shortSha(selected.headSha)}).`,
+    FETCH_AND_CHECKOUT,
+    CONTINUE_ON_LOCAL_FILES
+  );
+  if (!choice) return undefined;
+  if (choice !== FETCH_AND_CHECKOUT) return loadSession(client, repo, selected);
 
-    if (choice === 'Fetch & Checkout PR') {
-      await checkoutPrBranch(repo.repoRoot, selectedSummary.pullNumber, runGit);
-      const updatedRepo = await getRepoContext(repo.repoRoot, runGit);
-      const pr = await client.loadPrContext(updatedRepo.owner, updatedRepo.repo, selectedSummary);
-      return { repo: updatedRepo, pr };
-    }
-  }
-
-  const pr = await client.loadPrContext(repo.owner, repo.repo, selectedSummary);
-  return { repo, pr };
+  await checkoutPrBranch(repo.repoRoot, selected.pullNumber);
+  const updatedRepo = await getRepoContext(repo.repoRoot);
+  return loadSession(client, updatedRepo, selected);
 }

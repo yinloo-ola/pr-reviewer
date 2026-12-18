@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import type { MappedLineRange } from '../core/lineMap';
 import type { FileReviewSummary, LineRange, PrFileClassification, ReviewStatus } from '../core/types';
 
 const ZERO_LINE_LABELS: Record<Exclude<PrFileClassification, 'diff'>, string> = {
@@ -10,125 +11,265 @@ const ZERO_LINE_LABELS: Record<Exclude<PrFileClassification, 'diff'>, string> = 
   'patch-omitted': 'diff omitted',
 };
 
+const GROUP_LABELS: Record<ReviewStatus, string> = {
+  partial: 'Partially Reviewed',
+  unreviewed: 'Not Reviewed',
+  reviewed: 'Reviewed',
+};
+
+const GROUP_ORDER: ReviewStatus[] = ['partial', 'unreviewed', 'reviewed'];
+
+interface FolderProgress {
+  reviewed: number;
+  total: number;
+}
+
+function groupCollapsibleState(status: ReviewStatus): vscode.TreeItemCollapsibleState {
+  if (status === 'reviewed') return vscode.TreeItemCollapsibleState.Collapsed;
+  return vscode.TreeItemCollapsibleState.Expanded;
+}
+
 export class GroupNode extends vscode.TreeItem {
   constructor(
     public readonly status: ReviewStatus,
     public readonly files: FileReviewSummary[]
   ) {
-    const labels: Record<ReviewStatus, string> = {
-      partial: 'Partially Reviewed',
-      unreviewed: 'Not Reviewed',
-      reviewed: 'Reviewed',
-    };
-    super(
-      `${labels[status]} (${files.length})`,
-      status === 'reviewed'
-        ? vscode.TreeItemCollapsibleState.Collapsed
-        : vscode.TreeItemCollapsibleState.Expanded
-    );
+    super(`${GROUP_LABELS[status]} (${files.length})`, groupCollapsibleState(status));
     this.id = `group:${status}`;
     this.contextValue = 'reviewGroup';
   }
 }
 
+function hasUnreviewedRanges(summary: FileReviewSummary): boolean {
+  return summary.status !== 'reviewed' && summary.unreviewedRanges.length > 0;
+}
+
+function zeroLineTag(classification: FileReviewSummary['classification']): string | undefined {
+  if (classification === 'diff' || classification === 'offline') return undefined;
+  return ZERO_LINE_LABELS[classification];
+}
+
+function reviewedPercent(summary: FileReviewSummary): number {
+  if (summary.totalLines <= 0) return 0;
+  return Math.round((summary.reviewedLines / summary.totalLines) * 100);
+}
+
+function diffProgressText(summary: FileReviewSummary, unreviewedCount: number): string {
+  if (summary.status === 'reviewed') return '100%';
+  return `${reviewedPercent(summary)}% (${unreviewedCount} unreviewed)`;
+}
+
+function zeroLineTooltip(summary: FileReviewSummary, tag: string): string {
+  const reviewState = summary.status === 'reviewed' ? 'marked reviewed' : 'not reviewed';
+  return `${summary.filePath} (${tag}) — ${reviewState}`;
+}
+
+function diffTooltip(summary: FileReviewSummary): string {
+  return `${summary.filePath} — ${summary.reviewedLines}/${summary.totalLines} lines reviewed`;
+}
+
+function statusIcon(status: ReviewStatus): vscode.ThemeIcon {
+  if (status === 'reviewed') return new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
+  if (status === 'partial') return new vscode.ThemeIcon('warning', new vscode.ThemeColor('editorWarning.foreground'));
+  return new vscode.ThemeIcon('circle-outline', new vscode.ThemeColor('descriptionForeground'));
+}
+
+function fileCollapsibleState(summary: FileReviewSummary): vscode.TreeItemCollapsibleState {
+  if (hasUnreviewedRanges(summary)) return vscode.TreeItemCollapsibleState.Collapsed;
+  return vscode.TreeItemCollapsibleState.None;
+}
+
 export class FileNode extends vscode.TreeItem {
-  constructor(public readonly summary: FileReviewSummary) {
-    super(
-      path.posix.basename(summary.filePath),
-      summary.status === 'partial'
-        ? vscode.TreeItemCollapsibleState.Collapsed
-        : vscode.TreeItemCollapsibleState.None
-    );
-
-    const dir = path.posix.dirname(summary.filePath);
-    const dirLabel = dir === '.' ? '' : dir;
-
-    if (summary.classification !== 'diff' && summary.classification !== 'offline') {
-      const tag = ZERO_LINE_LABELS[summary.classification];
-      this.description = dirLabel ? `${tag} · ${dirLabel}` : tag;
-      this.tooltip = `${summary.filePath} (${tag}) — ${summary.status === 'reviewed' ? 'marked reviewed' : 'not reviewed'}`;
-    } else {
-      const pct = summary.totalLines > 0 ? Math.round((summary.reviewedLines / summary.totalLines) * 100) : 0;
-      const statusText =
-        summary.status === 'reviewed'
-          ? '100%'
-          : `${pct}% (${summary.unreviewedRanges.length} unreviewed)`;
-      this.description = dirLabel ? `${statusText} · ${dirLabel}` : statusText;
-      this.tooltip = `${summary.filePath} — ${summary.reviewedLines}/${summary.totalLines} lines reviewed`;
-    }
-
+  constructor(
+    public readonly summary: FileReviewSummary,
+    unreviewedCount = summary.unreviewedRanges.length
+  ) {
+    super(path.posix.basename(summary.filePath), fileCollapsibleState(summary));
+    const tag = zeroLineTag(summary.classification);
+    this.description = tag ?? diffProgressText(summary, unreviewedCount);
+    this.tooltip = tag ? zeroLineTooltip(summary, tag) : diffTooltip(summary);
     this.id = `file:${summary.filePath}`;
     this.contextValue = 'reviewFile';
-    this.iconPath =
-      summary.status === 'reviewed'
-        ? new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'))
-        : summary.status === 'partial'
-          ? new vscode.ThemeIcon('warning', new vscode.ThemeColor('editorWarning.foreground'))
-          : new vscode.ThemeIcon('circle-outline', new vscode.ThemeColor('descriptionForeground'));
-
+    this.iconPath = statusIcon(summary.status);
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Open File Review Status',
-      arguments: [
-        summary.filePath,
-        undefined,
-        summary.status,
-        undefined,
-        summary.classification,
-      ],
+      arguments: [summary.filePath, summary.status, undefined, summary.classification],
     };
   }
 }
 
+function rangeLabel(range: LineRange): string {
+  if (range.startLine === range.endLine) return `Line ${range.startLine}`;
+  return `Lines ${range.startLine}–${range.endLine}`;
+}
+
+function rangeNodeId(filePath: string, displayRange: LineRange, prRange: LineRange): string {
+  const base = `range:${filePath}:${displayRange.startLine}-${displayRange.endLine}`;
+  const isUnshifted = displayRange.startLine === prRange.startLine && displayRange.endLine === prRange.endLine;
+  return isUnshifted ? base : `${base}@${prRange.startLine}-${prRange.endLine}`;
+}
+
 export class RangeNode extends vscode.TreeItem {
-  constructor(filePath: string, range: LineRange) {
-    const label =
-      range.startLine === range.endLine
-        ? `Line ${range.startLine}`
-        : `Lines ${range.startLine}–${range.endLine}`;
-    super(label, vscode.TreeItemCollapsibleState.None);
-    this.id = `range:${filePath}:${range.startLine}-${range.endLine}`;
+  constructor(filePath: string, displayRange: LineRange, prRange: LineRange = displayRange) {
+    super(rangeLabel(displayRange), vscode.TreeItemCollapsibleState.None);
+    this.id = rangeNodeId(filePath, displayRange, prRange);
     this.description = 'Unreviewed';
     this.contextValue = 'reviewRange';
     this.iconPath = new vscode.ThemeIcon('arrow-right');
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Jump to Unreviewed Range',
-      arguments: [filePath, undefined, 'partial', range, 'diff'],
+      arguments: [filePath, 'partial', prRange, 'diff'],
     };
   }
 }
 
-type TreeNode = GroupNode | FileNode | RangeNode;
+export class FolderNode extends vscode.TreeItem {
+  constructor(
+    label: string,
+    public readonly status: ReviewStatus,
+    public readonly folderPath: string,
+    public readonly files: FileReviewSummary[],
+    progress: FolderProgress
+  ) {
+    super(label, vscode.TreeItemCollapsibleState.Expanded);
+    this.id = `folder:${status}:${folderPath}`;
+    this.contextValue = 'reviewFolder';
+    this.iconPath = new vscode.ThemeIcon('folder');
+    this.description = `${progress.reviewed}/${progress.total}`;
+    this.tooltip = `${folderPath}: ${progress.reviewed} of ${progress.total} files reviewed`;
+  }
+}
 
-/** Sidebar TreeDataProvider grouping PR or local files by review completion status. */
+type TreeNode = GroupNode | FolderNode | FileNode | RangeNode;
+
+function pathBelow(dir: string, filePath: string): string {
+  return dir ? filePath.slice(dir.length + 1) : filePath;
+}
+
+function firstFolderOf(relativePath: string): string | undefined {
+  const slash = relativePath.indexOf('/');
+  return slash < 0 ? undefined : relativePath.slice(0, slash);
+}
+
+function joinFolder(parentDir: string, folder: string): string {
+  return parentDir ? `${parentDir}/${folder}` : folder;
+}
+
+function onlySubfolderHoldingAll(dir: string, files: FileReviewSummary[]): string | undefined {
+  let shared: string | undefined;
+  for (const file of files) {
+    const folder = firstFolderOf(pathBelow(dir, file.filePath));
+    if (folder === undefined) return undefined;
+    if (shared !== undefined && folder !== shared) return undefined;
+    shared = folder;
+  }
+  return shared;
+}
+
+interface CollapsedFolder {
+  folderPath: string;
+  suffix: string;
+}
+
+function collapseSingleChildChain(startPath: string, files: FileReviewSummary[]): CollapsedFolder {
+  let folderPath = startPath;
+  let suffix = '';
+  let next = onlySubfolderHoldingAll(folderPath, files);
+  while (next) {
+    folderPath += `/${next}`;
+    suffix += `/${next}`;
+    next = onlySubfolderHoldingAll(folderPath, files);
+  }
+  return { folderPath, suffix };
+}
+
+function splitByFirstFolder(dir: string, files: FileReviewSummary[]) {
+  const directFiles: FileReviewSummary[] = [];
+  const filesByFolder = new Map<string, FileReviewSummary[]>();
+  for (const file of files) {
+    const folder = firstFolderOf(pathBelow(dir, file.filePath));
+    if (folder === undefined) {
+      directFiles.push(file);
+      continue;
+    }
+    filesByFolder.set(folder, [...(filesByFolder.get(folder) ?? []), file]);
+  }
+  return { directFiles, filesByFolder };
+}
+
+function groupByStatus(summaries: FileReviewSummary[]): GroupNode[] {
+  const groups: GroupNode[] = [];
+  for (const status of GROUP_ORDER) {
+    const files = summaries.filter((summary) => summary.status === status);
+    if (files.length > 0) groups.push(new GroupNode(status, files));
+  }
+  return groups;
+}
+
+function ancestorFolders(filePath: string): string[] {
+  const folders: string[] = [];
+  for (let dir = path.posix.dirname(filePath); dir !== '.'; dir = path.posix.dirname(dir)) {
+    folders.push(dir);
+  }
+  return folders;
+}
+
+function countFolderProgress(summaries: FileReviewSummary[]): Map<string, FolderProgress> {
+  const progressByFolder = new Map<string, FolderProgress>();
+  for (const summary of summaries) {
+    for (const folder of ancestorFolders(summary.filePath)) {
+      const progress = progressByFolder.get(folder) ?? { reviewed: 0, total: 0 };
+      progress.total++;
+      if (summary.status === 'reviewed') progress.reviewed++;
+      progressByFolder.set(folder, progress);
+    }
+  }
+  return progressByFolder;
+}
+
+export interface TreeDriftAdapter {
+  displayRangesOf(filePath: string, prRanges: readonly LineRange[]): MappedLineRange[];
+  ensureFileMapped(filePath: string): Promise<void>;
+}
+
 export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<TreeNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private cachedGroups: GroupNode[] = [];
+  private wholePrFolderProgress = new Map<string, FolderProgress>();
+  private readonly expandingFiles = new Set<string>();
 
-  constructor(private readonly getSummaries: () => Promise<FileReviewSummary[]>) {}
+  constructor(
+    private readonly getSummaries: () => Promise<FileReviewSummary[]>,
+    private readonly onLoaded?: (summaries: readonly FileReviewSummary[]) => void,
+    private readonly drift?: TreeDriftAdapter
+  ) {}
+
+  get hasLoaded(): boolean {
+    return this.cachedGroups.length > 0;
+  }
+
+  isExpanding(filePath: string): boolean {
+    return this.expandingFiles.has(filePath);
+  }
 
   refresh(target?: TreeNode): void {
     this._onDidChangeTreeData.fire(target);
   }
 
-  /** Updates a single file summary in place when its status group is unchanged, avoiding a full tree rebuild. */
   refreshForFile(updatedSummary: FileReviewSummary): void {
-    const group = this.cachedGroups.find((g) => g.files.some((f) => f.filePath === updatedSummary.filePath));
-    if (group && group.status === updatedSummary.status) {
-      const idx = group.files.findIndex((f) => f.filePath === updatedSummary.filePath);
-      if (idx >= 0) {
-        group.files[idx] = updatedSummary;
-        this._onDidChangeTreeData.fire(group);
-        return;
-      }
+    const isUpdatedFile = (file: FileReviewSummary) => file.filePath === updatedSummary.filePath;
+    const unchangedGroup = this.cachedGroups.find(
+      (group) => group.status === updatedSummary.status && group.files.some(isUpdatedFile)
+    );
+    if (!unchangedGroup) {
+      this._onDidChangeTreeData.fire();
+      return;
     }
-    this._onDidChangeTreeData.fire();
-  }
-
-  getGroupForStatus(status: ReviewStatus): GroupNode | undefined {
-    return this.cachedGroups.find((g) => g.status === status);
+    unchangedGroup.files[unchangedGroup.files.findIndex(isUpdatedFile)] = updatedSummary;
+    this._onDidChangeTreeData.fire(unchangedGroup);
   }
 
   getTreeItem(element: TreeNode): vscode.TreeItem {
@@ -136,28 +277,57 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
-    if (!element) {
-      const summaries = await this.getSummaries();
-      const partial = summaries.filter((s) => s.status === 'partial');
-      const unreviewed = summaries.filter((s) => s.status === 'unreviewed');
-      const reviewed = summaries.filter((s) => s.status === 'reviewed');
-
-      const groups: GroupNode[] = [];
-      if (partial.length > 0) groups.push(new GroupNode('partial', partial));
-      if (unreviewed.length > 0) groups.push(new GroupNode('unreviewed', unreviewed));
-      if (reviewed.length > 0) groups.push(new GroupNode('reviewed', reviewed));
-      this.cachedGroups = groups;
-      return groups;
+    if (!element) return this.loadStatusGroups();
+    if (element instanceof GroupNode) return this.childrenOf(element.status, '', element.files);
+    if (element instanceof FolderNode) return this.childrenOf(element.status, element.folderPath, element.files);
+    if (element instanceof FileNode && hasUnreviewedRanges(element.summary)) {
+      const { filePath, unreviewedRanges } = element.summary;
+      await this.ensureMappedDuringExpand(filePath);
+      return this.mappedRangesOf(filePath, unreviewedRanges).map(
+        ({ displayRange, prRange }) => new RangeNode(filePath, displayRange, prRange)
+      );
     }
-
-    if (element instanceof GroupNode) {
-      return element.files.map((f) => new FileNode(f));
-    }
-
-    if (element instanceof FileNode && element.summary.status === 'partial') {
-      return element.summary.unreviewedRanges.map((r) => new RangeNode(element.summary.filePath, r));
-    }
-
     return [];
+  }
+
+  private async ensureMappedDuringExpand(filePath: string): Promise<void> {
+    if (!this.drift) return;
+    this.expandingFiles.add(filePath);
+    try {
+      await this.drift.ensureFileMapped(filePath);
+    } finally {
+      this.expandingFiles.delete(filePath);
+    }
+  }
+
+  private mappedRangesOf(filePath: string, prRanges: readonly LineRange[]): MappedLineRange[] {
+    if (!this.drift) return prRanges.map((range) => ({ displayRange: range, prRange: range }));
+    return this.drift.displayRangesOf(filePath, prRanges);
+  }
+
+  private async loadStatusGroups(): Promise<GroupNode[]> {
+    const summaries = await this.getSummaries();
+    this.cachedGroups = groupByStatus(summaries);
+    this.wholePrFolderProgress = countFolderProgress(summaries);
+    this.onLoaded?.(summaries);
+    return this.cachedGroups;
+  }
+
+  private childrenOf(status: ReviewStatus, dir: string, files: FileReviewSummary[]): TreeNode[] {
+    const { directFiles, filesByFolder } = splitByFirstFolder(dir, files);
+    const sortedFolders = [...filesByFolder.keys()].sort();
+    const folderNodes = sortedFolders.map((folder) => this.folderNode(status, dir, folder, filesByFolder.get(folder)!));
+    return [...folderNodes, ...directFiles.map((file) => this.fileNode(file))];
+  }
+
+  private fileNode(summary: FileReviewSummary): FileNode {
+    const count = this.mappedRangesOf(summary.filePath, summary.unreviewedRanges).length;
+    return new FileNode(summary, count);
+  }
+
+  private folderNode(status: ReviewStatus, parentDir: string, folder: string, files: FileReviewSummary[]): FolderNode {
+    const { folderPath, suffix } = collapseSingleChildChain(joinFolder(parentDir, folder), files);
+    const progress = this.wholePrFolderProgress.get(folderPath) ?? { reviewed: 0, total: files.length };
+    return new FolderNode(folder + suffix, status, folderPath, files, progress);
   }
 }
