@@ -1,0 +1,149 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import type * as vscode from 'vscode';
+
+const execFileAsync = promisify(execFile);
+const SECRET_KEY = 'prReview.githubToken';
+
+export interface SecretStorageLike {
+  get(key: string): Thenable<string | undefined> | Promise<string | undefined>;
+  store(key: string, value: string): Thenable<void> | Promise<void>;
+  delete(key: string): Thenable<void> | Promise<void>;
+}
+
+export interface TokenResolverDeps {
+  getEnvToken: () => string | undefined;
+  getGhToken: () => Promise<string | undefined>;
+  secrets?: SecretStorageLike;
+  promptForToken: (prompt: string) => Promise<string | undefined>;
+  notify: (message: string) => void;
+}
+
+type TokenSource = 'override' | 'env' | 'secrets' | 'gh' | 'memory';
+
+/**
+ * Resolves GitHub PATs across `GITHUB_TOKEN`, `context.secrets`, `gh auth token`, and interactive prompt.
+ * Never persists tokens into plaintext `workspaceState`, and tracks an in-memory session override on `401`.
+ */
+export class TokenResolver {
+  private memoryPat: string | undefined;
+  private sessionOverride: string | undefined;
+  private ignoreEnv = false;
+  private ignoreGh = false;
+  private lastSource: TokenSource | undefined;
+
+  constructor(private readonly deps: TokenResolverDeps) {}
+
+  async getToken(): Promise<string | undefined> {
+    if (this.sessionOverride) {
+      this.lastSource = 'override';
+      return this.sessionOverride;
+    }
+
+    if (!this.ignoreEnv) {
+      const envToken = this.deps.getEnvToken()?.trim();
+      if (envToken) {
+        this.lastSource = 'env';
+        return envToken;
+      }
+    }
+
+    if (this.deps.secrets) {
+      try {
+        const stored = (await this.deps.secrets.get(SECRET_KEY))?.trim();
+        if (stored) {
+          this.lastSource = 'secrets';
+          return stored;
+        }
+      } catch {
+        // Strip-down fork threw on secrets.get; fall through safely.
+      }
+    }
+
+    if (!this.ignoreGh) {
+      const ghToken = (await this.deps.getGhToken())?.trim();
+      if (ghToken) {
+        this.lastSource = 'gh';
+        return ghToken;
+      }
+    }
+
+    if (this.memoryPat) {
+      this.lastSource = 'memory';
+      return this.memoryPat;
+    }
+
+    const entered = (await this.deps.promptForToken('Enter GitHub Personal Access Token (repo scope)'))?.trim();
+    if (!entered) return undefined;
+
+    await this.persistToken(entered);
+    return entered;
+  }
+
+  /** Clears stale secret/memory credentials after a `401` and prompts for a fresh PAT. */
+  async handleUnauthorized(): Promise<string | undefined> {
+    if (this.lastSource === 'env') this.ignoreEnv = true;
+    if (this.lastSource === 'gh') this.ignoreGh = true;
+
+    this.sessionOverride = undefined;
+    this.memoryPat = undefined;
+
+    if (this.deps.secrets) {
+      try {
+        await this.deps.secrets.delete(SECRET_KEY);
+      } catch {
+        // Ignore if fork's secrets implementation fails on delete.
+      }
+    }
+
+    this.deps.notify('GitHub rejected the token (401 Unauthorized). Please enter a valid Personal Access Token.');
+    const entered = (await this.deps.promptForToken('Re-enter GitHub Personal Access Token (401 Unauthorized)'))?.trim();
+    if (!entered) return undefined;
+
+    this.sessionOverride = entered;
+    await this.persistToken(entered);
+    this.lastSource = 'override';
+    return entered;
+  }
+
+  private async persistToken(token: string): Promise<void> {
+    if (this.deps.secrets) {
+      try {
+        await this.deps.secrets.store(SECRET_KEY, token);
+        this.lastSource = 'secrets';
+        return;
+      } catch {
+        // Fall through to memory-only storage.
+      }
+    }
+    this.memoryPat = token;
+    this.lastSource = 'memory';
+    this.deps.notify(
+      'SecretStorage is unavailable in this editor; keeping your GitHub token in memory for this session only.'
+    );
+  }
+}
+
+async function readGhCliToken(): Promise<string | undefined> {
+  try {
+    const { stdout } = await execFileAsync('gh', ['auth', 'token'], { timeout: 2500 });
+    return stdout.trim() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function createVscodeTokenResolver(
+  vscodeApi: typeof vscode,
+  context: vscode.ExtensionContext
+): TokenResolver {
+  return new TokenResolver({
+    getEnvToken: () => process.env.GITHUB_TOKEN,
+    getGhToken: readGhCliToken,
+    secrets: (context as Partial<vscode.ExtensionContext>).secrets,
+    promptForToken: async (prompt) => vscodeApi.window.showInputBox({ prompt, password: true }),
+    notify: (msg) => {
+      void vscodeApi.window.showInformationMessage(msg);
+    },
+  });
+}
