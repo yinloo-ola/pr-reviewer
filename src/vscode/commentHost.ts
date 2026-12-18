@@ -7,7 +7,7 @@ export interface CommentHostCallbacks {
   resolveFileKey: (docOrUri: vscode.TextDocument | vscode.Uri) => string | undefined;
   resolveRepoRoot: () => string | undefined;
   getActivePr: () => PrContext | undefined;
-  getPendingComments: () => PendingComment[];
+  getPendingComments: () => readonly PendingComment[];
   onDeleteComment: (commentId: string) => Promise<void>;
 }
 
@@ -23,6 +23,8 @@ export class CommentHost implements vscode.Disposable {
   private readonly controller: vscode.CommentController | undefined;
   private readonly fallbackDecoration: vscode.TextEditorDecorationType;
   private readonly threadsByKey = new Map<string, vscode.CommentThread>();
+  private revision = 0;
+  private readonly renderedKeyByEditor = new WeakMap<vscode.TextEditor, string>();
 
   constructor(private readonly callbacks: CommentHostCallbacks) {
     this.fallbackDecoration = vscode.window.createTextEditorDecorationType({
@@ -59,13 +61,20 @@ export class CommentHost implements vscode.Disposable {
   }
 
   /** Reconciles visible editors and native comment threads with persisted pending comments. */
-  syncAll(): void {
+  syncAll(markDirty = true): void {
+    if (markDirty) this.revision++;
     const comments = this.callbacks.getPendingComments();
     if (this.controller) {
-      this.syncNativeThreads(comments);
+      if (markDirty) this.syncNativeThreads(comments);
       return;
     }
-    this.syncFallbackDecorations(comments);
+    this.syncFallbackDecorations(comments, markDirty);
+  }
+
+  /** Syncs fallback decorations for the active/visible editors only when not already rendered at current revision. */
+  syncVisibleEditorsIfNeeded(): void {
+    if (this.controller) return;
+    this.syncFallbackDecorations(this.callbacks.getPendingComments(), false);
   }
 
   async deleteFromNativeComment(arg: unknown): Promise<void> {
@@ -79,7 +88,7 @@ export class CommentHost implements vscode.Disposable {
     }
   }
 
-  private syncNativeThreads(comments: PendingComment[]): void {
+  private syncNativeThreads(comments: readonly PendingComment[]): void {
     if (!this.controller) return;
     const root = this.callbacks.resolveRepoRoot();
     const desiredKeys = new Set<string>();
@@ -133,10 +142,15 @@ export class CommentHost implements vscode.Disposable {
     }
   }
 
-  private syncFallbackDecorations(comments: PendingComment[]): void {
+  private syncFallbackDecorations(comments: readonly PendingComment[], force: boolean): void {
     for (const editor of getAllOpenEditors()) {
       const fileKey = this.callbacks.resolveFileKey(editor.document);
       if (!fileKey) continue;
+
+      const renderKey = `${fileKey}:${this.revision}`;
+      if (!force && this.renderedKeyByEditor.get(editor) === renderKey) {
+        continue;
+      }
 
       const fileComments = comments.filter((c) => c.filePath === fileKey);
       const options: vscode.DecorationOptions[] = fileComments.map((c) => {
@@ -155,6 +169,7 @@ export class CommentHost implements vscode.Disposable {
         };
       });
       editor.setDecorations(this.fallbackDecoration, options);
+      this.renderedKeyByEditor.set(editor, renderKey);
     }
   }
 

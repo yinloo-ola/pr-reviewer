@@ -236,6 +236,20 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       const docA = { uri: { scheme: 'file', fsPath: path.join(repo, 'a.ts') }, lineCount: 1 };
       const docB = { uri: { scheme: 'file', fsPath: path.join(repo, 'b.ts') }, lineCount: 1 };
 
+      let setDecCalls = 0;
+      const editorA = {
+        document: docA,
+        setDecorations: () => {
+          setDecCalls++;
+        },
+      };
+      const editorB = {
+        document: docB,
+        setDecorations: () => {
+          setDecCalls++;
+        },
+      };
+
       const vscodeStub = {
         Position: class { constructor(public line: number, public character: number) {} },
         Range: class { constructor(public start: any, public end?: any) {} },
@@ -260,8 +274,8 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
         Uri: { file: (p: string) => ({ scheme: 'file', fsPath: p }) },
         commands: { registerCommand: () => ({ dispose: () => {} }) },
         window: {
-          activeTextEditor: { document: docA, setDecorations: () => {} },
-          visibleTextEditors: [{ document: docA, setDecorations: () => {} }],
+          activeTextEditor: editorA,
+          visibleTextEditors: [editorA, editorB],
           createTextEditorDecorationType: () => ({ dispose: () => {} }),
           createTreeView: (id: string, opts: any) => {
             treeProviders.set(id, opts.treeDataProvider);
@@ -316,11 +330,13 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
       expect(g1.length).toBe(1);
       expect(g2.length).toBe(1);
 
-      // Switching tabs within the same repo must not trigger any tree refresh
+      // Switching tabs within the same repo must not trigger any tree refresh or redundant setDecorations
       refreshCount = 0;
-      for (const l of activeListeners) await l({ document: docB, setDecorations: () => {} });
+      setDecCalls = 0;
+      for (const l of activeListeners) await l(editorB);
       await new Promise((r) => setTimeout(r, 20));
       expect(refreshCount).toBe(0);
+      expect(setDecCalls).toBe(0);
     } finally {
       globalThis.fetch = origFetch;
       if (origToken === undefined) delete process.env.GITHUB_TOKEN;

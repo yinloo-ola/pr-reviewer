@@ -113,6 +113,20 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this._onDidChangeTreeData.fire(target);
   }
 
+  /** Updates a single file summary in place when its status group is unchanged, avoiding a full tree rebuild. */
+  refreshForFile(updatedSummary: FileReviewSummary): void {
+    const group = this.cachedGroups.find((g) => g.files.some((f) => f.filePath === updatedSummary.filePath));
+    if (group && group.status === updatedSummary.status) {
+      const idx = group.files.findIndex((f) => f.filePath === updatedSummary.filePath);
+      if (idx >= 0) {
+        group.files[idx] = updatedSummary;
+        this._onDidChangeTreeData.fire(group);
+        return;
+      }
+    }
+    this._onDidChangeTreeData.fire();
+  }
+
   getGroupForStatus(status: ReviewStatus): GroupNode | undefined {
     return this.cachedGroups.find((g) => g.status === status);
   }

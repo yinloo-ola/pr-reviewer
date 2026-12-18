@@ -136,7 +136,7 @@ export class ReviewSessionController implements vscode.Disposable {
     this.decorations = new DecorationManager(
       (doc) => this.resolveUriFileKey(doc),
       {
-        getReviewedRanges: (filePath) => this.store.getState(this.activeKey()).reviewedByFile[filePath] ?? [],
+        getReviewedRanges: (filePath) => this.store.getReviewedRanges(this.activeKey(), filePath),
         getUnreviewedRanges: (filePath) => this.getUnreviewedRangesForFile(filePath),
       }
     );
@@ -145,7 +145,7 @@ export class ReviewSessionController implements vscode.Disposable {
       resolveFileKey: (docOrUri) => this.resolveUriFileKey(docOrUri),
       resolveRepoRoot: () => this.activeRepoRoot ?? resolveActiveWorkspacePath(),
       getActivePr: () => this.activePr,
-      getPendingComments: () => this.store.getState(this.activeKey()).pendingComments,
+      getPendingComments: () => this.store.getPendingComments(this.activeKey()),
       onDeleteComment: async (commentId) => {
         await this.store.removePendingComment(this.activeKey(), commentId);
       },
@@ -332,18 +332,43 @@ export class ReviewSessionController implements vscode.Disposable {
   }
 
   private getUnreviewedRangesForFile(filePath: string): LineRange[] {
-    const state = this.store.getState(this.activeKey());
-    const reviewed = state.reviewedByFile[filePath] ?? [];
+    const key = this.activeKey();
+    const reviewed = this.store.getReviewedRanges(key, filePath);
     const prFile = this.activePr?.files.get(filePath);
     if (prFile) {
-      return computeFileSummary(filePath, reviewed, Array.from(prFile.commentableLines), {
+      const state = this.store.getState(key);
+      return computeFileSummary(filePath, [...reviewed], Array.from(prFile.commentableLines), {
         classification: prFile.classification,
         wholeFileReviewed: state.wholeFileReviewed[filePath],
       }).unreviewedRanges;
     }
     const openDoc = vscode.workspace.textDocuments.find((d) => this.resolveUriFileKey(d) === filePath);
     if (!openDoc) return [];
-    return computeContiguousFileSummary(filePath, reviewed, openDoc.lineCount).unreviewedRanges;
+    return computeContiguousFileSummary(filePath, [...reviewed], openDoc.lineCount).unreviewedRanges;
+  }
+
+  private computeSummaryForSingleFile(filePath: string): FileReviewSummary | undefined {
+    const key = this.activeKey();
+    const state = this.store.getState(key);
+    const reviewed = state.reviewedByFile[filePath] ?? [];
+    const prFile = this.activePr?.files.get(filePath);
+    if (prFile) {
+      return computeFileSummary(filePath, reviewed, Array.from(prFile.commentableLines), {
+        classification: prFile.classification,
+        wholeFileReviewed: state.wholeFileReviewed[filePath],
+      });
+    }
+    const openDoc = vscode.workspace.textDocuments.find((d) => this.resolveUriFileKey(d) === filePath);
+    if (openDoc) {
+      return computeContiguousFileSummary(filePath, reviewed, openDoc.lineCount);
+    }
+    const root = this.activeRepoRoot ?? resolveActiveWorkspacePath();
+    if (!root) return undefined;
+    try {
+      return computeContiguousFileSummary(filePath, reviewed, countFileLinesFast(path.join(root, filePath)));
+    } catch {
+      return undefined;
+    }
   }
 
   private async getSummaries(): Promise<FileReviewSummary[]> {
@@ -385,12 +410,20 @@ export class ReviewSessionController implements vscode.Disposable {
   }
 
   private refreshEditorVisuals(): void {
-    this.decorations.refreshAllVisible();
-    this.commentHost.syncAll();
+    this.decorations.refreshAllVisible(false);
+    this.commentHost.syncVisibleEditorsIfNeeded();
+  }
+
+  private refreshSingleFileUi(filePath: string): void {
+    this.decorations.refreshFile(filePath);
+    const updated = this.computeSummaryForSingleFile(filePath);
+    if (updated) this.treeProvider.refreshForFile(updated);
+    else this.treeProvider.refresh();
   }
 
   private refreshAllUi(): void {
-    this.refreshEditorVisuals();
+    this.decorations.refreshAllVisible(true);
+    this.commentHost.syncAll(true);
     this.treeProvider.refresh();
   }
 
@@ -535,7 +568,7 @@ export class ReviewSessionController implements vscode.Disposable {
     if (!filePath) return;
 
     await this.store.toggleFileRange(this.activeKey(), filePath, normalizeSelectionToOneBased(editor.selection));
-    this.refreshAllUi();
+    this.refreshSingleFileUi(filePath);
   }
 
   async resetPrState(): Promise<void> {
@@ -548,7 +581,8 @@ export class ReviewSessionController implements vscode.Disposable {
     if (confirm !== 'Reset') return;
 
     await this.store.resetReviewedState(this.activeKey());
-    this.refreshAllUi();
+    this.decorations.refreshAllVisible(true);
+    this.treeProvider.refresh();
   }
 
   async addComment(reply?: vscode.CommentReply): Promise<void> {
@@ -743,7 +777,7 @@ export class ReviewSessionController implements vscode.Disposable {
     } else {
       this.decorations.clearAmberForFile(filePath);
     }
-    this.refreshEditorVisuals();
+    this.decorations.refreshFile(filePath);
 
     if (status === 'reviewed' || unreviewedRanges.length === 0) {
       vscode.window.showInformationMessage(
@@ -781,14 +815,14 @@ export class ReviewSessionController implements vscode.Disposable {
     const prFile = this.activePr?.files.get(filePath);
     if (prFile && prFile.commentableLines.size === 0) {
       await this.store.toggleWholeFile(key, filePath);
-      this.refreshAllUi();
+      this.refreshSingleFileUi(filePath);
       return;
     }
 
-    const summary = (await this.getSummaries()).find((s) => s.filePath === filePath);
+    const summary = this.computeSummaryForSingleFile(filePath);
     if (!summary || summary.totalLines === 0) {
       await this.store.toggleWholeFile(key, filePath);
-      this.refreshAllUi();
+      this.refreshSingleFileUi(filePath);
       return;
     }
 
@@ -797,7 +831,7 @@ export class ReviewSessionController implements vscode.Disposable {
     } else {
       await this.store.markRangesReviewed(key, filePath, summary.unreviewedRanges);
     }
-    this.refreshAllUi();
+    this.refreshSingleFileUi(filePath);
   }
 
   dispose(): void {

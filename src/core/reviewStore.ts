@@ -50,6 +50,15 @@ export class ReviewStore {
     return cloneOrEmpty(this.readAll()[key]);
   }
 
+  /** Fast read-only accessors avoiding full state cloning on hot decoration/tree paths. */
+  getReviewedRanges(key: string, filePath: string): readonly LineRange[] {
+    return this.readAll()[key]?.reviewedByFile?.[filePath] ?? [];
+  }
+
+  getPendingComments(key: string): readonly PendingComment[] {
+    return this.readAll()[key]?.pendingComments ?? [];
+  }
+
   private mutateState<T>(key: string, mutator: (state: PrReviewState) => T): Promise<T> {
     const task = this.writeQueue.then(async () => {
       const all = { ...this.readAll() };
