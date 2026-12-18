@@ -83,6 +83,11 @@
       {
         "command": "prReview.toggleFileReviewed",
         "title": "PR Review: Toggle File Reviewed"
+      },
+      {
+        "command": "prReview.deleteThreadComment",
+        "title": "Delete Pending Comment",
+        "icon": "$(trash)"
       }
     ],
     "keybindings": [
@@ -131,6 +136,13 @@
         {
           "command": "prReview.toggleFileReviewed",
           "when": "view == prReview.reviewTree && viewItem =~ /^reviewFile/",
+          "group": "inline"
+        }
+      ],
+      "comments/comment/title": [
+        {
+          "command": "prReview.deleteThreadComment",
+          "when": "commentController == fork-pr-reviewer",
           "group": "inline"
         }
       ]

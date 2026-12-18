@@ -1,6 +1,11 @@
 import { classifyPrFile } from './diff';
 import type { PendingComment, PrContext, PrFileDiff, PrSummary, ReviewEvent } from './types';
 
+/** Returns pending comments whose file or 1-based line is outside the PR's commentable diff hunks. */
+export function validateCommentsAgainstPr(pr: PrContext, comments: PendingComment[]): PendingComment[] {
+  return comments.filter((c) => !pr.files.get(c.filePath)?.commentableLines.has(c.line));
+}
+
 export interface TokenProvider {
   getToken(): Promise<string | undefined>;
   onUnauthorized(): Promise<string | undefined>;
