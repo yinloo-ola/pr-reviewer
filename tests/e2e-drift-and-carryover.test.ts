@@ -88,6 +88,29 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
     expect(decorationCalls).toBe(0);
   });
 
+  test('marking a selection that ends on an empty line marks that line too', async () => {
+    const { repoRoot, subWorkspace } = createTrackedTempRepo();
+    const git = gitIn(repoRoot);
+    const hunkEndingInEmptyLine = ['export function greet(name: string) {', '  if (!name) {', '  }', '', '}', ''].join('\n');
+    writeFileSync(path.join(subWorkspace, 'src', 'index.ts'), hunkEndingInEmptyLine, 'utf8');
+    git(['commit', '-am', 'hunk ending in an empty line']);
+    const { vscodeMock, workspaceStore, editor } = await openPrFile(subWorkspace, git(['rev-parse', 'HEAD']), {
+      prFiles: [
+        {
+          filename: PR_FILE,
+          status: 'modified',
+          patch: '@@ -1,2 +1,5 @@\n export function greet(name: string) {\n+  if (!name) {\n+  }\n+\n }',
+        },
+      ],
+    });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await vscodeMock.commands.executeCommand('prReview.openUnreviewed', PR_FILE);
+
+    editor.selection = new vscodeMock.Selection(1, 0, 3, 0);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    expect(pr42(workspaceStore).reviewedByFile[PR_FILE]).toEqual([{ startLine: 2, endLine: 4 }]);
+  });
+
   test('local edits: highlights, marks and comments follow the code, not the PR line numbers', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const { vscodeMock, state, workspaceStore, editor } = await openPrFile(subWorkspace, headSha);

@@ -28,6 +28,14 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     });
   });
 
+  test('a selection ending on an empty line includes it: column 0 is the whole line', () => {
+    const lineThreeIsEmpty = (line: number) => line === 3;
+    const toEmptyLine = { start: { line: 0, character: 0 }, end: { line: 3, character: 0 } };
+    expect(normalizeSelectionToOneBased(toEmptyLine, lineThreeIsEmpty)).toEqual({ startLine: 1, endLine: 4 });
+    const toLineAfterIt = { start: { line: 0, character: 0 }, end: { line: 4, character: 0 } };
+    expect(normalizeSelectionToOneBased(toLineAfterIt, lineThreeIsEmpty)).toEqual({ startLine: 1, endLine: 4 });
+  });
+
   test('merges uncovered or partially covered selections, and subtracts/splits when 100% covered', () => {
     let ranges = toggleReviewedRange([], { startLine: 2, endLine: 4 });
     expect(ranges).toEqual([{ startLine: 2, endLine: 4 }]);

@@ -5,14 +5,18 @@ interface SelectionLike {
   end: { line: number; character: number };
 }
 
-// A selection ending at column 0 of a later line does not include that line.
-function endsAtStartOfLaterLine(selection: SelectionLike): boolean {
-  return selection.end.line > selection.start.line && selection.end.character === 0;
+// A selection ending at column 0 of a later line does not include that line,
+// unless the line is empty: column 0 is all of it, so selecting down onto it means it.
+function endsAtStartOfLaterLine(selection: SelectionLike, isEmptyLine: (line: number) => boolean): boolean {
+  return selection.end.line > selection.start.line && selection.end.character === 0 && !isEmptyLine(selection.end.line);
 }
 
-export function normalizeSelectionToOneBased(selection: SelectionLike): LineRange {
+export function normalizeSelectionToOneBased(
+  selection: SelectionLike,
+  isEmptyLine: (zeroBasedLine: number) => boolean = () => false
+): LineRange {
   const startLineZero = selection.start.line;
-  const endLineZero = endsAtStartOfLaterLine(selection) ? selection.end.line - 1 : selection.end.line;
+  const endLineZero = endsAtStartOfLaterLine(selection, isEmptyLine) ? selection.end.line - 1 : selection.end.line;
   return {
     startLine: startLineZero + 1,
     endLine: Math.max(startLineZero, endLineZero) + 1,

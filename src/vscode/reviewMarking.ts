@@ -34,7 +34,9 @@ export class ReviewMarking {
     const filePath = await this.loader.prepareFileAction(editor.document);
     if (!filePath) return;
     await this.session.drift.sync(editor.document);
-    const prLines = this.session.drift.prRangeOf(filePath, normalizeSelectionToOneBased(editor.selection));
+    const isEmptyLine = (line: number) => editor.document.lineAt(line).text.trim() === '';
+    const selectedLines = normalizeSelectionToOneBased(editor.selection, isEmptyLine);
+    const prLines = this.session.drift.prRangeOf(filePath, selectedLines);
     if (!prLines) {
       vscode.window.showInformationMessage('The selected lines are local edits; they are not in the pull request yet.');
       return;
