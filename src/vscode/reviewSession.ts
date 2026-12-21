@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { errorMessage } from '../core/errors';
 import { toPosixPath } from '../core/diff';
 import { normalizeRepoRelativePath, readFileAtGitRef, type RepoContext } from '../core/gitCli';
 import { GitHubClient } from '../core/githubClient';
@@ -33,7 +34,11 @@ export class ReviewSession {
   private _lookedUpBranchKey: string | undefined;
 
   constructor(context: vscode.ExtensionContext, onLinesMoved: (filePath: string) => void) {
-    this.store = new ReviewStore(context.workspaceState);
+    this.store = new ReviewStore(context.workspaceState, undefined, (error) => {
+      vscode.window.showWarningMessage(
+        `Could not save review progress (${errorMessage(error)}). This window keeps it and saves it again with your next change.`
+      );
+    });
     this.prCache = new PrCache(context.workspaceState);
     void this.prCache.removeLegacyVersions();
     this.tokens = createVscodeTokenResolver(vscode, secretStorageIfSupported(context));

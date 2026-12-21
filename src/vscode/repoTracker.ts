@@ -1,4 +1,4 @@
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { getLocalBranch, getRepoContext, resolveRepoRoot, type RepoContext } from '../core/gitCli';
@@ -26,6 +26,21 @@ function directoryOf(targetPath: string): string {
 
 function hasOwnGitEntry(dir: string): boolean {
   return existsSync(path.join(dir, '.git'));
+}
+
+// Git rewrites HEAD (new inode) whenever the checkout changes branch or detached commit.
+function headStampOf(repoRoot: string): string | undefined {
+  try {
+    const dotGit = path.join(repoRoot, '.git');
+    // A worktree or submodule has a .git file: "gitdir: <path>".
+    const gitDir = statSync(dotGit).isDirectory()
+      ? dotGit
+      : path.resolve(repoRoot, readFileSync(dotGit, 'utf8').replace(/^gitdir:/, '').trim());
+    const head = statSync(path.join(gitDir, 'HEAD'));
+    return `${repoRoot}|${head.ino}|${head.mtimeMs}|${head.size}`;
+  } catch {
+    return undefined;
+  }
 }
 
 function isFilesystemRoot(dir: string): boolean {
@@ -58,6 +73,8 @@ export class RepoTracker {
   private activeBranch = NO_BRANCH;
   private cachedGithubContext: RepoContext | undefined;
   private latestSwitchId = 0;
+  // HEAD as it was when the active branch was last read from git.
+  private headWhenBranchRead: string | undefined;
   private readonly rootByDir = new Map<string, string>();
   private readonly inFlightLookupByDir = new Map<string, Promise<RepoLookup | undefined>>();
 
@@ -111,17 +128,20 @@ export class RepoTracker {
   }
 
   setActive(repoRoot: string, branch: string, repoCtx?: RepoContext): void {
+    this.headWhenBranchRead = undefined;
     this.updateActive(repoRoot, branch, repoCtx);
   }
 
+  // Runs before every command and tree load, so git runs only when HEAD changed since the last read.
   async syncCheckedOutBranch(): Promise<void> {
     const root = this.activeRoot;
     if (!root) return;
-    // ponytail: one git rev-parse per command/tree load; swap for a .git/HEAD watcher if it shows in profiles.
+    const head = headStampOf(root);
+    if (head && head === this.headWhenBranchRead) return;
     const branch = await getLocalBranch(root).catch(() => undefined);
-    if (branch && this.activeRoot === root && this.updateActive(root, branch)) {
-      this.onRepoOrBranchChanged();
-    }
+    if (!branch || this.activeRoot !== root) return;
+    this.headWhenBranchRead = head;
+    if (this.updateActive(root, branch)) this.onRepoOrBranchChanged();
   }
 
   private updateActive(repoRoot: string, branch: string, repoCtx?: RepoContext): boolean {

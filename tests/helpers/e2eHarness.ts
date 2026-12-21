@@ -81,10 +81,6 @@ export async function filesIn(tree: any, node: any): Promise<any[]> {
 export const findCommentMarks = (state: MockState, editor: any) =>
   [...state.decorationsByEditor.get(editor)!.values()].find((ranges: any[]) => ranges[0]?.renderOptions);
 
-export const copyPersistedState = (from: Map<string, any>, to: Map<string, any>) => {
-  for (const [key, value] of from) to.set(key, structuredClone(value));
-};
-
 export const gitSpawns: string[][] = [];
 const countingChildProcess = (() => {
   const real = createRequire(import.meta.url)('node:child_process');

@@ -4,7 +4,6 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
-  copyPersistedState,
   filesIn,
   gitIn,
   gitSpawns,
@@ -41,8 +40,10 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     const cache = first.workspaceStore.get('prReview.prCache.v2');
     expect(Object.keys(cache ?? {}).length).toBe(1);
 
-    const second = await openPrFile(subWorkspace, headSha, { offline: true });
-    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    const second = await openPrFile(subWorkspace, headSha, {
+      offline: true,
+      initialWorkspaceState: Object.fromEntries(first.workspaceStore),
+    });
     const tree = second.state.treeProviders.get('prReview.reviewTree');
     await tree.getChildren();
     await tick();
@@ -63,8 +64,10 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     await first.vscodeMock.commands.executeCommand('prReview.markReviewed');
     expect(first.workspaceStore.get('prReview.state.v1')['acme/widget#42']).toBeDefined();
 
-    const second = await openPrFile(subWorkspace, headSha, { noOpenPrs: true });
-    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    const second = await openPrFile(subWorkspace, headSha, {
+      noOpenPrs: true,
+      initialWorkspaceState: Object.fromEntries(first.workspaceStore),
+    });
     await second.state.treeProviders.get('prReview.reviewTree').getChildren();
     await tick(100);
 
@@ -87,6 +90,32 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     const all = workspaceStore.get('prReview.state.v1');
     expect(all['local:other']?.reviewedByFile[PR_FILE]).toEqual([{ startLine: 1, endLine: 1 }]);
     expect(all['acme/widget#42']?.reviewedByFile[PR_FILE]).toBeUndefined();
+  });
+
+  test('marking runs git for the branch only after HEAD changed (a checkout), not on every mark', async () => {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, workspaceStore, editor } = await openPrFile(subWorkspace, headSha);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    const markLine = async (line: number) => {
+      editor.selection = new vscodeMock.Selection(line, 0, line, 1);
+      await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    };
+    const branchReads = () => gitSpawns.filter((args) => args.join(' ') === 'rev-parse --abbrev-ref HEAD').length;
+    await markLine(0);
+
+    gitSpawns.length = 0;
+    await markLine(1);
+    await markLine(2);
+    expect(branchReads()).toBe(0);
+
+    execFileSync('git', ['checkout', '-b', 'other'], { cwd: repoRoot });
+    execFileSync('git', ['commit', '--allow-empty', '-m', 'diverge'], { cwd: repoRoot });
+    await markLine(1);
+    // The new branch is read, then read again with the rest of its repo details for PR lookup.
+    expect(branchReads()).toBeGreaterThan(0);
+    expect(workspaceStore.get('prReview.state.v1')['local:other']?.reviewedByFile[PR_FILE]).toEqual([
+      { startLine: 2, endLine: 2 },
+    ]);
   });
 
   test('c2: switching repos while PR detection is in flight does not apply the old repo PR', async () => {
@@ -215,12 +244,15 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
 
   test('offline drafts are announced once per branch, not on every PR reload', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
-    const { vscodeMock, state, workspaceStore } = await openPrFile(subWorkspace, headSha);
-    workspaceStore.set('prReview.state.v1', {
-      'local:feat/add-greeting': {
-        reviewedByFile: {},
-        wholeFileReviewed: {},
-        pendingComments: [{ id: 'd1', filePath: PR_FILE, line: 1, body: 'draft' }],
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'local:feat/add-greeting': {
+            reviewedByFile: {},
+            wholeFileReviewed: {},
+            pendingComments: [{ id: 'd1', filePath: PR_FILE, line: 1, body: 'draft' }],
+          },
+        },
       },
     });
     await vscodeMock.commands.executeCommand('prReview.selectPr');
@@ -246,8 +278,9 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     await first.vscodeMock.commands.executeCommand('prReview.markReviewed');
     expect(pr42(first.workspaceStore).reviewedByFile[PR_FILE]).toEqual([{ startLine: 3, endLine: 3 }]);
 
-    const second = await openPrFile(subWorkspace, headSha);
-    copyPersistedState(first.workspaceStore, second.workspaceStore);
+    const second = await openPrFile(subWorkspace, headSha, {
+      initialWorkspaceState: Object.fromEntries(first.workspaceStore),
+    });
     await second.state.treeProviders.get('prReview.reviewTree').getChildren();
     await tick(100);
 

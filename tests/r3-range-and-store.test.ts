@@ -208,6 +208,52 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(store.getPendingComments('k').map((c) => c.line)).toEqual([4]);
   });
 
+  test('changes apply at once; saves start in order without being awaited', async () => {
+    const saved: unknown[] = [];
+    const neverFinishingStorage = {
+      get: <T>(_key: string, fallback: T) => fallback,
+      update: (_key: string, value: unknown) => {
+        saved.push(structuredClone(value));
+        return new Promise<void>(() => {});
+      },
+    };
+    const store = new ReviewStore(neverFinishingStorage);
+    await store.toggleFileRange('k', 'a.ts', { startLine: 1, endLine: 1 });
+    await store.addPendingComment('k', { id: 'c1', filePath: 'a.ts', line: 2, body: 'nit' });
+
+    expect(store.getReviewedRanges('k', 'a.ts')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(store.getPendingComments('k')).toHaveLength(1);
+    expect(saved.map((all: any) => all.k.pendingComments.length)).toEqual([0, 1]);
+  });
+
+  test('a failed save is reported, the change is kept, and the next save includes it', async () => {
+    const saved: any[] = [];
+    let failNext = true;
+    const failures: unknown[] = [];
+    const flakyStorage = {
+      get: <T>(_key: string, fallback: T) => fallback,
+      update: async (_key: string, value: unknown) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error('disk full');
+        }
+        saved.push(structuredClone(value));
+      },
+    };
+    const store = new ReviewStore(flakyStorage, undefined, (error) => failures.push(error));
+    await store.toggleFileRange('k', 'a.ts', { startLine: 1, endLine: 1 });
+    await new Promise((settled) => setTimeout(settled, 0));
+    expect(failures.map(String)).toEqual(['Error: disk full']);
+    expect(store.getReviewedRanges('k', 'a.ts')).toEqual([{ startLine: 1, endLine: 1 }]);
+
+    await store.toggleFileRange('k', 'a.ts', { startLine: 3, endLine: 3 });
+    await new Promise((settled) => setTimeout(settled, 0));
+    expect(saved.at(-1).k.reviewedByFile['a.ts']).toEqual([
+      { startLine: 1, endLine: 1 },
+      { startLine: 3, endLine: 3 },
+    ]);
+  });
+
   test('bounds stored entries while never evicting keys with pending comments', async () => {
     const store = new ReviewStore(createMemoryStorage(), 2);
     await store.addPendingComment('with-comment', { id: 'c1', filePath: 'a.ts', line: 1, body: 'keep' });

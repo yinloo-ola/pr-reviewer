@@ -1,6 +1,5 @@
 import { mergeRanges, toggleReviewedRange } from './rangeMath';
 import { carryOverReviewed, type HeadChangeFile } from './reviewCarryOver';
-import { createSerialQueue } from './serialQueue';
 import type { LineRange, PendingComment, PrReviewState } from './types';
 
 const STATE_KEY = 'prReview.state.v1';
@@ -92,19 +91,25 @@ function dropOldestCommentFreeBeyond(statesByKey: Record<string, PrReviewState>,
 }
 
 export class ReviewStore {
-  private readonly enqueue = createSerialQueue();
+  // The states as last written: changes apply here at once, so callers redraw without waiting for the save.
+  private statesByKey: Record<string, PrReviewState> | undefined;
 
   constructor(
     private readonly storage: StateStorageLike,
-    private readonly maxEntries = DEFAULT_MAX_ENTRIES
+    private readonly maxEntries = DEFAULT_MAX_ENTRIES,
+    private readonly onSaveFailed: (error: unknown) => void = () => {}
   ) {}
 
   private readAll(): Record<string, PrReviewState> {
-    return this.storage.get<Record<string, PrReviewState>>(STATE_KEY, {});
+    this.statesByKey ??= this.storage.get<Record<string, PrReviewState>>(STATE_KEY, {});
+    return this.statesByKey;
   }
 
-  private async writeAll(statesByKey: Record<string, PrReviewState>): Promise<void> {
-    await this.storage.update(STATE_KEY, statesByKey);
+  // Saves are started in change order and not awaited. Each holds every state, so a later save repairs a failed one.
+  private writeAll(statesByKey: Record<string, PrReviewState>): void {
+    this.statesByKey = statesByKey;
+    const save = async () => this.storage.update(STATE_KEY, statesByKey);
+    save().catch(this.onSaveFailed);
   }
 
   getState(key: string): PrReviewState {
@@ -124,26 +129,22 @@ export class ReviewStore {
     return this.readAll()[key]?.pendingComments ?? [];
   }
 
-  private mutateState<T>(key: string, mutator: (state: PrReviewState) => T): Promise<T> {
-    return this.enqueue(async () => {
-      const statesByKey = { ...this.readAll() };
-      const state = copyOrCreateState(statesByKey[key]);
-      const result = mutator(state);
-      insertAsNewest(statesByKey, key, state);
-      dropOldestCommentFreeBeyond(statesByKey, this.maxEntries);
-      await this.writeAll(statesByKey);
-      return result;
-    });
+  private async mutateState<T>(key: string, mutator: (state: PrReviewState) => T): Promise<T> {
+    const statesByKey = { ...this.readAll() };
+    const state = copyOrCreateState(statesByKey[key]);
+    const result = mutator(state);
+    insertAsNewest(statesByKey, key, state);
+    dropOldestCommentFreeBeyond(statesByKey, this.maxEntries);
+    this.writeAll(statesByKey);
+    return result;
   }
 
-  deleteIfNoPendingComments(key: string): Promise<void> {
-    return this.enqueue(async () => {
-      const statesByKey = { ...this.readAll() };
-      const state = statesByKey[key];
-      if (!state || hasPendingComments(state)) return;
-      delete statesByKey[key];
-      await this.writeAll(statesByKey);
-    });
+  async deleteIfNoPendingComments(key: string): Promise<void> {
+    const statesByKey = { ...this.readAll() };
+    const state = statesByKey[key];
+    if (!state || hasPendingComments(state)) return;
+    delete statesByKey[key];
+    this.writeAll(statesByKey);
   }
 
   syncPrHead(
