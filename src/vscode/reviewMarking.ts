@@ -107,14 +107,13 @@ export class ReviewMarking {
   private async applyChange(
     filePaths: readonly string[],
     change: () => Promise<unknown>,
-    options: { redrawEverything?: boolean; reviewedBefore?: ReadonlySet<string> } = {}
+    options: { reviewedBefore?: ReadonlySet<string> } = {}
   ): Promise<void> {
-    const redrawEverything = options.redrawEverything ?? filePaths.length !== 1;
     const reviewedBefore =
       options.reviewedBefore ?? (this.session.pr?.nodeId ? this.reviewedPrFilesIn(filePaths) : undefined);
     await change();
     const [onlyFile] = filePaths;
-    if (!redrawEverything && onlyFile !== undefined) this.ui.refreshFile(onlyFile);
+    if (filePaths.length === 1 && onlyFile !== undefined) this.ui.refreshFile(onlyFile);
     else this.ui.refreshMarksAndTree();
     if (reviewedBefore) await this.syncViewedOnGitHub(filePaths, reviewedBefore);
   }

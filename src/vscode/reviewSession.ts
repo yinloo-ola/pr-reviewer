@@ -11,7 +11,7 @@ import type { PendingComment, PrContext } from '../core/types';
 import { LocalDrift } from './localDrift';
 import { resolveActiveWorkspacePath } from './prSession';
 import { branchKeyOf, RepoTracker } from './repoTracker';
-import { createVscodeTokenResolver } from './tokenResolver';
+import { createVscodeTokenResolver, type TokenResolver } from './tokenResolver';
 import { isFileScheme, secretStorageIfSupported, uriOf } from './vscodeCompat';
 
 export interface ReviewUi {
@@ -24,7 +24,7 @@ export interface ReviewUi {
 export class ReviewSession {
   readonly store: ReviewStore;
   readonly prCache: PrCache;
-  readonly tokens: ReturnType<typeof createVscodeTokenResolver>;
+  readonly tokens: TokenResolver;
   readonly github: GitHubClient;
   readonly drift: LocalDrift;
   readonly repo = new RepoTracker(() => this.clearPr());

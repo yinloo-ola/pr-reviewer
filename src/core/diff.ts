@@ -68,16 +68,16 @@ export function parsePatchLineSets(patch?: string): {
   return { changedLines, commentableLines };
 }
 
-function totalChangesOf(file: GitHubPullFileDto): number {
-  return (file.changes ?? 0) + (file.additions ?? 0) + (file.deletions ?? 0);
+function hasChangedLines(file: GitHubPullFileDto): boolean {
+  return (file.changes ?? 0) > 0 || (file.additions ?? 0) > 0 || (file.deletions ?? 0) > 0;
 }
 
 function classify(file: GitHubPullFileDto, changedLineCount: number): PrFileClassification {
   if (file.status === 'removed') return 'removed';
   if (file.patch !== undefined) return changedLineCount === 0 ? 'deletions-only' : 'diff';
-  const totalChanges = totalChangesOf(file);
-  if (file.status === 'renamed' && totalChanges === 0) return 'renamed';
-  if (totalChanges > 0) return 'patch-omitted';
+  const changed = hasChangedLines(file);
+  if (file.status === 'renamed' && !changed) return 'renamed';
+  if (changed) return 'patch-omitted';
   return 'binary';
 }
 

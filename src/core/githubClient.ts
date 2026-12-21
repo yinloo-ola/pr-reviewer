@@ -5,7 +5,7 @@ import type { PendingComment, PrContext, PrFileDiff, PrSummary, ReviewEvent } fr
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const REQUEST_TIMEOUT_MS = 15_000;
 const GITHUB_COMPARE_MAX_LISTED_FILES = 300;
-const GITHUB_PR_MAX_LISTED_FILES = 3000;
+export const GITHUB_PR_MAX_LISTED_FILES = 3000;
 // One request per batch instead of per file, kept small enough for GraphQL limits.
 const FILES_PER_VIEWED_MUTATION = 50;
 const PAGES_FETCHED_IN_PARALLEL = 4;

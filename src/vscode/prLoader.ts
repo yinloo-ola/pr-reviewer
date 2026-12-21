@@ -6,6 +6,7 @@ import type { PrContext } from '../core/types';
 import { detectPrSession, type PrSessionResult, selectPrInteractively } from './prSession';
 import { branchKeyOf } from './repoTracker';
 import type { RepoContext } from '../core/gitCli';
+import { GITHUB_PR_MAX_LISTED_FILES } from '../core/githubClient';
 import type { ReviewSession, ReviewUi } from './reviewSession';
 import { uriOf } from './vscodeCompat';
 
@@ -19,7 +20,7 @@ interface HeadSync {
   carriedOver?: boolean;
 }
 
-const GITHUB_FILE_LIST_LIMIT = '3,000';
+const GITHUB_FILE_LIST_LIMIT = GITHUB_PR_MAX_LISTED_FILES.toLocaleString('en-US');
 
 export class PrLoader {
   private runningLookup: Promise<void> | undefined;
