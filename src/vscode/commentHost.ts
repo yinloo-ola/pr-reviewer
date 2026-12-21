@@ -42,6 +42,12 @@ interface TrackedThread {
   reviewKey: string;
   filePath: string;
   prLine: number;
+  // What the thread shows: re-assigning comments makes VS Code redraw the thread, so it is skipped when unchanged.
+  shownComments: string;
+}
+
+function shownCommentsOf(comments: readonly PendingComment[]): string {
+  return JSON.stringify(comments.map((comment) => [comment.id, comment.body, Boolean(comment.url)]));
 }
 
 function threadKeyOf(reviewKey: string, comment: PendingComment): string {
@@ -235,9 +241,21 @@ export class CommentHost implements vscode.Disposable {
     const repoRoot = this.callbacks.resolveRepoRoot();
     const groups = groupByFileAndLine(reviewKey, comments);
     this.disposeThreadsNotIn(groups);
+    const openUris = this.openDocumentUrisByFile();
     for (const [threadKey, group] of groups) {
-      this.syncThread(controller, threadKey, group, repoRoot);
+      const uri = openUris.get(group.filePath) ?? (repoRoot && vscode.Uri.file(path.join(repoRoot, group.filePath)));
+      if (uri) this.syncThread(controller, threadKey, group, uri);
     }
+  }
+
+  // One pass over the open documents, not one per thread.
+  private openDocumentUrisByFile(): Map<string, vscode.Uri> {
+    const uris = new Map<string, vscode.Uri>();
+    for (const document of vscode.workspace.textDocuments) {
+      const fileKey = this.callbacks.resolveFileKey(document);
+      if (fileKey && !uris.has(fileKey)) uris.set(fileKey, document.uri);
+    }
+    return uris;
   }
 
   private disposeThreadsNotIn(groups: Map<string, CommentsOnOneLine>): void {
@@ -252,35 +270,29 @@ export class CommentHost implements vscode.Disposable {
     controller: vscode.CommentController,
     threadKey: string,
     group: CommentsOnOneLine,
-    repoRoot: string | undefined
+    uri: vscode.Uri
   ): void {
-    const nativeComments = group.comments.map((comment) => toNativeComment(comment, group.reviewKey));
-    const uri = this.uriOfFile(group.filePath, repoRoot);
-    if (!uri) return;
-
+    const nativeComments = () => group.comments.map((comment) => toNativeComment(comment, group.reviewKey));
+    const shownComments = shownCommentsOf(group.comments);
     const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(group.filePath, group.line);
     const tracked = this.threadsByKey.get(threadKey);
     if (tracked && tracked.thread.uri.fsPath === uri.fsPath) {
-      tracked.thread.comments = nativeComments;
+      if (tracked.shownComments !== shownComments) {
+        tracked.thread.comments = nativeComments();
+        tracked.shownComments = shownComments;
+      }
       if (tracked.thread.range?.start.line !== lineIndex) tracked.thread.range = zeroWidthRangeAt(lineIndex);
       return;
     }
     tracked?.thread.dispose();
-    const thread = controller.createCommentThread(uri, zeroWidthRangeAt(lineIndex), nativeComments);
+    const thread = controller.createCommentThread(uri, zeroWidthRangeAt(lineIndex), nativeComments());
     this.threadsByKey.set(threadKey, {
       thread,
       reviewKey: group.reviewKey,
       filePath: group.filePath,
       prLine: group.line,
+      shownComments,
     });
-  }
-
-  private uriOfFile(filePath: string, repoRoot: string | undefined): vscode.Uri | undefined {
-    const isThisFile = (document: vscode.TextDocument) => this.callbacks.resolveFileKey(document) === filePath;
-    const openDocument = vscode.workspace.textDocuments.find(isThisFile);
-    if (openDocument) return openDocument.uri;
-    if (!repoRoot) return undefined;
-    return vscode.Uri.file(path.join(repoRoot, filePath));
   }
 
   private syncFallbackDecorations(

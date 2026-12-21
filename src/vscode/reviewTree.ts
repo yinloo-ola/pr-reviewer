@@ -81,22 +81,28 @@ function fileCollapsibleState(summary: FileReviewSummary): vscode.TreeItemCollap
 }
 
 export class FileNode extends vscode.TreeItem {
-  constructor(
-    public readonly summary: FileReviewSummary,
-    unreviewedCount: number
-  ) {
-    super(path.posix.basename(summary.filePath), fileCollapsibleState(summary));
-    const tag = zeroLineTag(summary.classification);
-    this.description = tag ?? diffProgressText(summary, unreviewedCount);
-    this.tooltip = tag ? zeroLineTooltip(summary, tag) : diffTooltip(summary);
+  summary!: FileReviewSummary;
+
+  constructor(summary: FileReviewSummary, unreviewedCount: number) {
+    super(path.posix.basename(summary.filePath));
     this.id = `file:${summary.filePath}`;
     this.contextValue = 'reviewFile';
-    this.iconPath = statusIcon(summary.status);
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Open File Review Status',
       arguments: [summary.filePath],
     };
+    this.show(summary, unreviewedCount);
+  }
+
+  // Updated in place: VS Code refreshes only the tree item object it was given.
+  show(summary: FileReviewSummary, unreviewedCount: number): void {
+    this.summary = summary;
+    const tag = zeroLineTag(summary.classification);
+    this.description = tag ?? diffProgressText(summary, unreviewedCount);
+    this.tooltip = tag ? zeroLineTooltip(summary, tag) : diffTooltip(summary);
+    this.iconPath = statusIcon(summary.status);
+    this.collapsibleState = fileCollapsibleState(summary);
   }
 }
 
@@ -252,6 +258,9 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private wholePrFolderProgress = new Map<string, FolderProgress>();
   private readonly expandingFiles = new Set<string>();
   private readonly lastDisplaySigByFile = new Map<string, string>();
+  // The FileNode last handed to VS Code per file, and the newest summary: folders keep the summaries they were built with.
+  private readonly shownFileNodes = new Map<string, FileNode>();
+  private readonly latestSummaries = new Map<string, FileReviewSummary>();
 
   constructor(
     private readonly getSummaries: () => Promise<FileReviewSummary[]>,
@@ -280,20 +289,25 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       if (!onlyIfDisplayChanged) this._onDidChangeTreeData.fire();
       return;
     }
-    const previousSig = this.lastDisplaySigByFile.get(updatedSummary.filePath);
-    if (onlyIfDisplayChanged && previousSig === undefined) {
-      // FileNode hasn't been rendered (collapsed folder/group); update cached summary without rebuilding the tree.
-      unchangedGroup.files[unchangedGroup.files.findIndex(isUpdatedFile)] = updatedSummary;
+    const shownNode = this.shownFileNodes.get(updatedSummary.filePath);
+    if (!shownNode) {
+      // FileNode not rendered yet (collapsed folder or group): it will be built from the newest summary.
+      this.keepLatest(unchangedGroup, updatedSummary);
       return;
     }
-    const sig = formatDisplaySignature(
-      updatedSummary,
-      this.drift.displayRangesOf(updatedSummary.filePath, updatedSummary.unreviewedRanges)
-    );
-    if (onlyIfDisplayChanged && previousSig === sig) return;
+    const mapped = this.drift.displayRangesOf(updatedSummary.filePath, updatedSummary.unreviewedRanges);
+    const sig = formatDisplaySignature(updatedSummary, mapped);
+    if (onlyIfDisplayChanged && this.lastDisplaySigByFile.get(updatedSummary.filePath) === sig) return;
     this.lastDisplaySigByFile.set(updatedSummary.filePath, sig);
-    unchangedGroup.files[unchangedGroup.files.findIndex(isUpdatedFile)] = updatedSummary;
-    this._onDidChangeTreeData.fire(unchangedGroup);
+    this.keepLatest(unchangedGroup, updatedSummary);
+    // Same status, so group and folder counts are unchanged: only this file's row and ranges are redrawn.
+    shownNode.show(updatedSummary, mapped.length);
+    this._onDidChangeTreeData.fire(shownNode);
+  }
+
+  private keepLatest(group: GroupNode, summary: FileReviewSummary): void {
+    group.files[group.files.findIndex((file) => file.filePath === summary.filePath)] = summary;
+    this.latestSummaries.set(summary.filePath, summary);
   }
 
   getTreeItem(element: TreeNode): vscode.TreeItem {
@@ -326,6 +340,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private async loadStatusGroups(): Promise<GroupNode[]> {
     const summaries = await this.getSummaries();
     this.lastDisplaySigByFile.clear();
+    this.shownFileNodes.clear();
+    this.latestSummaries.clear();
     this.cachedGroups = groupByStatus(summaries);
     this.wholePrFolderProgress = countFolderProgress(summaries);
     this.onLoaded(summaries);
@@ -339,10 +355,13 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     return [...folderNodes, ...directFiles.map((file) => this.fileNode(file))];
   }
 
-  private fileNode(summary: FileReviewSummary): FileNode {
+  private fileNode(builtWith: FileReviewSummary): FileNode {
+    const summary = this.latestSummaries.get(builtWith.filePath) ?? builtWith;
     const mapped = this.drift.displayRangesOf(summary.filePath, summary.unreviewedRanges);
     this.lastDisplaySigByFile.set(summary.filePath, formatDisplaySignature(summary, mapped));
-    return new FileNode(summary, mapped.length);
+    const node = new FileNode(summary, mapped.length);
+    this.shownFileNodes.set(summary.filePath, node);
+    return node;
   }
 
   private folderNode(status: ReviewStatus, parentDir: string, folder: string, files: FileReviewSummary[]): FolderNode {

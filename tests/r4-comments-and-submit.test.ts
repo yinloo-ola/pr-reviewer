@@ -129,4 +129,62 @@ describe('R4: inline comments, fallback/native host, pending management, and rev
     expect(commentingRangesWithNoPr({ scheme: 'git', fsPath })).toEqual([]);
     expect(commentingRangesWithNoPr({ scheme: 'output', fsPath: 'extension-output-1' })).toEqual([]);
   });
+
+  test('a comment sync re-sends only the threads whose comments changed', async () => {
+    const appPath = '/tmp/repo/src/app.ts';
+    const { vscodeMock, context, state, makeEditor } = createForkVscodeMock('/tmp/repo', {
+      withComments: true,
+      preopenedDocs: [{ fsPath: appPath, text: Array.from({ length: 20 }, () => 'x').join('\n') }],
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'local:HEAD': {
+            reviewedByFile: {},
+            wholeFileReviewed: {},
+            pendingComments: [
+              { id: 'c1', filePath: 'src/app.ts', line: 6, body: 'on line 6' },
+              { id: 'c2', filePath: 'src/app.ts', line: 8, body: 'on line 8' },
+              { id: 'c3', filePath: 'src/closed.ts', line: 3, body: 'in a file that is not open' },
+            ],
+          },
+        },
+      },
+    });
+    const appDocument = state.openDocuments.get(appPath);
+    const editor = makeEditor(appDocument);
+    editor.selection = new vscodeMock.Selection(5, 0, 5, 0);
+    state.activeTextEditor = editor;
+    state.visibleTextEditors.push(editor);
+    loadBundledExtension(vscodeMock).activate(context);
+
+    const [line6, line8, closed] = state.createdThreads;
+    expect(line6.uri).toBe(appDocument.uri);
+    expect(line8.uri).toBe(appDocument.uri);
+    expect(closed.uri.fsPath).toBe('/tmp/repo/src/closed.ts');
+    const assignments = countCommentAssignments(state.createdThreads);
+
+    state.inputBoxQueue.push('second on line 6');
+    await state.commands.get('prReview.addComment')?.();
+    expect(line6.comments.map((c: any) => c.body.value)).toEqual(['on line 6', 'second on line 6']);
+    expect([line6, line8, closed].map((t) => assignments.get(t) ?? 0)).toEqual([1, 0, 0]);
+
+    await state.commands.get('prReview.refreshTree')?.();
+    expect([line6, line8, closed].map((t) => assignments.get(t) ?? 0)).toEqual([1, 0, 0]);
+    expect(line8.comments.map((c: any) => c.body.value)).toEqual(['on line 8']);
+  });
 });
+
+// Each assignment to thread.comments is a redraw request to VS Code.
+function countCommentAssignments(threads: any[]): Map<any, number> {
+  const assignments = new Map<any, number>();
+  for (const thread of threads) {
+    let comments = thread.comments;
+    Object.defineProperty(thread, 'comments', {
+      get: () => comments,
+      set: (value) => {
+        comments = value;
+        assignments.set(thread, (assignments.get(thread) ?? 0) + 1);
+      },
+    });
+  }
+  return assignments;
+}

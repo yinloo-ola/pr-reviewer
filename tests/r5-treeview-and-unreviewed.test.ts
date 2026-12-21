@@ -67,6 +67,74 @@ describe('R5: TreeView sidebar grouping, whole-file toggles, and dynamic amber u
     expect(reviewedByFile()['src/open.ts']).toBeUndefined();
   });
 
+  test('marking lines without changing the status redraws only that file row, not its whole group', async () => {
+    const openPath = '/tmp/repo/src/open.ts';
+    const { vscodeMock, context, state, makeEditor } = createForkVscodeMock('/tmp/repo', {
+      preopenedDocs: [{ fsPath: openPath, text: 'x\nx\nx\nx\nx\nx' }],
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'local:HEAD': {
+            reviewedByFile: { 'src/open.ts': [{ startLine: 1, endLine: 2 }] },
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    });
+    const editor = makeEditor(state.openDocuments.get(openPath));
+    state.activeTextEditor = editor;
+    state.visibleTextEditors.push(editor);
+    loadBundledExtension(vscodeMock).activate(context);
+    const provider = state.treeProviders.get('prReview.reviewTree');
+    const [partialGroup] = await provider.getChildren();
+    const [srcFolder] = await provider.getChildren(partialGroup);
+    const [fileNode] = await provider.getChildren(srcFolder);
+    expect(fileNode.description).toBe('33% (1 unreviewed)');
+    const fired: unknown[] = [];
+    provider.onDidChangeTreeData((element: unknown) => fired.push(element));
+
+    const line4 = new vscodeMock.Selection(3, 0, 3, 1);
+    editor.selection = line4;
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+
+    expect(fired).toEqual([fileNode]);
+    expect(fileNode.description).toBe('50% (2 unreviewed)');
+    const ranges = await provider.getChildren(fileNode);
+    expect(ranges.map((range: any) => range.label)).toEqual(['Line 3', 'Lines 5–6']);
+  });
+
+  test('a file marked before its folder is expanded shows the new marks when the folder opens', async () => {
+    const openPath = '/tmp/repo/src/open.ts';
+    const { vscodeMock, context, state, makeEditor } = createForkVscodeMock('/tmp/repo', {
+      preopenedDocs: [{ fsPath: openPath, text: 'x\nx\nx\nx\nx\nx' }],
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'local:HEAD': {
+            reviewedByFile: { 'src/open.ts': [{ startLine: 1, endLine: 2 }] },
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    });
+    const editor = makeEditor(state.openDocuments.get(openPath));
+    state.activeTextEditor = editor;
+    state.visibleTextEditors.push(editor);
+    loadBundledExtension(vscodeMock).activate(context);
+    const provider = state.treeProviders.get('prReview.reviewTree');
+    const [partialGroup] = await provider.getChildren();
+    const [collapsedSrcFolder] = await provider.getChildren(partialGroup);
+    const fired: unknown[] = [];
+    provider.onDidChangeTreeData((element: unknown) => fired.push(element));
+
+    editor.selection = new vscodeMock.Selection(3, 0, 3, 1);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+
+    expect(fired).toEqual([]);
+    const [fileNode] = await provider.getChildren(collapsedSrcFolder);
+    expect(fileNode.description).toBe('50% (2 unreviewed)');
+  });
+
   test('concurrent getChildren calls deduplicate PR detection without dropping files and tab switches avoid redundant tree refreshes', async () => {
     const repo = mkdtempSync(path.join(tmpdir(), 'tree-race-'));
     const origFetch = globalThis.fetch;
