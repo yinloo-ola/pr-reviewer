@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import { classifyPrFile, parsePatchLineSets } from '../src/core/diff';
 import {
   checkoutPrBranch,
+  getMergeBase,
   getRepoContext,
   normalizeRepoRelativePath,
   parseGitHubRemoteUrl,
@@ -431,11 +432,39 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
       headSha: 'deadbeef',
     });
 
+    calls.length = 0;
     await checkoutPrBranch('/repo', 42, runner);
-    expect(calls.slice(-2)).toEqual([
-      ['fetch', 'origin', '+refs/pull/42/head'],
-      ['checkout', '-B', 'pr-42', 'FETCH_HEAD'],
-    ]);
+    expect(calls[0]).toEqual(['fetch', 'origin', '+refs/pull/42/head']);
+    expect(calls.at(-1)).toEqual(['checkout', '-B', 'pr-42', 'FETCH_HEAD']);
+  });
+
+  test('checkoutPrBranch never resets an existing pr-<n> that has commits the PR lacks', async () => {
+    const calls: string[][] = [];
+    let localCommitsNotInPr = true;
+    const runner = async (_cwd: string, args: string[]) => {
+      calls.push(args);
+      if (args[0] === 'merge-base' && localCommitsNotInPr) throw new Error('not an ancestor');
+      return '';
+    };
+    await expect(checkoutPrBranch('/repo', 42, runner)).rejects.toThrow(
+      'Branch pr-42 has commits that are not in PR #42, so it was not overwritten.'
+    );
+    expect(calls.some((args) => args[0] === 'checkout')).toBe(false);
+
+    localCommitsNotInPr = false;
+    await checkoutPrBranch('/repo', 42, runner);
+    expect(calls.at(-1)).toEqual(['checkout', '-B', 'pr-42', 'FETCH_HEAD']);
+  });
+
+  test('refs that git would read as options are never passed to it', async () => {
+    const calls: string[][] = [];
+    const runner = async (_cwd: string, args: string[]) => {
+      calls.push(args);
+      return 'content';
+    };
+    expect(await getMergeBase('/repo', '--output=/tmp/x', 'main', runner)).toBeUndefined();
+    expect(await readFileAtGitRef('/repo', ['--output=/tmp/x', 'main'], 'a.ts', runner)).toBe('content');
+    expect(calls).toEqual([['show', 'main:a.ts']]);
   });
 
   test('diff parser ignores trailing newlines and --- lines inside hunks, git redacts credentials, and client ignores untrusted Link origins', async () => {

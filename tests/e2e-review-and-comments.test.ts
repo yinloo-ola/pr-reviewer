@@ -182,6 +182,65 @@ describe('E2E: review workflow, inline comments, submit, and GitHub Viewed', () 
     expect(pending.map((c: any) => c.body)).toEqual(['added during prompt']);
   });
 
+  test('Scenario 1, normal path: the comment is posted to the PR at once and the APPROVE review carries no comments', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const postedReviews: any[] = [];
+    const postedComments: any[] = [];
+    const { vscodeMock, state, workspaceStore, editor } = await openPrFile(subWorkspace, headSha, {
+      posted: postedReviews,
+      postedComments,
+    });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    editor.selection = new vscodeMock.Selection(3, 0, 3, 0);
+    state.inputBoxQueue.push('Consider handling empty uppercase result');
+    await vscodeMock.commands.executeCommand('prReview.addComment');
+
+    expect(postedComments).toEqual([
+      expect.objectContaining({
+        commit_id: headSha,
+        path: 'packages/app/src/index.ts',
+        line: 4,
+        side: 'RIGHT',
+        body: 'Consider handling empty uppercase result',
+      }),
+    ]);
+    expect(pr42(workspaceStore)?.pendingComments ?? []).toEqual([]);
+
+    state.quickPickQueue.push((items: any[]) => items.find((i) => i.value === 'APPROVE' || i.label?.includes('APPROVE')));
+    state.inputBoxQueue.push('Looks clean overall');
+    await vscodeMock.commands.executeCommand('prReview.submitReview');
+    expect(postedReviews).toEqual([{ commit_id: headSha, event: 'APPROVE', body: 'Looks clean overall', comments: [] }]);
+  });
+
+  test('R3 AC4: Reset clears every mark, redraws the amber highlights and keeps pending comments', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, state, workspaceStore, editor } = await openPrFile(subWorkspace, headSha);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await vscodeMock.commands.executeCommand('prReview.openUnreviewed', PR_FILE);
+    const drawnLines = (id: string) =>
+      (
+        Array.from(state.decorationsByEditor.get(editor)!.entries()).find(
+          ([type]) => type.options?.overviewRulerColor?.id === id
+        )?.[1] ?? []
+      ).map((r: any) => [r.start.line + 1, r.end.line + 1]);
+    const amberBeforeMarking = drawnLines('prReview.unreviewedForeground');
+    editor.selection = new vscodeMock.Selection(0, 0, 2, 1);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    editor.selection = new vscodeMock.Selection(3, 0, 3, 0);
+    state.inputBoxQueue.push('kept through the reset');
+    await vscodeMock.commands.executeCommand('prReview.addComment');
+    expect(drawnLines('prReview.reviewedForeground').length).toBeGreaterThan(0);
+    expect(drawnLines('prReview.unreviewedForeground')).not.toEqual(amberBeforeMarking);
+
+    state.nextWarningButton = 'Reset';
+    await vscodeMock.commands.executeCommand('prReview.resetPrState');
+
+    expect(pr42(workspaceStore).reviewedByFile).toEqual({});
+    expect(pr42(workspaceStore).pendingComments.map((c: any) => c.body)).toEqual(['kept through the reset']);
+    expect(drawnLines('prReview.reviewedForeground')).toEqual([]);
+    expect(drawnLines('prReview.unreviewedForeground')).toEqual(amberBeforeMarking);
+  });
+
   test('R4: a comment outside the PR diff is refused with a warning and not posted or queued', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const comments: any[] = [];

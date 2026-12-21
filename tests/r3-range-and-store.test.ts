@@ -282,6 +282,14 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(findCommentsOutsideDiff(pr, store.getPendingComments('k')).map((c) => c.id)).toEqual(['edited']);
   });
 
+  test('the state just written is never the one dropped, even when every older state has pending comments', async () => {
+    const store = new ReviewStore(createMemoryStorage(), 1);
+    await store.addPendingComment('with-comment', { id: 'c1', filePath: 'a.ts', line: 1, body: 'keep' });
+    await store.toggleFileRange('just-marked', 'a.ts', { startLine: 1, endLine: 1 });
+    expect(store.getReviewedRanges('just-marked', 'a.ts')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(store.getPendingComments('with-comment')).toHaveLength(1);
+  });
+
   test('bounds stored entries while never evicting keys with pending comments', async () => {
     const store = new ReviewStore(createMemoryStorage(), 2);
     await store.addPendingComment('with-comment', { id: 'c1', filePath: 'a.ts', line: 1, body: 'keep' });

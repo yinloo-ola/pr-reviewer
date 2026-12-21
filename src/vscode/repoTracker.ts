@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { getLocalBranch, getRepoContext, resolveRepoRoot, type RepoContext } from '../core/gitCli';
+import { getHeadSha, getLocalBranch, getRepoContext, resolveRepoRoot, type RepoContext } from '../core/gitCli';
 import { resolveActiveWorkspacePath } from './prSession';
 
 const NO_BRANCH = 'HEAD';
@@ -156,7 +156,12 @@ export class RepoTracker {
   async githubContext(): Promise<RepoContext | undefined> {
     const root = this.activeRoot;
     if (!root) return undefined;
-    if (this.cachedGithubContext?.repoRoot === root) return this.cachedGithubContext;
+    const cached = this.cachedGithubContext;
+    // Commits and pulls move HEAD without changing the branch: re-read it for every PR lookup.
+    if (cached?.repoRoot === root) {
+      const headSha = await getHeadSha(root).catch(() => cached.headSha);
+      return { ...cached, headSha };
+    }
     const repoContext = await getRepoContext(root).catch(() => undefined);
     if (repoContext && this.activeRoot === root) this.cachedGithubContext = repoContext;
     return repoContext;

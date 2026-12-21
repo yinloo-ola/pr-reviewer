@@ -79,12 +79,16 @@ function insertAsNewest(statesByKey: Record<string, PrReviewState>, key: string,
   statesByKey[key] = state;
 }
 
-function dropOldestCommentFreeBeyond(statesByKey: Record<string, PrReviewState>, maxEntries: number): void {
+function dropOldestCommentFreeBeyond(
+  statesByKey: Record<string, PrReviewState>,
+  maxEntries: number,
+  justWritten: string
+): void {
   const keys = Object.keys(statesByKey);
   let excess = keys.length - maxEntries;
   for (const key of keys) {
     if (excess <= 0) break;
-    if (hasPendingComments(statesByKey[key]!)) continue;
+    if (key === justWritten || hasPendingComments(statesByKey[key]!)) continue;
     delete statesByKey[key];
     excess--;
   }
@@ -134,7 +138,7 @@ export class ReviewStore {
     const state = copyOrCreateState(statesByKey[key]);
     const result = mutator(state);
     insertAsNewest(statesByKey, key, state);
-    dropOldestCommentFreeBeyond(statesByKey, this.maxEntries);
+    dropOldestCommentFreeBeyond(statesByKey, this.maxEntries, key);
     this.writeAll(statesByKey);
     return result;
   }

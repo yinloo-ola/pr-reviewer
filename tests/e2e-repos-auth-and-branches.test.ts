@@ -118,6 +118,36 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     ]);
   });
 
+  test('R2 AC2: with no matching PR, or GitHub unreachable, the user is told once and stays in local mode', async () => {
+    const noPr = createTrackedTempRepo();
+    const quiet = await openPrFile(noPr.subWorkspace, noPr.headSha, { noOpenPrs: true });
+    await quiet.vscodeMock.commands.executeCommand('prReview.refreshTree');
+    expect(quiet.state.infoMessages.filter((m: string) => m.includes('No open PR found for "feat/add-greeting"'))).toEqual([
+      'No open PR found for "feat/add-greeting" in acme/widget. Using local:feat/add-greeting mode.',
+    ]);
+
+    const offlineRepo = createTrackedTempRepo();
+    const offline = await openPrFile(offlineRepo.subWorkspace, offlineRepo.headSha, { offline: true });
+    await offline.vscodeMock.commands.executeCommand('prReview.refreshTree');
+    expect(offline.state.warningMessages.some((m: string) => m.startsWith('GitHub PR lookup unavailable'))).toBe(true);
+    expect(offline.state.warningMessages.some((m: string) => m.endsWith('Using local:feat/add-greeting mode.'))).toBe(true);
+    offline.editor.selection = new offline.vscodeMock.Selection(0, 0, 0, 1);
+    await offline.vscodeMock.commands.executeCommand('prReview.markReviewed');
+    expect(offline.workspaceStore.get('prReview.state.v1')['local:feat/add-greeting']).toBeDefined();
+  });
+
+  test('Select PR compares the PR head with HEAD as it is now, not as it was at the first lookup', async () => {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    const mismatchWarnings = () => state.warningMessages.filter((m: string) => m.includes('differs from PR #42'));
+    expect(mismatchWarnings()).toEqual([]);
+
+    gitIn(repoRoot)(['commit', '--allow-empty', '-m', 'local commit on the same branch']);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    expect(mismatchWarnings()).toHaveLength(1);
+  });
+
   test('c2: switching repos while PR detection is in flight does not apply the old repo PR', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const other = createTrackedTempRepo();
