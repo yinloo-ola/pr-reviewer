@@ -9,7 +9,7 @@ Review GitHub pull requests in VS Code and its forks (Cursor, Windsurf, VSCodium
 - **Side-by-side diffs.** Clicking a file opens VS Code's built-in diff against the PR base.
 - **Inline comments.** A comment is posted to the PR as soon as you write it. Without a PR (offline), or if GitHub refuses it, it is kept as a pending comment and sent with **Submit Review** (comment, approve or request changes).
 - **GitHub "Viewed" sync.** A fully reviewed file is ticked as Viewed on GitHub, and unticked when it stops being fully reviewed.
-- **Survives new pushes.** When the PR head moves, marks and pending comments on unchanged code follow it; only lines that changed need review again.
+- **Survives new pushes.** When the PR head moves, marks and pending comments on unchanged code follow it; only lines that changed need review again. A pending comment whose line changed is flagged, and Submit Review asks you to check it first.
 - **Open on GitHub.** One click opens the PR in your browser.
 - **Follows local edits.** Highlights, marks and comments stay on their code while your copy differs from the PR (unsaved edits, uncommitted changes, unpushed commits); lines you add yourself get no mark.
 
@@ -17,7 +17,7 @@ Review GitHub pull requests in VS Code and its forks (Cursor, Windsurf, VSCodium
 
 - VS Code 1.82 or newer, or a fork built on it.
 - A workspace opened on a local git checkout whose `origin` remote is on github.com.
-- A GitHub token. The extension tries, in order: the `GITHUB_TOKEN` environment variable, a token it saved before, `gh auth token` from the GitHub CLI, then a prompt. Prompted tokens are kept in VS Code secret storage (or in memory for the session, on hosts without it). The token needs read access to the repository and write access to pull requests.
+- A GitHub token. The extension tries, in order: the `GITHUB_TOKEN` environment variable, a token it saved before, `gh auth token` from the GitHub CLI, then a prompt. If GitHub rejects one, the next in that order is tried before you are asked. Prompted tokens are kept in VS Code secret storage (or in memory for the session, on hosts without it). The token needs read access to the repository and write access to pull requests.
 
 The extension is disabled in Restricted Mode, because it runs `git` and `gh` in the workspace.
 
@@ -61,4 +61,6 @@ bun run package             # builds fork-pr-reviewer-<version>.vsix
 
 - github.com only; GitHub Enterprise Server is not supported yet.
 - GitHub lists at most 3,000 files of a PR; larger PRs show a warning, and the rest must be reviewed on GitHub.
+- A PR from a fork is found automatically only among a repository's first 1,000 open PRs; in larger repositories pick it with **Select Pull Request**.
+- **Select Pull Request** will not reset an existing `pr-<n>` branch that has commits the PR lacks; rename or delete it first.
 - Review progress and pending comments are stored per workspace on this machine.

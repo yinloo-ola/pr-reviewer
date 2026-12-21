@@ -2,12 +2,12 @@
 
 ## Concurrency & Async Initialization
 - **Assign single-flight promises synchronously before any `await`.** Never set a completion flag before `await`, and never `await` pre-checks (e.g., `warmRepo`, token probes) before storing `inFlightPromise`. Otherwise concurrent callers enter before the guard exists, duplicating network calls or returning premature empty fallbacks.
-- **Serialize read-modify-write persistence.** Queue async `workspaceState.update` mutations behind a promise chain so rapid consecutive edits never overwrite each other.
+- **Read-modify-write persistence must not lose or wait.** Either queue async `workspaceState.update` calls behind a promise chain, or (faster, for hot paths) make an in-memory copy the source of truth: apply each change to it synchronously, then start full-state saves in order without awaiting them. Redraw from memory; report a failed save, and let the next full save repair it.
 
 ## TreeView & Extension Host Performance (VS Code / Forks)
 - **Do not fire redundant `onDidChangeTreeData` during startup or item-click handlers.** If `getChildren()` already awaits initialization, firing an extra `refresh()` mid-flight cancels or races the initial render. Clicking a tree item should update editor decorations only, never rebuild the tree.
 - **Short-circuit `onDidChangeActiveTextEditor` on same-repo switches.** Cache directory-to-repo mappings so switching tabs within the same repository performs zero `git` / CLI subprocesses and zero tree refreshes.
-- **Assign deterministic `TreeItem.id`s and refresh incrementally.** Update file summaries inside their cached `GroupNode` and fire `onDidChangeTreeData(groupNode)` when a file remains in the same status bucket; fall back to full `refresh()` only when group membership changes.
+- **Assign deterministic `TreeItem.id`s and refresh the exact element that changed.** Update the shown `TreeItem` object in place and fire `onDidChangeTreeData(thatItem)`; `fire` matches by object identity. Do not fire a parent to redraw its descendants: some forks (RSCode) re-ask for the parent's children but keep drawing the old descendant rows. Fall back to a full `refresh()` when an item must move between parents.
 - **Keep `TreeItem.command.arguments` `O(1)`.** Never embed a parent file's full `O(K)` range array inside every child `RangeNode` (which produces `O(K²)` IPC serialization); resolve details lazily inside the command handler.
 
 ## Editor Decorations & Store Hot Paths
@@ -22,13 +22,23 @@
 - **Every repo/branch change goes through one function, and it drops the old branch's PR.** A background lookup that sees a new branch after a `git checkout` must not keep the previous PR attached.
 - **Re-check "still the same repo/branch" after every await before applying a fetched PR.**
 - **Resolve the repo from the active repo, never from the workspace folder.** Nested repos and submodules live inside a folder of another repo.
+- **Watch the file a tool rewrites instead of running the tool per action.** A per-command `git rev-parse` cost more than everything else in a mark; stat `.git/HEAD` (rewritten on every checkout) and run git only when it changed. Values HEAD's file does not track (the HEAD commit itself) are re-read per lookup, not cached for the session.
+
+## Moving Anchored Data to a New Version
+- **An item whose anchor cannot be mapped is flagged, never kept silently at its old coordinates.** Old line numbers in a changed file point at other code; a flag makes the next step (submit) stop and ask.
+
+## Credentials
+- **After a credential is rejected, try the next stored source before prompting.** Otherwise a stale higher-priority source (an exported env token) means a prompt every session even though a working saved token exists.
 
 ## Background Revalidation
 - **A background refresh must be quiet and must treat "couldn't reach GitHub" as unknown.** Only a definite "no open PR" may delete cached PR data; network errors, rate limits and ambiguous matches keep what we have.
+- **Cap pages when a lookup scans an unbounded listing, and treat hitting the cap as "undecided".** One branch lookup must not spend dozens of rate-limited requests in a large repo; point the user at the manual path instead.
 
 ## Testing the Bundle
 - **`GitHubClient` captures `fetch` at construction.** Configure the mock before `activate`, or the test silently exercises the old mock.
 - **`gh auth token` can succeed without any config dir (macOS keychain).** To test the no-token path, put a failing `gh` first on `PATH`.
+- **Programmatic selections must stay inside the document.** The host clamps an out-of-range selection only later, so code that reads it soon after sees the unclamped one; a faster code path then changes the result and looks like a regression.
+- **A feature test must run the normal path.** A happy-path test that passes only because a mocked request is unanswered (and the code falls back) proves the fallback, not the feature.
 
 
 ## The mock host cannot tell you what the real host lacks
@@ -56,7 +66,7 @@ The source has few inline comments; these are the reasons behind code that would
 **GitHub**
 - Compare returns 404 once the old head commit is gone (force-push, rebase), and status `ahead` means a plain push; only those two answers decide whether marks carry over or reset. Any other failure leaves the previous head active and retries on the next refresh.
 - A 403 may be a rate limit: the wait comes from `retry-after`, then `x-ratelimit-reset` when `x-ratelimit-remaining` is 0, else one minute.
-- The `head=owner:branch` filter finds same-owner PRs only, so fork PRs need a scan of all open PRs (skipped on the default branch). Fork matching skips PRs that target the local branch.
+- The `head=owner:branch` filter finds same-owner PRs only, so fork PRs need a scan of open PRs (skipped on the default branch, capped at 10 pages). Fork matching skips PRs that target the local branch.
 - A branch that no longer leads to its PR does not mean the PR closed (it may have been picked from another branch): the PR is asked about by number, and only a closed or merged one is forgotten.
 - The diff base side is the merge-base, not the base branch tip; a renamed file's base content lives at its old path.
 - `nodeId` (GraphQL id) is needed to tick GitHub's per-file "Viewed" box; PRs cached before it was stored skip that sync until refreshed.
@@ -65,7 +75,10 @@ The source has few inline comments; these are the reasons behind code that would
 **Lines and state**
 - `LineMap.toDoc`/`toPr` are 1-based with index 0 unused; 0 means no counterpart. Past `MAX_EDITS_BEFORE_GIVING_UP` edits there is no map and lines pass through; the Myers trace is O(edits²) memory, acceptable only because of that cap.
 - Line counts skip the empty line after a final newline: Select All cannot select it, so counting it would leave fully selected files "Partially Reviewed".
-- `rangesOfLines` caches by `Set` identity, so a loaded PR's line sets must never be mutated; `ReviewStore.getStateView` returns stored objects uncopied for the same reason (writes always replace, and eviction beyond 50 entries skips keys with `pendingComments`).
+- A selection ending at column 0 of a later line leaves that line out, unless the line is empty or whitespace only: dragging onto an empty line can only end at its column 0.
+- `rangesOfLines` caches by `Set` identity, so a loaded PR's line sets must never be mutated; `ReviewStore.getStateView` returns stored objects uncopied for the same reason (writes always replace, and eviction beyond 50 entries skips keys with `pendingComments` and the key just written).
 - A failed read of the PR's text is retried after 30 s, not on every typing pause.
 - Comments posted this session (`PendingComment.url` set) are shown read-only and never stored or submitted, because GitHub's existing comments are not loaded.
 - `execFile`'s default 1 MB output limit would silently push large files to the GitHub fallback, so `git show` gets its own runner and buffer.
+- git runs with a 120 s timeout and `GIT_TERMINAL_PROMPT=0`, and refs starting with `-` are never passed to it (refs can come from a URI query string).
+- A carried-over pending comment whose line changed keeps its old number with `lineChanged` set; submit lists it with the out-of-diff comments.

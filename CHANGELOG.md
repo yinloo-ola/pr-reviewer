@@ -12,3 +12,12 @@ First release: line-level review marks, a sidebar progress tree with folders, si
 - Lines marked while new commits load are no longer stored a few lines off.
 - Comments posted this session move with their code after new commits.
 - One failed read of the PR's file no longer stops marks following local edits.
+- Marking takes about 2 ms instead of 20–25 ms: no `git` run per action, and the screen redraws before the save.
+- Only the changed file row and comment threads redraw, so large PRs stay responsive.
+- Selecting down onto an empty line now marks that line too.
+- A pending comment whose line changed in new commits is flagged at Submit Review instead of being posted on other code.
+- A rejected `GITHUB_TOKEN` no longer means a token prompt every session when a saved token works.
+- Looking for a fork PR stops after 1,000 open PRs instead of paging through all of them.
+- Fetch & Checkout no longer resets a `pr-<n>` branch that has its own commits.
+- A stalled `git` command now fails after two minutes instead of hanging.
+- Select Pull Request notices commits made on the branch since it was last opened.
