@@ -12,6 +12,8 @@ export interface PendingComment {
   body: string;
   /** Set once posted to GitHub: shown read-only for the session, never stored or submitted. */
   url?: string;
+  /** The PR's new head changed this line, so the number may now point at other code: submit stops on it. */
+  lineChanged?: boolean;
 }
 
 export type PrFileClassification =

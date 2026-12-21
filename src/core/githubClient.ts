@@ -9,6 +9,9 @@ export const GITHUB_PR_MAX_LISTED_FILES = 3000;
 // One request per batch instead of per file, kept small enough for GraphQL limits.
 const FILES_PER_VIEWED_MUTATION = 50;
 const PAGES_FETCHED_IN_PARALLEL = 4;
+const PRS_PER_PAGE = 100;
+// Looking for a fork PR pages through every open PR: past 1,000 it costs too much of the rate limit per branch.
+const FORK_SCAN_MAX_PAGES = 10;
 const MAX_PARALLEL_PAGE_SPAN = 50;
 const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60_000;
@@ -66,8 +69,8 @@ interface PrMatchResult {
   candidates: PrSummary[];
 }
 
-export function findCommentsOutsideDiff(pr: PrContext, comments: PendingComment[]): PendingComment[] {
-  return comments.filter((comment) => !isCommentableLine(pr, comment));
+export function findCommentsOutsideDiff(pr: PrContext, comments: readonly PendingComment[]): PendingComment[] {
+  return comments.filter((comment) => comment.lineChanged || !isCommentableLine(pr, comment));
 }
 
 function isCommentableLine(pr: PrContext, comment: PendingComment): boolean {
@@ -308,18 +311,23 @@ export class GitHubClient {
     }
   }
 
-  private async fetchAllPages<T>(initialUrl: string): Promise<T[]> {
+  // With maxPages: undefined, and nothing past page 1 fetched, when the listing is longer.
+  private fetchAllPages<T>(initialUrl: string): Promise<T[]>;
+  private fetchAllPages<T>(initialUrl: string, maxPages: number): Promise<T[] | undefined>;
+  private async fetchAllPages<T>(initialUrl: string, maxPages = Infinity): Promise<T[] | undefined> {
     const firstResponse = await this.request(initialUrl);
     const firstPage = (await firstResponse.json()) as T[];
     const linkHeader = firstResponse.headers.get('link');
     const nextUrl = findLinkUrl(linkHeader, 'next');
     if (!nextUrl) return firstPage;
     const lastUrl = findLinkUrl(linkHeader, 'last');
+    if (lastUrl && pageNumber(new URL(lastUrl)) > maxPages) return undefined;
     const remainingUrls = lastUrl ? buildRemainingPageUrls(nextUrl, lastUrl) : undefined;
     if (remainingUrls && remainingUrls.length > 0) {
       return [...firstPage, ...(await this.fetchPagesInParallel<T>(remainingUrls))];
     }
-    return [...firstPage, ...(await this.fetchPagesFollowingLinks<T>(nextUrl))];
+    const laterPages = await this.fetchPagesFollowingLinks<T>(nextUrl, maxPages - 1);
+    return laterPages && [...firstPage, ...laterPages];
   }
 
   private async fetchPagesInParallel<T>(urls: string[]): Promise<T[]> {
@@ -331,10 +339,11 @@ export class GitHubClient {
     return items;
   }
 
-  private async fetchPagesFollowingLinks<T>(firstUrl: string): Promise<T[]> {
+  private async fetchPagesFollowingLinks<T>(firstUrl: string, maxPages: number): Promise<T[] | undefined> {
     const items: T[] = [];
     let pageUrl: string | undefined = firstUrl;
-    while (pageUrl) {
+    for (let fetched = 0; pageUrl; fetched++) {
+      if (fetched === maxPages) return undefined;
       const response = await this.request(pageUrl);
       items.push(...((await response.json()) as T[]));
       pageUrl = findLinkUrl(response.headers.get('link'), 'next');
@@ -347,7 +356,15 @@ export class GitHubClient {
     if (sameOwnerPrs.length > 0) return sameOwnerPrs;
     // The full scan only finds fork PRs; on the default branch it would page every open PR for nothing.
     if (await this.isDefaultBranch(owner, repo, branch)) return [];
-    return this.listOpenPrs(owner, repo);
+    const pulls = await this.fetchAllPages<GitHubPullDto>(
+      `${repoUrl(owner, repo)}/pulls?state=open&per_page=${PRS_PER_PAGE}`,
+      FORK_SCAN_MAX_PAGES
+    );
+    if (!pulls) {
+      const limit = (FORK_SCAN_MAX_PAGES * PRS_PER_PAGE).toLocaleString('en-US');
+      throw new Error(`${owner}/${repo} has over ${limit} open PRs to search for a fork PR; pick it with Select PR`);
+    }
+    return pulls.map(mapPrSummary);
   }
 
   private async listOpenPrsFromOwnerBranch(owner: string, repo: string, branch: string): Promise<PrSummary[]> {
@@ -364,7 +381,7 @@ export class GitHubClient {
   }
 
   async listOpenPrs(owner: string, repo: string): Promise<PrSummary[]> {
-    const pulls = await this.fetchAllPages<GitHubPullDto>(`${repoUrl(owner, repo)}/pulls?state=open&per_page=100`);
+    const pulls = await this.fetchAllPages<GitHubPullDto>(`${repoUrl(owner, repo)}/pulls?state=open&per_page=${PRS_PER_PAGE}`);
     return pulls.map(mapPrSummary);
   }
 

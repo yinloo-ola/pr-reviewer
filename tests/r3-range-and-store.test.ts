@@ -7,6 +7,7 @@ import {
   rangesOfLines,
   toggleReviewedRange,
 } from '../src/core/rangeMath';
+import { findCommentsOutsideDiff } from '../src/core/githubClient';
 import { localReviewKey, prReviewKey, ReviewStore } from '../src/core/reviewStore';
 import { createMemoryMemento } from './helpers/vscodeMock';
 
@@ -260,6 +261,25 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
       { startLine: 1, endLine: 1 },
       { startLine: 3, endLine: 3 },
     ]);
+  });
+
+  test('syncPrHead flags a pending comment whose line the new head changed, and submit checks treat it as invalid', async () => {
+    const store = new ReviewStore(createMemoryStorage());
+    await store.syncPrHead('k', 'sha1');
+    await store.addPendingComment('k', { id: 'edited', filePath: 'a.ts', line: 3, body: 'on the old line 3' });
+    await store.addPendingComment('k', { id: 'kept', filePath: 'a.ts', line: 1, body: 'unchanged line' });
+
+    const insertTwoLinesAndEditLine3 = [
+      { filePath: 'a.ts', status: 'modified', patch: '@@ -1,3 +1,5 @@\n+x\n+y\n one\n two\n-three\n+THREE' },
+    ];
+    await store.syncPrHead('k', 'sha2', { fromSha: 'sha1', files: insertTwoLinesAndEditLine3 });
+    const [edited, kept] = store.getPendingComments('k');
+    expect(edited).toMatchObject({ line: 3, lineChanged: true });
+    expect(kept).toEqual({ id: 'kept', filePath: 'a.ts', line: 3, body: 'unchanged line' });
+
+    const everyLineCommentable = new Set([1, 2, 3, 4, 5]);
+    const pr = { files: new Map([['a.ts', { commentableLines: everyLineCommentable }]]) } as any;
+    expect(findCommentsOutsideDiff(pr, store.getPendingComments('k')).map((c) => c.id)).toEqual(['edited']);
   });
 
   test('bounds stored entries while never evicting keys with pending comments', async () => {

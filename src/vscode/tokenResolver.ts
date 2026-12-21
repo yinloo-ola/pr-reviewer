@@ -98,6 +98,12 @@ export class TokenResolver {
 
   private async performReauth(): Promise<string | undefined> {
     await this.forgetRejectedToken(this.lastSource);
+    // A stale GITHUB_TOKEN would otherwise mean a prompt every session, though a saved PAT is waiting.
+    const next = await this.findNonInteractiveToken();
+    if (next) {
+      this.lastSource = next.source;
+      return next.token;
+    }
     this.deps.notify('GitHub rejected the token (401 Unauthorized). Please enter a valid Personal Access Token.');
     const entered = await this.promptTrimmed('Re-enter GitHub Personal Access Token (401 Unauthorized)');
     if (!entered) return undefined;

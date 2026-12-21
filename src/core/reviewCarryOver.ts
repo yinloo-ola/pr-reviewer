@@ -115,14 +115,14 @@ function indexHeadChanges(changes: readonly HeadChangeFile[]): HeadChanges {
   return { changeByOldPath, segmentsFor };
 }
 
-// Comments are never dropped: one whose line changed stays put so submit validation flags it.
+// Comments are never dropped: one whose line changed stays put, flagged, so submit stops on it.
 function carryComment(comment: PendingComment, headChanges: HeadChanges): PendingComment {
   const change = headChanges.changeByOldPath.get(comment.filePath);
   if (!change) return comment;
   if (isPureRename(change)) return { ...comment, filePath: change.filePath };
   const segments = headChanges.segmentsFor(comment.filePath, change);
   const line = segments ? mapOldLine(segments, comment.line) : undefined;
-  if (line === undefined) return comment;
+  if (line === undefined) return { ...comment, lineChanged: true };
   return { ...comment, filePath: change.filePath, line };
 }
 

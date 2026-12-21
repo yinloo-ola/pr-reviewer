@@ -264,6 +264,33 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(matchOpenPr(contributorMain, checkedOutAtForkHead).matched?.pullNumber).toBe(7);
   });
 
+  test('the fork-PR scan stops at 10 pages of open PRs and says so instead of paging on', async () => {
+    const requested: string[] = [];
+    let lastPage = 11;
+    const client = makeClient(async (input) => {
+      const url = typeof input === 'string' ? input : input.url;
+      requested.push(url);
+      if (url.endsWith('/repos/acme/repo')) return new Response(JSON.stringify({ default_branch: 'main' }), { status: 200 });
+      if (url.includes('pulls?state=open&per_page=100') && !url.includes('&page=')) {
+        const page = (n: number) => `<https://api.github.com/repos/acme/repo/pulls?state=open&per_page=100&page=${n}>`;
+        return new Response('[]', {
+          status: 200,
+          headers: { Link: `${page(2)}; rel="next", ${page(lastPage)}; rel="last"` },
+        });
+      }
+      return new Response('[]', { status: 200 });
+    });
+    await expect(client.findOpenPrsForBranch('acme', 'repo', 'feature')).rejects.toThrow(
+      'acme/repo has over 1,000 open PRs to search for a fork PR; pick it with Select PR'
+    );
+    expect(requested.filter((u) => u.includes('&page='))).toEqual([]);
+
+    lastPage = 10;
+    requested.length = 0;
+    expect(await client.findOpenPrsForBranch('acme', 'repo', 'feature')).toEqual([]);
+    expect(requested.filter((u) => u.includes('&page='))).toHaveLength(9);
+  });
+
   test('c4: on the default branch, findOpenPrsForBranch does not page through every open PR', async () => {
     const requested: string[] = [];
     const client = makeClient(async (input) => {
@@ -439,7 +466,7 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(requestedUrls).toEqual(['https://api.github.com/repos/acme/repo/pulls?state=open&per_page=100']);
   });
 
-  test('TokenResolver preserves secrets when env token fails 401 and deduplicates concurrent re-auth prompts', async () => {
+  test('TokenResolver: a rejected env token falls back to the saved PAT without prompting; concurrent 401s share one re-auth', async () => {
     let secretValue: string | undefined = 'valid-stored-secret';
     let promptCalls = 0;
     const resolver = makeResolver({
@@ -462,9 +489,15 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
 
     expect(await resolver.getToken()).toBe('bad-env-token');
     const [r1, r2] = await Promise.all([resolver.handleUnauthorized(), resolver.handleUnauthorized()]);
-    expect(r1).toBe('new-override-pat');
-    expect(r2).toBe('new-override-pat');
+    expect([r1, r2]).toEqual(['valid-stored-secret', 'valid-stored-secret']);
+    expect(promptCalls).toBe(0);
+    expect(secretValue).toBe('valid-stored-secret');
+
+    // The saved PAT rejected too: it is cleared and the user is asked, once.
+    const [r3, r4] = await Promise.all([resolver.handleUnauthorized(), resolver.handleUnauthorized()]);
+    expect([r3, r4]).toEqual(['new-override-pat', 'new-override-pat']);
     expect(promptCalls).toBe(1);
+    expect(secretValue).toBe('new-override-pat');
   });
 
   test('findOpenPrsForBranch fast-paths head filter and fetchAllPages parallelizes rel=last pages', async () => {

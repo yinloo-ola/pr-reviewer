@@ -224,11 +224,11 @@ export class CommentWorkflow implements vscode.Disposable {
 
   private async resolveCommentsOutsideDiff(reviewKey: string, pr: PrContext, outsideDiff: PendingComment[]) {
     vscode.window.showWarningMessage(
-      `${outsideDiff.length} pending comment(s) fall outside PR #${pr.pullNumber}'s diff hunks. Inspect or delete them before submitting.`
+      `${outsideDiff.length} pending comment(s) fall outside PR #${pr.pullNumber}'s diff hunks, or their line changed in new commits. Inspect or delete them before submitting.`
     );
     const picked = await vscode.window.showQuickPick(
       outsideDiff.map((comment) => ({
-        label: `Invalid: ${comment.filePath}:L${comment.line}`,
+        label: `${comment.lineChanged ? 'Line changed' : 'Invalid'}: ${comment.filePath}:L${comment.line}`,
         description: comment.body,
         comment,
       })),
