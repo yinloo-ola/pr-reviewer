@@ -87,6 +87,7 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
   private readonly inFlight = new Map<string, Promise<string>>();
   private readonly resolvedMergeBase = new Map<string, string>();
   private readonly inFlightMergeBase = new Map<string, Promise<string | undefined>>();
+  private generation = 0;
 
   constructor(
     private readonly githubClient: Pick<GitHubClient, 'getFileContentAtRef' | 'getMergeBase'>,
@@ -113,10 +114,19 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     return pending;
   }
 
+  clear(): void {
+    this.generation++;
+    this.cache.clear();
+    this.inFlight.clear();
+    this.resolvedMergeBase.clear();
+    this.inFlightMergeBase.clear();
+  }
+
   private async loadAndCache(cacheKey: string, request: BaseFileRequest): Promise<string> {
+    const generation = this.generation;
     const content = await this.readBaseSide(request);
     if (content === undefined) return '';
-    setLru(this.cache, cacheKey, content, MAX_CACHED_BASE_FILES);
+    if (generation === this.generation) setLru(this.cache, cacheKey, content, MAX_CACHED_BASE_FILES);
     return content;
   }
 
@@ -152,9 +162,12 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     }
     let pending = this.inFlightMergeBase.get(pairKey);
     if (!pending) {
+      const generation = this.generation;
       pending = this.lookupMergeBase(repoRoot, request.owner, request.repo, base, head)
         .then((sha) => {
-          if (sha !== undefined) setLru(this.resolvedMergeBase, pairKey, sha, MAX_CACHED_MERGE_BASES);
+          if (sha !== undefined && generation === this.generation) {
+            setLru(this.resolvedMergeBase, pairKey, sha, MAX_CACHED_MERGE_BASES);
+          }
           return sha;
         })
         .finally(() => this.inFlightMergeBase.delete(pairKey));

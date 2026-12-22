@@ -280,6 +280,14 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this._onDidChangeTreeData.fire();
   }
 
+  clearCache(): void {
+    this.cachedGroups = [];
+    this.wholePrFolderProgress.clear();
+    this.lastDisplaySigByFile.clear();
+    this.shownFileNodes.clear();
+    this.latestSummaries.clear();
+  }
+
   refreshForFile(updatedSummary: FileReviewSummary, { onlyIfDisplayChanged = false } = {}): void {
     const isUpdatedFile = (file: FileReviewSummary) => file.filePath === updatedSummary.filePath;
     const unchangedGroup = this.cachedGroups.find(

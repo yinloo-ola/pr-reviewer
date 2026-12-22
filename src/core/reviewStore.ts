@@ -97,6 +97,9 @@ function dropOldestCommentFreeBeyond(
 export class ReviewStore {
   // The states as last written: changes apply here at once, so callers redraw without waiting for the save.
   private statesByKey: Record<string, PrReviewState> | undefined;
+  private latestSaveSeq = 0;
+  private inFlightSaves = 0;
+  private lastSaveFailed = false;
 
   constructor(
     private readonly storage: StateStorageLike,
@@ -112,8 +115,26 @@ export class ReviewStore {
   // Saves are started in change order and not awaited. Each holds every state, so a later save repairs a failed one.
   private writeAll(statesByKey: Record<string, PrReviewState>): void {
     this.statesByKey = statesByKey;
+    const seq = ++this.latestSaveSeq;
+    this.inFlightSaves++;
     const save = async () => this.storage.update(STATE_KEY, statesByKey);
-    save().catch(this.onSaveFailed);
+    save().then(
+      () => {
+        this.inFlightSaves--;
+        if (seq === this.latestSaveSeq) this.lastSaveFailed = false;
+      },
+      (error) => {
+        this.inFlightSaves--;
+        if (seq === this.latestSaveSeq) this.lastSaveFailed = true;
+        this.onSaveFailed(error);
+      }
+    );
+  }
+
+  clearCache(): void {
+    // Keep unsaved or in-flight state in memory so no review marks are lost.
+    if (this.inFlightSaves > 0 || this.lastSaveFailed) return;
+    this.statesByKey = undefined;
   }
 
   getState(key: string): PrReviewState {

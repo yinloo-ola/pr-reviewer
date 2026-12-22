@@ -19,11 +19,16 @@ export class FileOpener implements vscode.Disposable {
   constructor(
     private readonly session: ReviewSession,
     private readonly progress: ReviewProgress,
-    private readonly decorations: DecorationManager
+    private readonly decorations: DecorationManager,
+    private readonly onPlainEditorOpened?: (filePath: string) => void
   ) {
     const base = registerBaseContentProvider(session);
     this.baseContentRegistration = base?.registration;
     this.baseProvider = base?.provider;
+  }
+
+  clearBaseCache(): void {
+    this.baseProvider?.clear();
   }
 
   async openUnreviewed(filePath: string, focusRange?: LineRange): Promise<void> {
@@ -44,6 +49,7 @@ export class FileOpener implements vscode.Disposable {
     const jumpRange = this.editorRangeOf(filePath, focusRange ?? unreviewedRanges[0]);
     const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
     const editor = openedInDiff ? undefined : await vscode.window.showTextDocument(document);
+    if (!openedInDiff && editor) this.onPlainEditorOpened?.(filePath);
     // Not forced: if the host already drew the newly shown editor, skip a second draw.
     this.decorations.refreshAllVisible(false);
     if (nothingToReview) return showFullyReviewed(filePath, status);

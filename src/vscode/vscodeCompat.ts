@@ -58,3 +58,19 @@ export function createCommentControllerIfSupported(
 export function secretStorageIfSupported(context: vscode.ExtensionContext): vscode.SecretStorage | undefined {
   return (context as Partial<vscode.ExtensionContext>).secrets;
 }
+
+export function treeViewHasVisibilityApi(treeView: vscode.TreeView<unknown>): boolean {
+  return typeof treeView.visible === 'boolean' && typeof treeView.onDidChangeVisibility === 'function';
+}
+
+export function getActiveTabInputsIfSupported(): unknown[] | undefined {
+  const tabGroups = (vscode.window as Partial<typeof vscode.window>).tabGroups;
+  if (!Array.isArray(tabGroups?.all)) return undefined;
+  return tabGroups.all.map((group) => group.activeTab?.input).filter((input) => input !== undefined);
+}
+
+export function onDidChangeTabsIfSupported(listener: () => void): vscode.Disposable | undefined {
+  const tabGroups = (vscode.window as Partial<typeof vscode.window>).tabGroups;
+  if (typeof tabGroups?.onDidChangeTabs !== 'function') return undefined;
+  return tabGroups.onDidChangeTabs(() => listener());
+}

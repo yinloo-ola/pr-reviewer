@@ -93,10 +93,10 @@ export class DecorationManager implements vscode.Disposable {
     private readonly provider: EditorDecorationProvider
   ) {}
 
-  setShowLabel(show: boolean): void {
+  setShowLabel(show: boolean, redraw = true): void {
     if (this.showUnreviewedLabel === show) return;
     this.showUnreviewedLabel = show;
-    this.refreshAllVisible(true);
+    if (redraw) this.refreshAllVisible(true);
   }
 
   enableAmberForFile(filePath: string): void {
@@ -126,6 +126,21 @@ export class DecorationManager implements vscode.Disposable {
     }
     for (const editor of getAllOpenEditors()) {
       this.refreshEditor(editor, invalidate);
+    }
+  }
+
+  clearAllVisible(): void {
+    this.filesWithAmberEnabled.clear();
+    this.fileRevisions.clear();
+    this.globalRevision++;
+    for (const editor of getAllOpenEditors()) {
+      if (isDocumentClosed(editor.document)) continue;
+      const cache = this.lastDrawnByEditorObject.get(editor);
+      if (!cache) continue;
+      if (cache.reviewedSig) editor.setDecorations(this.reviewedDecoration, []);
+      if (cache.unreviewedSig) editor.setDecorations(this.unreviewedDecoration, []);
+      if (cache.labelSig) editor.setDecorations(this.unreviewedLabelDecoration, []);
+      this.lastDrawnByEditorObject.delete(editor);
     }
   }
 

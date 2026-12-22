@@ -184,13 +184,38 @@ export class CommentHost implements vscode.Disposable {
     this.syncAll();
   }
 
+  suspend(): void {
+    if (this.nativeController) {
+      this.nativeController.commentingRangeProvider = undefined;
+    }
+    this.disposeThreads();
+    this.revision++;
+    for (const editor of getAllOpenEditors()) {
+      if (isDocumentClosed(editor.document)) continue;
+      if (!this.lastDrawnByEditorObject.has(editor)) continue;
+      editor.setDecorations(this.fallbackDecoration, []);
+      this.lastDrawnByEditorObject.delete(editor);
+    }
+  }
+
+  resume(): void {
+    if (this.nativeController) {
+      this.nativeController.commentingRangeProvider = this.commentingRanges;
+    }
+    this.syncAll();
+  }
+
   dispose(): void {
+    this.disposeThreads();
+    this.nativeController?.dispose();
+    this.fallbackDecoration.dispose();
+  }
+
+  private disposeThreads(): void {
     for (const tracked of this.threadsByKey.values()) {
       tracked.thread.dispose();
     }
     this.threadsByKey.clear();
-    this.nativeController?.dispose();
-    this.fallbackDecoration.dispose();
   }
 
   private createNativeControllerOrFallBack(): vscode.CommentController | undefined {

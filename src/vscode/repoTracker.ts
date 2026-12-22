@@ -132,6 +132,11 @@ export class RepoTracker {
     this.updateActive(repoRoot, branch, repoCtx);
   }
 
+  clearCache(): void {
+    this.rootByDir.clear();
+    this.cachedGithubContext = undefined;
+  }
+
   // Runs before every command and tree load, so git runs only when HEAD changed since the last read.
   async syncCheckedOutBranch(): Promise<void> {
     const root = this.activeRoot;

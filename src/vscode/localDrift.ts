@@ -36,10 +36,12 @@ function isMappableInPr(pr: PrContext, filePath: string): boolean {
 export class LocalDrift implements vscode.Disposable {
   private readonly mappedDocuments = new Map<string, MappedDocument>();
   private readonly typingPauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly failedReads = new Set<string>();
   private prTextReads: PrTextReads = new Map();
   private prLinesCache = new Map<string, readonly string[]>();
   private prTextReadsHeadSha: string | undefined;
+  private generation = 0;
 
   constructor(
     private readonly deps: {
@@ -52,12 +54,13 @@ export class LocalDrift implements vscode.Disposable {
   ) {}
 
   track(doc: vscode.TextDocument, delayMs = TYPING_PAUSE_MS): void {
+    const pr = this.deps.getPr();
+    if (!pr) return;
     if (doc.uri?.scheme && doc.uri.scheme !== 'file') return;
     const filePath = this.deps.fileKeyOf(doc);
     if (!filePath) return;
-    const pr = this.deps.getPr();
     const previous = this.mappedDocuments.get(filePath);
-    if (pr && this.matchesDocumentVersion(previous, pr.headSha, doc)) return;
+    if (this.matchesDocumentVersion(previous, pr.headSha, doc)) return;
     clearTimeout(this.typingPauseTimers.get(filePath));
     const timer = setTimeout(() => this.syncAfterTypingPause(filePath, doc), delayMs);
     this.typingPauseTimers.set(filePath, timer);
@@ -138,9 +141,21 @@ export class LocalDrift implements vscode.Disposable {
     return map ? mapRangeToPr(map, range) : range;
   }
 
-  dispose(): void {
+  clear(): void {
+    this.generation++;
     for (const timer of this.typingPauseTimers.values()) clearTimeout(timer);
     this.typingPauseTimers.clear();
+    for (const timer of this.retryTimers) clearTimeout(timer);
+    this.retryTimers.clear();
+    this.mappedDocuments.clear();
+    this.failedReads.clear();
+    this.prTextReads = new Map();
+    this.prLinesCache = new Map();
+    this.prTextReadsHeadSha = undefined;
+  }
+
+  dispose(): void {
+    this.clear();
   }
 
   private syncAfterTypingPause(filePath: string, doc: vscode.TextDocument): void {
@@ -155,9 +170,10 @@ export class LocalDrift implements vscode.Disposable {
     docVersion: number | undefined,
     previous: MappedDocument | undefined
   ) {
+    const generation = this.generation;
     const prText = await this.prText(pr, filePath);
-    // A newer head took over meanwhile.
-    if (this.isNoLongerHead(pr.headSha)) return;
+    // Cleared (suspended) or a newer head took over meanwhile.
+    if (generation !== this.generation || this.isNoLongerHead(pr.headSha)) return;
     if (prText === undefined) {
       // Unreadable for now: lines pass through until the retry delay lets the next sync read again.
       this.dropMap(filePath, previous);
@@ -197,13 +213,14 @@ export class LocalDrift implements vscode.Disposable {
     const reads = this.prTextReadsFor(pr.headSha);
     const existingRead = reads.get(filePath);
     if (existingRead) return existingRead;
+    const generation = this.generation;
     const read: Promise<string | undefined> = this.deps.readPrText(pr, filePath).then(
       (text) => {
-        if (this.prTextReads === reads) this.failedReads.delete(filePath);
+        if (generation === this.generation && this.prTextReads === reads) this.failedReads.delete(filePath);
         return text;
       },
       () => {
-        this.forgetFailedReadLater(reads, filePath, read);
+        if (generation === this.generation) this.forgetFailedReadLater(reads, filePath, read);
         return undefined;
       }
     );
@@ -225,12 +242,14 @@ export class LocalDrift implements vscode.Disposable {
     if (this.prTextReads === reads) this.failedReads.add(filePath);
     const retryDelayMs = this.deps.retryReadAfterMs ?? FAILED_PR_TEXT_RETRY_MS;
     const timer = setTimeout(() => {
+      this.retryTimers.delete(timer);
       if (reads.get(filePath) === failedRead) {
         reads.delete(filePath);
         if (this.prTextReads === reads) this.failedReads.delete(filePath);
       }
     }, retryDelayMs);
     timer.unref?.();
+    this.retryTimers.add(timer);
   }
 
   private currentMapFor(filePath: string): LineMap | undefined {

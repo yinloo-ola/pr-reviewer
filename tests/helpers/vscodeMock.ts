@@ -5,6 +5,8 @@ import * as path from 'node:path';
 export interface MockOptions {
   withComments?: boolean;
   withDiffView?: boolean;
+  withTreeVisibility?: boolean;
+  initialTreeVisible?: boolean;
   initialWorkspaceState?: Record<string, unknown>;
   preopenedDocs?: Array<{ fsPath: string; text: string }>;
   onShowTextDocument?: () => void;
@@ -36,6 +38,9 @@ export interface MockState {
   createdThreads: any[];
   diffCalls: Array<{ left: any; right: any; title: string; options?: any }>;
   registeredContentProviders: Map<string, any>;
+  treeVisibilityListeners: Array<(e: { visible: boolean }) => any>;
+  tabGroups: Array<{ activeTab?: { input: unknown } }>;
+  tabChangeListeners: Array<() => any>;
 }
 
 export function createMemoryMemento(delayMs = 0) {
@@ -94,6 +99,9 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     createdThreads: [],
     diffCalls: [],
     registeredContentProviders: new Map(),
+    treeVisibilityListeners: [],
+    tabGroups: [],
+    tabChangeListeners: [],
   };
 
   class Position {
@@ -262,7 +270,18 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
       },
       createTreeView(viewId: string, opts: { treeDataProvider: any }) {
         state.treeProviders.set(viewId, opts.treeDataProvider);
-        const view = { options: opts, description: undefined, badge: undefined, dispose: () => {} };
+        const view: any = { options: opts, description: undefined, badge: undefined, dispose: () => {} };
+        if (options.withTreeVisibility) {
+          view.visible = options.initialTreeVisible ?? true;
+          view.onDidChangeVisibility = (listener: (e: { visible: boolean }) => any) => {
+            state.treeVisibilityListeners.push(listener);
+            return { dispose: () => {} };
+          };
+          view.setVisible = (visible: boolean) => {
+            view.visible = visible;
+            for (const listener of state.treeVisibilityListeners) listener({ visible });
+          };
+        }
         state.createdTreeViews.set(viewId, view);
         return view;
       },
@@ -397,6 +416,15 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     vscodeMock.workspace.registerTextDocumentContentProvider = (scheme: string, provider: any) => {
       state.registeredContentProviders.set(scheme, provider);
       return { dispose: () => {} };
+    };
+    vscodeMock.window.tabGroups = {
+      get all() {
+        return state.tabGroups;
+      },
+      onDidChangeTabs(listener: () => any) {
+        state.tabChangeListeners.push(listener);
+        return { dispose: () => {} };
+      },
     };
   }
 

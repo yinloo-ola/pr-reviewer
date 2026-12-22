@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FileReviewSummary, LineRange } from '../core/types';
+import { PR_BASE_SCHEME } from './baseContentProvider';
 import { CommentWorkflow } from './commentWorkflow';
 import { DecorationManager } from './decorations';
 import { FileOpener } from './fileOpener';
@@ -10,7 +11,26 @@ import { ReviewMarking, type ReviewTarget } from './reviewMarking';
 import { ReviewProgress } from './reviewProgress';
 import { ReviewSession, type ReviewUi } from './reviewSession';
 import { ReviewTreeProvider } from './reviewTree';
-import { getAllOpenEditors, isFileScheme, partialWorkspaceApi } from './vscodeCompat';
+import {
+  getActiveTabInputsIfSupported,
+  getAllOpenEditors,
+  isFileScheme,
+  onDidChangeTabsIfSupported,
+  partialWorkspaceApi,
+  treeViewHasVisibilityApi,
+} from './vscodeCompat';
+
+function isDiffTabWithBaseScheme(input: unknown): boolean {
+  if (typeof input !== 'object' || input === null) return false;
+  const candidate = input as { original?: { scheme?: string }; modified?: { scheme?: string } };
+  return candidate.original?.scheme === PR_BASE_SCHEME || candidate.modified?.scheme === PR_BASE_SCHEME;
+}
+
+function modifiedUriOfDiffTab(input: unknown): vscode.Uri | undefined {
+  if (typeof input !== 'object' || input === null) return undefined;
+  const candidate = input as { original?: { scheme?: string }; modified?: vscode.Uri };
+  return candidate.original?.scheme === PR_BASE_SCHEME ? candidate.modified : undefined;
+}
 
 export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   readonly treeProvider: ReviewTreeProvider;
@@ -23,6 +43,11 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private readonly opener: FileOpener;
   private readonly treeView: vscode.TreeView<unknown>;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly plainReviewFiles = new Set<string>();
+  private readonly tracksTreeVisibility: boolean;
+  private treeVisible: boolean;
+  private active: boolean;
+  private clearedTree = false;
 
   constructor(context: vscode.ExtensionContext) {
     this.session = new ReviewSession(context, (filePath) => this.redrawMovedLines(filePath));
@@ -40,17 +65,31 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         ensureFileMapped: (filePath) => this.ensureFileMapped(filePath),
       }
     );
-    this.opener = new FileOpener(this.session, this.progress, this.decorations);
+    this.opener = new FileOpener(this.session, this.progress, this.decorations, (filePath) => {
+      this.plainReviewFiles.add(filePath);
+      this.syncActivityState();
+    });
     this.treeView = vscode.window.createTreeView('prReview.reviewTree', {
       treeDataProvider: this.treeProvider,
       showCollapseAll: true,
       canSelectMany: true,
     });
+    // Hosts/mocks without TreeView.visible cannot report when the view hides, so stay active there.
+    this.tracksTreeVisibility = treeViewHasVisibilityApi(this.treeView);
+    this.treeVisible = this.tracksTreeVisibility ? this.treeView.visible : true;
+    this.active = this.computeIsActive();
     this.followLabelSetting();
     this.disposables.push(this.opener, this.decorations, this.comments, this.session.drift, this.treeView);
+    this.followActivity();
     this.followEditors();
-    void this.session.switchToActiveEditorRepo().then(() => this.refreshEditors());
-    this.comments.host.syncAll();
+    if (this.active) {
+      void this.session.switchToActiveEditorRepo().then(() => {
+        if (this.active) this.refreshEditors();
+      });
+      this.comments.host.syncAll();
+    } else {
+      this.comments.host.suspend();
+    }
   }
 
   registerCommands(): vscode.Disposable[] {
@@ -152,7 +191,85 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   }
 
   private trackVisibleDocuments(): void {
+    if (!this.active) return;
     for (const editor of getAllOpenEditors()) this.session.drift.track(editor.document, 0);
+  }
+
+  private computeIsActive(): boolean {
+    return this.treeVisible || this.isExtensionEditorVisible();
+  }
+
+  private isExtensionEditorVisible(): boolean {
+    const activeTabInputs = getActiveTabInputsIfSupported();
+    if (activeTabInputs?.some(isDiffTabWithBaseScheme)) return true;
+    for (const editor of getAllOpenEditors()) {
+      if (editor.document.uri?.scheme === PR_BASE_SCHEME) return true;
+      if (this.plainReviewFiles.size > 0) {
+        const key = this.session.fileKeyOf(editor.document);
+        if (key && this.plainReviewFiles.has(key)) return true;
+      }
+    }
+    return false;
+  }
+
+  private syncActivityState(): void {
+    const nextActive = this.computeIsActive();
+    if (nextActive === this.active) return;
+    if (nextActive) this.resume();
+    else this.suspend();
+  }
+
+  private suspend(): void {
+    this.active = false;
+    this.plainReviewFiles.clear();
+    this.session.drift.clear();
+    this.opener.clearBaseCache();
+    this.comments.host.suspend();
+    this.decorations.clearAllVisible();
+    if (this.treeProvider.hasLoaded) this.clearedTree = true;
+    this.treeProvider.clearCache();
+    this.session.store.clearCache();
+    this.session.repo.clearCache();
+  }
+
+  private resume(): void {
+    this.active = true;
+    this.restoreAmberForVisibleDiffTabs();
+    this.comments.host.resume();
+    void this.session.switchToActiveEditorRepo().then(() => {
+      if (this.active) this.refreshEditors();
+    });
+  }
+
+  private restoreAmberForVisibleDiffTabs(): void {
+    const activeTabInputs = getActiveTabInputsIfSupported();
+    if (!activeTabInputs) return;
+    for (const input of activeTabInputs) {
+      const modified = modifiedUriOfDiffTab(input);
+      if (!modified || !isFileScheme(modified)) continue;
+      const filePath = this.session.fileKeyOf(modified);
+      if (filePath && this.progress.unreviewedRanges(filePath).length > 0) {
+        this.decorations.enableAmberForFile(filePath);
+      }
+    }
+  }
+
+  private followActivity(): void {
+    if (this.tracksTreeVisibility) {
+      this.disposables.push(
+        this.treeView.onDidChangeVisibility((event) => {
+          this.treeVisible = event.visible;
+          this.syncActivityState();
+          // Also refresh if the tree was cleared earlier while a diff tab kept the extension active.
+          if (this.treeVisible && this.clearedTree) {
+            this.clearedTree = false;
+            this.treeProvider.refresh();
+          }
+        })
+      );
+    }
+    const tabListener = onDidChangeTabsIfSupported(() => this.syncActivityState());
+    if (tabListener) this.disposables.push(tabListener);
   }
 
   private showProgressInTreeHeader(summaries: readonly FileReviewSummary[]): void {
@@ -169,7 +286,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const workspaceApi = partialWorkspaceApi();
     const applyLabelSetting = () => {
       const showLabel = workspaceApi.getConfiguration?.('prReview').get<boolean>('showUnreviewedLabel', false);
-      this.decorations.setShowLabel(showLabel ?? false);
+      this.decorations.setShowLabel(showLabel ?? false, this.active);
     };
     applyLabelSetting();
     if (typeof workspaceApi.onDidChangeConfiguration !== 'function') return;
@@ -183,22 +300,27 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const workspaceApi = partialWorkspaceApi();
     if (typeof workspaceApi.onDidChangeTextDocument === 'function') {
       const listener = workspaceApi.onDidChangeTextDocument((event) => {
-        if (!isFileScheme(event.document.uri)) return;
+        if (!this.active || !isFileScheme(event.document.uri)) return;
         this.session.drift.track(event.document);
       });
       this.disposables.push(listener);
     }
     this.disposables.push(
       vscode.window.onDidChangeActiveTextEditor((editor) => this.followActiveEditor(editor)),
-      vscode.window.onDidChangeVisibleTextEditors(() => this.refreshEditors())
+      vscode.window.onDidChangeVisibleTextEditors(() => {
+        this.syncActivityState();
+        if (this.active) this.refreshEditors();
+      })
     );
   }
 
   private followActiveEditor(editor: vscode.TextEditor | undefined): void {
+    if (!this.active) return;
     const uri = editor?.document.uri;
     if (!isFileScheme(uri) || !uri?.fsPath || this.session.repo.isInActiveRepo(uri.fsPath)) return;
     const previousRoot = this.session.repo.root;
     void this.session.repo.switchTo(uri.fsPath).then((newRoot) => {
+      if (!this.active) return;
       this.refreshEditors();
       // No previous root means the first repo of the session: the tree's initial load already covers it.
       const movedToAnotherRepo = Boolean(previousRoot && newRoot && newRoot !== previousRoot);
