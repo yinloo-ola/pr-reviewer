@@ -58,6 +58,8 @@ export interface MockGitHubOpts {
   openPrs?: any[];
   graphql?: any[];
   graphqlError?: string;
+  prCommentsData?: unknown;
+  prCommentsError?: string;
   postedComments?: any[];
   prFiles?: Array<{ filename: string; status: string; patch?: string }>;
 }
@@ -154,8 +156,16 @@ export function mockGitHubWithPr42(headSha: string, opts: MockGitHubOpts = {}) {
       base: { ref: 'main' },
     };
     if (url.endsWith('/graphql') && method === 'POST') {
-      opts.graphql?.push(JSON.parse(init.body));
-      const reply = opts.graphqlError ? { errors: [{ message: opts.graphqlError }] } : { data: {} };
+      const payload = JSON.parse(init.body);
+      const isViewedMutation = typeof payload.query === 'string' && /markFileAsViewed|unmarkFileAsViewed/.test(payload.query);
+      if (isViewedMutation) {
+        opts.graphql?.push(payload);
+        const reply = opts.graphqlError ? { errors: [{ message: opts.graphqlError }] } : { data: {} };
+        return new Response(JSON.stringify(reply), { status: 200 });
+      }
+      const reply = opts.prCommentsError
+        ? { errors: [{ message: opts.prCommentsError }] }
+        : { data: opts.prCommentsData ?? {} };
       return new Response(JSON.stringify(reply), { status: 200 });
     }
     if (url.includes('/compare/') && (opts.compare || opts.compareErrorStatus)) {
@@ -232,10 +242,14 @@ export function setupE2eHooks() {
   async function openPrFile(
     subWorkspace: string,
     headSha: string,
-    opts: MockGitHubOpts & Pick<MockOptions, 'initialWorkspaceState'> = {}
+    opts: MockGitHubOpts & Pick<MockOptions, 'initialWorkspaceState' | 'withComments' | 'withDiffView'> = {}
   ) {
     mockGitHubWithPr42(headSha, opts);
-    const mock = createForkVscodeMock(subWorkspace, { initialWorkspaceState: opts.initialWorkspaceState });
+    const mock = createForkVscodeMock(subWorkspace, {
+      initialWorkspaceState: opts.initialWorkspaceState,
+      withComments: opts.withComments,
+      withDiffView: opts.withDiffView,
+    });
     loadExtension(mock.vscodeMock, countingChildProcess).activate(mock.context);
     const doc = await mock.vscodeMock.workspace.openTextDocument(path.join(subWorkspace, 'src', 'index.ts'));
     const editor = await mock.vscodeMock.window.showTextDocument(doc);

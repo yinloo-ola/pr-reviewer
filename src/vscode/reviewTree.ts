@@ -1,7 +1,17 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { isInlineThread } from '../core/githubClient';
 import type { MappedLineRange } from '../core/lineMap';
-import type { FileReviewSummary, LineRange, PrFileClassification, ReviewStatus } from '../core/types';
+import type {
+  FileReviewSummary,
+  LineRange,
+  PrCommentsSnapshot,
+  PrFileClassification,
+  PrGeneralComment,
+  PrReviewThread,
+  ReviewStatus,
+} from '../core/types';
+import { truncatePreview } from './commentHost';
 import { rangesSignature } from './decorations';
 
 const ZERO_LINE_LABELS: Record<Exclude<PrFileClassification, 'diff'>, string> = {
@@ -45,6 +55,53 @@ function hasUnreviewedRanges(summary: FileReviewSummary): boolean {
   return summary.status !== 'reviewed' && summary.unreviewedRanges.length > 0;
 }
 
+function commentBadgeText(threadCount: number): string {
+  return threadCount > 0 ? ` · 💬 ${threadCount}` : '';
+}
+
+function singleLinePreview(body: string, maxChars = 48): string {
+  const collapsed = body.replace(/\s+/g, ' ').trim();
+  return truncatePreview(collapsed || '(no text)', maxChars);
+}
+
+function authorLabel(author: string, isMine: boolean): string {
+  return isMine ? `${author} (you)` : author;
+}
+
+function reviewStateLabel(state: string | undefined): string | undefined {
+  if (!state) return undefined;
+  if (state === 'APPROVED') return 'approved';
+  if (state === 'CHANGES_REQUESTED') return 'changes requested';
+  if (state === 'COMMENTED') return 'commented';
+  if (state === 'DISMISSED') return 'dismissed';
+  return state.toLowerCase();
+}
+
+function formatThreadTooltip(thread: PrReviewThread): vscode.MarkdownString {
+  const headerTags: string[] = [];
+  if (thread.isOutdated) headerTags.push('outdated');
+  if (thread.subjectType === 'FILE') headerTags.push('file comment');
+  if (thread.diffSide === 'LEFT') headerTags.push('base side');
+  const header = headerTags.length > 0 ? `_(${headerTags.join(', ')})_\n\n` : '';
+  const entries = thread.comments.map((entry) => {
+    const date = entry.createdAt ? ` · ${entry.createdAt.slice(0, 10)}` : '';
+    return `**${authorLabel(entry.author, entry.isMine)}**${date}\n\n${entry.body}`;
+  });
+  return new vscode.MarkdownString(header + entries.join('\n\n---\n\n'));
+}
+
+function summarizeFileCommentsTooltip(threads: readonly PrReviewThread[]): string {
+  if (threads.length === 0) return '';
+  const authors = [...new Set(threads.map((thread) => {
+    const first = thread.comments[0];
+    return first ? authorLabel(first.author, first.isMine) : undefined;
+  }).filter((name): name is string => Boolean(name)))];
+  const outdatedCount = threads.filter((thread) => thread.isOutdated).length;
+  const noun = threads.length === 1 ? 'thread' : 'threads';
+  const outdatedNote = outdatedCount > 0 ? `, ${outdatedCount} outdated` : '';
+  return ` — ${threads.length} comment ${noun} (${authors.join(', ')}${outdatedNote})`;
+}
+
 function zeroLineTag(classification: FileReviewSummary['classification']): string | undefined {
   if (classification === 'diff' || classification === 'offline') return undefined;
   return ZERO_LINE_LABELS[classification];
@@ -75,15 +132,15 @@ function statusIcon(status: ReviewStatus): vscode.ThemeIcon {
   return new vscode.ThemeIcon('circle-outline', new vscode.ThemeColor('descriptionForeground'));
 }
 
-function fileCollapsibleState(summary: FileReviewSummary): vscode.TreeItemCollapsibleState {
-  if (hasUnreviewedRanges(summary)) return vscode.TreeItemCollapsibleState.Collapsed;
+function fileCollapsibleState(summary: FileReviewSummary, commentCount: number): vscode.TreeItemCollapsibleState {
+  if (hasUnreviewedRanges(summary) || commentCount > 0) return vscode.TreeItemCollapsibleState.Collapsed;
   return vscode.TreeItemCollapsibleState.None;
 }
 
 export class FileNode extends vscode.TreeItem {
   summary!: FileReviewSummary;
 
-  constructor(summary: FileReviewSummary, unreviewedCount: number) {
+  constructor(summary: FileReviewSummary, unreviewedCount: number, threads: readonly PrReviewThread[] = []) {
     super(path.posix.basename(summary.filePath));
     this.id = `file:${summary.filePath}`;
     this.contextValue = 'reviewFile';
@@ -92,17 +149,19 @@ export class FileNode extends vscode.TreeItem {
       title: 'Open File Review Status',
       arguments: [summary.filePath],
     };
-    this.show(summary, unreviewedCount);
+    this.show(summary, unreviewedCount, threads);
   }
 
   // Updated in place: VS Code refreshes only the tree item object it was given.
-  show(summary: FileReviewSummary, unreviewedCount: number): void {
+  show(summary: FileReviewSummary, unreviewedCount: number, threads: readonly PrReviewThread[] = []): void {
     this.summary = summary;
     const tag = zeroLineTag(summary.classification);
-    this.description = tag ?? diffProgressText(summary, unreviewedCount);
-    this.tooltip = tag ? zeroLineTooltip(summary, tag) : diffTooltip(summary);
+    const baseDescription = tag ?? diffProgressText(summary, unreviewedCount);
+    this.description = `${baseDescription}${commentBadgeText(threads.length)}`;
+    const baseTooltip = tag ? zeroLineTooltip(summary, tag) : diffTooltip(summary);
+    this.tooltip = `${baseTooltip}${summarizeFileCommentsTooltip(threads)}`;
     this.iconPath = statusIcon(summary.status);
-    this.collapsibleState = fileCollapsibleState(summary);
+    this.collapsibleState = fileCollapsibleState(summary, threads.length);
   }
 }
 
@@ -132,24 +191,124 @@ class RangeNode extends vscode.TreeItem {
   }
 }
 
+function threadLocationLabel(thread: PrReviewThread): string {
+  if (thread.subjectType === 'FILE') return 'File';
+  if (thread.isOutdated) {
+    return thread.originalLine ? `Line ${thread.originalLine} (outdated)` : 'Outdated';
+  }
+  if (thread.diffSide === 'LEFT') {
+    const line = thread.line ?? thread.originalLine;
+    return line ? `Base line ${line}` : 'Base';
+  }
+  const line = thread.line ?? thread.originalLine;
+  return line ? `Line ${line}` : 'Comment';
+}
+
+export interface PrCommentOpenTarget {
+  kind: 'thread' | 'general';
+  filePath?: string;
+  line?: number;
+  isOutdated?: boolean;
+  commentId?: string;
+  url?: string;
+}
+
+class ReviewThreadNode extends vscode.TreeItem {
+  constructor(thread: PrReviewThread) {
+    const first = thread.comments[0]!;
+    const inline = isInlineThread(thread);
+    const author = authorLabel(first.author, first.isMine);
+    super(`${threadLocationLabel(thread)} · ${author}`, vscode.TreeItemCollapsibleState.None);
+    this.id = `thread:${thread.id}`;
+    this.contextValue = 'reviewCommentThread';
+    const replySuffix = thread.comments.length > 1 ? ` (+${thread.comments.length - 1})` : '';
+    this.description = `${singleLinePreview(first.body)}${replySuffix}`;
+    this.tooltip = formatThreadTooltip(thread);
+    this.iconPath = inline
+      ? new vscode.ThemeIcon('comment')
+      : new vscode.ThemeIcon('comment-unresolved', new vscode.ThemeColor('descriptionForeground'));
+    const target: PrCommentOpenTarget = {
+      kind: 'thread',
+      filePath: thread.filePath,
+      ...(thread.line ?? thread.originalLine ? { line: thread.line ?? thread.originalLine } : {}),
+      ...(thread.isOutdated ? { isOutdated: true } : {}),
+      ...(first.url ? { url: first.url } : {}),
+    };
+    this.command = {
+      command: 'prReview.openPrComment',
+      title: 'Open Review Comment',
+      arguments: [target],
+    };
+  }
+}
+
+function generalCommentIcon(comment: PrGeneralComment): vscode.ThemeIcon {
+  if (comment.kind === 'review') {
+    if (comment.state === 'APPROVED') {
+      return new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
+    }
+    if (comment.state === 'CHANGES_REQUESTED') {
+      return new vscode.ThemeIcon('request-changes', new vscode.ThemeColor('editorWarning.foreground'));
+    }
+  }
+  return new vscode.ThemeIcon('comment');
+}
+
+class GeneralCommentNode extends vscode.TreeItem {
+  constructor(comment: PrGeneralComment) {
+    const author = authorLabel(comment.author, comment.isMine);
+    const stateTag = comment.kind === 'review' ? reviewStateLabel(comment.state) : undefined;
+    super(stateTag ? `${author} · ${stateTag}` : author, vscode.TreeItemCollapsibleState.None);
+    this.id = `general:${comment.id}`;
+    this.contextValue = 'reviewGeneralComment';
+    this.description = comment.body.trim() ? singleLinePreview(comment.body) : '';
+    const date = comment.createdAt ? ` · ${comment.createdAt.slice(0, 10)}` : '';
+    const heading = stateTag ? `**${author}** (${stateTag})${date}` : `**${author}**${date}`;
+    const cleanedBody = comment.body.trim();
+    this.tooltip = new vscode.MarkdownString(cleanedBody ? `${heading}\n\n${cleanedBody}` : heading);
+    this.iconPath = generalCommentIcon(comment);
+    const target: PrCommentOpenTarget = {
+      kind: 'general',
+      commentId: comment.id,
+      ...(comment.url ? { url: comment.url } : {}),
+    };
+    this.command = {
+      command: 'prReview.openPrComment',
+      title: 'Open Comment',
+      arguments: [target],
+    };
+  }
+}
+
+class GeneralCommentsGroupNode extends vscode.TreeItem {
+  constructor(public readonly comments: readonly PrGeneralComment[]) {
+    super(`General Comments (${comments.length})`, vscode.TreeItemCollapsibleState.Collapsed);
+    this.id = 'group:generalComments';
+    this.contextValue = 'reviewGeneralCommentsGroup';
+    this.iconPath = new vscode.ThemeIcon('comment-discussion');
+  }
+}
+
 export class FolderNode extends vscode.TreeItem {
   constructor(
     label: string,
     public readonly status: ReviewStatus,
     public readonly folderPath: string,
     public readonly files: FileReviewSummary[],
-    progress: FolderProgress
+    progress: FolderProgress,
+    commentCount = 0
   ) {
     super(label, vscode.TreeItemCollapsibleState.Expanded);
     this.id = `folder:${status}:${folderPath}`;
     this.contextValue = 'reviewFolder';
     this.iconPath = new vscode.ThemeIcon('folder');
-    this.description = `${progress.reviewed}/${progress.total}`;
-    this.tooltip = `${folderPath}: ${progress.reviewed} of ${progress.total} files reviewed`;
+    this.description = `${progress.reviewed}/${progress.total}${commentBadgeText(commentCount)}`;
+    const commentNote = commentCount > 0 ? ` · ${commentCount} comment thread(s)` : '';
+    this.tooltip = `${folderPath}: ${progress.reviewed} of ${progress.total} files reviewed${commentNote}`;
   }
 }
 
-type TreeNode = GroupNode | FolderNode | FileNode | RangeNode;
+type TreeNode = GroupNode | GeneralCommentsGroupNode | FolderNode | FileNode | RangeNode | ReviewThreadNode | GeneralCommentNode;
 
 function pathBelow(dir: string, filePath: string): string {
   return dir ? filePath.slice(dir.length + 1) : filePath;
@@ -241,9 +400,33 @@ function countFolderProgress(summaries: FileReviewSummary[]): Map<string, Folder
   return progressByFolder;
 }
 
-function formatDisplaySignature(summary: FileReviewSummary, mapped: readonly MappedLineRange[]): string {
+function groupThreadsByFile(snapshot: PrCommentsSnapshot | undefined): Map<string, PrReviewThread[]> {
+  const byFile = new Map<string, PrReviewThread[]>();
+  if (!snapshot) return byFile;
+  for (const thread of snapshot.threads) {
+    let list = byFile.get(thread.filePath);
+    if (!list) {
+      list = [];
+      byFile.set(thread.filePath, list);
+    }
+    list.push(thread);
+  }
+  return byFile;
+}
+
+function countFolderThreads(threadsByFile: Map<string, PrReviewThread[]>): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const [filePath, threads] of threadsByFile) {
+    for (const folder of ancestorFolders(filePath)) {
+      counts.set(folder, (counts.get(folder) ?? 0) + threads.length);
+    }
+  }
+  return counts;
+}
+
+function formatDisplaySignature(summary: FileReviewSummary, mapped: readonly MappedLineRange[], threadCount: number): string {
   const ranges = rangesSignature(mapped.map(({ displayRange }) => displayRange));
-  return `${summary.status}:${summary.reviewedLines}/${summary.totalLines}:${ranges}`;
+  return `${summary.status}:${summary.reviewedLines}/${summary.totalLines}:${ranges}:c${threadCount}`;
 }
 
 interface TreeDriftAdapter {
@@ -256,6 +439,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private cachedGroups: GroupNode[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
+  private threadsByFile = new Map<string, PrReviewThread[]>();
+  private folderThreadCounts = new Map<string, number>();
   private readonly expandingFiles = new Set<string>();
   private readonly lastDisplaySigByFile = new Map<string, string>();
   // The FileNode last handed to VS Code per file, and the newest summary: folders keep the summaries they were built with.
@@ -265,7 +450,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   constructor(
     private readonly getSummaries: () => Promise<FileReviewSummary[]>,
     private readonly onLoaded: (summaries: readonly FileReviewSummary[]) => void,
-    private readonly drift: TreeDriftAdapter
+    private readonly drift: TreeDriftAdapter,
+    private readonly getPrComments: () => PrCommentsSnapshot | undefined = () => undefined
   ) {}
 
   get hasLoaded(): boolean {
@@ -283,6 +469,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   clearCache(): void {
     this.cachedGroups = [];
     this.wholePrFolderProgress.clear();
+    this.threadsByFile.clear();
+    this.folderThreadCounts.clear();
     this.lastDisplaySigByFile.clear();
     this.shownFileNodes.clear();
     this.latestSummaries.clear();
@@ -304,12 +492,13 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       return;
     }
     const mapped = this.drift.displayRangesOf(updatedSummary.filePath, updatedSummary.unreviewedRanges);
-    const sig = formatDisplaySignature(updatedSummary, mapped);
+    const fileThreads = this.threadsByFile.get(updatedSummary.filePath) ?? [];
+    const sig = formatDisplaySignature(updatedSummary, mapped, fileThreads.length);
     if (onlyIfDisplayChanged && this.lastDisplaySigByFile.get(updatedSummary.filePath) === sig) return;
     this.lastDisplaySigByFile.set(updatedSummary.filePath, sig);
     this.keepLatest(unchangedGroup, updatedSummary);
     // Same status, so group and folder counts are unchanged: only this file's row and ranges are redrawn.
-    shownNode.show(updatedSummary, mapped.length);
+    shownNode.show(updatedSummary, mapped.length, fileThreads);
     this._onDidChangeTreeData.fire(shownNode);
   }
 
@@ -325,15 +514,25 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
     if (!element) return this.loadStatusGroups();
     if (element instanceof GroupNode) return this.childrenOf(element.status, '', element.files);
-    if (element instanceof FolderNode) return this.childrenOf(element.status, element.folderPath, element.files);
-    if (element instanceof FileNode && hasUnreviewedRanges(element.summary)) {
-      const { filePath, unreviewedRanges } = element.summary;
-      await this.ensureMappedDuringExpand(filePath);
-      return this.drift
-        .displayRangesOf(filePath, unreviewedRanges)
-        .map(({ displayRange, prRange }) => new RangeNode(filePath, displayRange, prRange));
+    if (element instanceof GeneralCommentsGroupNode) {
+      return element.comments.map((comment) => new GeneralCommentNode(comment));
     }
+    if (element instanceof FolderNode) return this.childrenOf(element.status, element.folderPath, element.files);
+    if (element instanceof FileNode) return this.fileChildren(element);
     return [];
+  }
+
+  private async fileChildren(node: FileNode): Promise<TreeNode[]> {
+    const { filePath, unreviewedRanges } = node.summary;
+    const rangeNodes: TreeNode[] = [];
+    if (hasUnreviewedRanges(node.summary)) {
+      await this.ensureMappedDuringExpand(filePath);
+      for (const { displayRange, prRange } of this.drift.displayRangesOf(filePath, unreviewedRanges)) {
+        rangeNodes.push(new RangeNode(filePath, displayRange, prRange));
+      }
+    }
+    const threadNodes = (this.threadsByFile.get(filePath) ?? []).map((thread) => new ReviewThreadNode(thread));
+    return [...rangeNodes, ...threadNodes];
   }
 
   private async ensureMappedDuringExpand(filePath: string): Promise<void> {
@@ -345,15 +544,20 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
   }
 
-  private async loadStatusGroups(): Promise<GroupNode[]> {
+  private async loadStatusGroups(): Promise<TreeNode[]> {
     const summaries = await this.getSummaries();
+    const prComments = this.getPrComments();
     this.lastDisplaySigByFile.clear();
     this.shownFileNodes.clear();
     this.latestSummaries.clear();
     this.cachedGroups = groupByStatus(summaries);
     this.wholePrFolderProgress = countFolderProgress(summaries);
+    this.threadsByFile = groupThreadsByFile(prComments);
+    this.folderThreadCounts = countFolderThreads(this.threadsByFile);
     this.onLoaded(summaries);
-    return this.cachedGroups;
+    const generalComments = prComments?.generalComments ?? [];
+    if (generalComments.length === 0) return this.cachedGroups;
+    return [...this.cachedGroups, new GeneralCommentsGroupNode(generalComments)];
   }
 
   private childrenOf(status: ReviewStatus, dir: string, files: FileReviewSummary[]): TreeNode[] {
@@ -366,8 +570,9 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private fileNode(builtWith: FileReviewSummary): FileNode {
     const summary = this.latestSummaries.get(builtWith.filePath) ?? builtWith;
     const mapped = this.drift.displayRangesOf(summary.filePath, summary.unreviewedRanges);
-    this.lastDisplaySigByFile.set(summary.filePath, formatDisplaySignature(summary, mapped));
-    const node = new FileNode(summary, mapped.length);
+    const fileThreads = this.threadsByFile.get(summary.filePath) ?? [];
+    this.lastDisplaySigByFile.set(summary.filePath, formatDisplaySignature(summary, mapped, fileThreads.length));
+    const node = new FileNode(summary, mapped.length, fileThreads);
     this.shownFileNodes.set(summary.filePath, node);
     return node;
   }
@@ -375,6 +580,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private folderNode(status: ReviewStatus, parentDir: string, folder: string, files: FileReviewSummary[]): FolderNode {
     const { folderPath, suffix } = collapseSingleChildChain(joinFolder(parentDir, folder), files);
     const progress = this.wholePrFolderProgress.get(folderPath) ?? { reviewed: 0, total: files.length };
-    return new FolderNode(folder + suffix, status, folderPath, files, progress);
+    const commentCount = this.folderThreadCounts.get(folderPath) ?? 0;
+    return new FolderNode(folder + suffix, status, folderPath, files, progress, commentCount);
   }
 }

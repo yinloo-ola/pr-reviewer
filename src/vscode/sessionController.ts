@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import type { FileReviewSummary, LineRange } from '../core/types';
 import { PR_BASE_SCHEME } from './baseContentProvider';
+import { PR_COMMENTS_SCHEME } from './prCommentsProvider';
 import { CommentWorkflow } from './commentWorkflow';
 import { DecorationManager } from './decorations';
 import { FileOpener } from './fileOpener';
@@ -10,7 +11,7 @@ import { PrLoader } from './prLoader';
 import { ReviewMarking, type ReviewTarget } from './reviewMarking';
 import { ReviewProgress } from './reviewProgress';
 import { ReviewSession, type ReviewUi } from './reviewSession';
-import { ReviewTreeProvider } from './reviewTree';
+import { ReviewTreeProvider, type PrCommentOpenTarget } from './reviewTree';
 import {
   getActiveTabInputsIfSupported,
   getAllOpenEditors,
@@ -63,7 +64,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       {
         displayRangesOf: (filePath, prRanges) => this.session.drift.displayRangesOf(filePath, prRanges),
         ensureFileMapped: (filePath) => this.ensureFileMapped(filePath),
-      }
+      },
+      () => this.session.getPrComments()
     );
     this.opener = new FileOpener(this.session, this.progress, this.decorations, (filePath) => {
       this.plainReviewFiles.add(filePath);
@@ -121,6 +123,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.marking.toggleFiles(clicked, selected)
       ),
       registerInActiveRepo('prReview.openPrOnGitHub', () => this.loader.openOnGitHub()),
+      registerInActiveRepo('prReview.openPrComment', (target: PrCommentOpenTarget) => this.opener.openAtLine(target)),
       register('prReview.toggleDiffView', () => this.opener.toggleDiffView()),
     ];
   }
@@ -148,6 +151,13 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
 
   refreshMarksAndTree(): void {
     this.decorations.refreshAllVisible(true);
+    this.treeProvider.refresh();
+  }
+
+  refreshComments(): void {
+    if (!this.active) return;
+    this.comments.host.syncAll();
+    this.opener.refreshCommentsDocument();
     this.treeProvider.refresh();
   }
 
@@ -203,7 +213,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const activeTabInputs = getActiveTabInputsIfSupported();
     if (activeTabInputs?.some(isDiffTabWithBaseScheme)) return true;
     for (const editor of getAllOpenEditors()) {
-      if (editor.document.uri?.scheme === PR_BASE_SCHEME) return true;
+      const scheme = editor.document.uri?.scheme;
+      if (scheme === PR_BASE_SCHEME || scheme === PR_COMMENTS_SCHEME) return true;
       if (this.plainReviewFiles.size > 0) {
         const key = this.session.fileKeyOf(editor.document);
         if (key && this.plainReviewFiles.has(key)) return true;
@@ -229,6 +240,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (this.treeProvider.hasLoaded) this.clearedTree = true;
     this.treeProvider.clearCache();
     this.session.store.clearCache();
+    this.session.clearPrComments();
     this.session.repo.clearCache();
   }
 
@@ -236,6 +248,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     this.active = true;
     this.restoreAmberForVisibleDiffTabs();
     this.comments.host.resume();
+    this.loader.ensureCommentsLoaded();
     void this.session.switchToActiveEditorRepo().then(() => {
       if (this.active) this.refreshEditors();
     });
@@ -277,7 +290,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const leftCount = summaries.length - reviewedCount;
     const pr = this.session.pr;
     const scope = pr ? `PR #${pr.pullNumber}` : `local:${this.session.repo.branch}`;
-    const progressText = `${scope} · ${reviewedCount}/${summaries.length} files reviewed`;
+    const prComments = this.session.getPrComments();
+    const commentTotal = prComments ? prComments.threads.length + prComments.generalComments.length : 0;
+    const commentSuffix = commentTotal > 0 ? ` · ${commentTotal} comment${commentTotal === 1 ? '' : 's'}` : '';
+    const progressText = `${scope} · ${reviewedCount}/${summaries.length} files reviewed${commentSuffix}`;
     this.treeView.description = summaries.length > 0 ? progressText : undefined;
     this.treeView.badge = leftCount > 0 ? { value: leftCount, tooltip: `${leftCount} files left to review` } : undefined;
   }

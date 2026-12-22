@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import type { HeadChangeFile } from '../core/reviewCarryOver';
 import { prReviewKey, localReviewKey } from '../core/reviewStore';
-import type { PrContext } from '../core/types';
+import type { PrCommentsSnapshot, PrContext } from '../core/types';
 import { detectPrSession, type PrSessionResult, selectPrInteractively } from './prSession';
 import { branchKeyOf } from './repoTracker';
 import type { RepoContext } from '../core/gitCli';
@@ -22,8 +22,23 @@ interface HeadSync {
 
 const GITHUB_FILE_LIST_LIMIT = GITHUB_PR_MAX_LISTED_FILES.toLocaleString('en-US');
 
+function commentsSignature(snapshot: PrCommentsSnapshot | undefined): string {
+  if (!snapshot || (snapshot.threads.length === 0 && snapshot.generalComments.length === 0)) return '';
+  return JSON.stringify({
+    t: snapshot.threads.map((thread) => [
+      thread.id,
+      thread.line,
+      thread.isOutdated,
+      thread.comments.map((comment) => [comment.id, comment.body, comment.createdAt]),
+    ]),
+    g: snapshot.generalComments.map((comment) => [comment.id, comment.state, comment.body, comment.createdAt]),
+  });
+}
+
 export class PrLoader {
   private runningLookup: Promise<void> | undefined;
+  private runningCommentsLoad: { key: string; promise: Promise<void> } | undefined;
+  private commentsLoadSeq = 0;
   private readonly announcedDrafts = new Set<string>();
   private readonly announcedTruncation = new Set<string>();
 
@@ -52,13 +67,22 @@ export class PrLoader {
     this.ui.refreshAll();
   }
 
-  async reload(): Promise<void> {
+  async reload(options?: { refreshComments?: boolean }): Promise<void> {
     const pr = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!pr || !githubRepo) return;
     const refreshed = await this.session.github.loadPrContext(pr.owner, pr.repo, pr.pullNumber);
-    await this.adopt({ repo: githubRepo, pr: refreshed });
+    await this.adopt(
+      { repo: githubRepo, pr: refreshed },
+      { forceComments: options?.refreshComments ?? true, skipComments: options?.refreshComments === false }
+    );
     this.ui.refreshAll();
+  }
+
+  ensureCommentsLoaded(): void {
+    const pr = this.session.pr;
+    if (!pr || this.session.getPrComments()) return;
+    void this.loadCommentsFor(pr);
   }
 
   async refresh(): Promise<void> {
@@ -197,7 +221,10 @@ export class PrLoader {
     }
   }
 
-  private async adopt({ repo, pr }: PrSessionResult): Promise<void> {
+  private async adopt(
+    { repo, pr }: PrSessionResult,
+    options?: { forceComments?: boolean; skipComments?: boolean }
+  ): Promise<void> {
     if (!pr) {
       this.session.activateLocalMode(repo);
       return;
@@ -210,9 +237,40 @@ export class PrLoader {
     if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
     this.session.activatePr(repo, pr);
     await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
+    if (!options?.skipComments) void this.loadCommentsFor(pr, { force: options?.forceComments });
     this.announceHeadSync(pr, headSync);
     this.announceTruncatedFileList(pr, reviewKey);
     this.announceOfflineDrafts(repo.branch);
+  }
+
+  private loadCommentsFor(pr: PrContext, options?: { force?: boolean }): Promise<void> {
+    const reviewKey = prReviewKey(pr);
+    if (!options?.force && this.runningCommentsLoad?.key === reviewKey) {
+      return this.runningCommentsLoad.promise;
+    }
+    const seq = ++this.commentsLoadSeq;
+    const promise = this.session.github
+      .fetchPrComments(pr.owner, pr.repo, pr.pullNumber)
+      .then((snapshot) => {
+        if (seq !== this.commentsLoadSeq) return;
+        if (!this.session.pr || prReviewKey(this.session.pr) !== reviewKey) return;
+        const previousSig = commentsSignature(this.session.getPrComments());
+        this.session.setPrComments(reviewKey, snapshot);
+        if (commentsSignature(snapshot) !== previousSig) {
+          this.ui.refreshComments();
+        }
+      })
+      .catch((error) => {
+        // Comments are supplementary: keep the PR loaded and retry on the next refresh.
+        console.warn(`PR Review: could not load comments for PR #${pr.pullNumber}: ${errorMessage(error)}`);
+      })
+      .finally(() => {
+        if (this.runningCommentsLoad?.promise === promise) {
+          this.runningCommentsLoad = undefined;
+        }
+      });
+    this.runningCommentsLoad = { key: reviewKey, promise };
+    return promise;
   }
 
   private async changesSinceReviewedHead(reviewKey: string, pr: PrContext): Promise<HeadChanges | undefined> {

@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import type { LineRange, PrContext, ReviewStatus } from '../core/types';
 import { buildPrBaseUri, PR_BASE_SCHEME, PrBaseContentProvider } from './baseContentProvider';
+import { buildPrCommentsUri, isHttpsUrl, PR_COMMENTS_SCHEME, PrCommentsContentProvider } from './prCommentsProvider';
 import type { DecorationManager } from './decorations';
 import type { ReviewProgress } from './reviewProgress';
 import type { ReviewSession } from './reviewSession';
@@ -13,6 +14,8 @@ const DIFF_VIEW_SETTING = 'openInDiffView';
 export class FileOpener implements vscode.Disposable {
   private readonly baseContentRegistration: vscode.Disposable | undefined;
   private readonly baseProvider: PrBaseContentProvider | undefined;
+  private readonly commentsContentRegistration: vscode.Disposable | undefined;
+  private readonly commentsProvider: PrCommentsContentProvider | undefined;
   // Hosts without a configuration API keep the diff-view choice in memory.
   private diffViewWhenHostHasNoSettings = true;
 
@@ -22,13 +25,30 @@ export class FileOpener implements vscode.Disposable {
     private readonly decorations: DecorationManager,
     private readonly onPlainEditorOpened?: (filePath: string) => void
   ) {
-    const base = registerBaseContentProvider(session);
+    const base = registerContentProvider(PR_BASE_SCHEME, new PrBaseContentProvider(session.github, () => session.repo.root));
     this.baseContentRegistration = base?.registration;
     this.baseProvider = base?.provider;
+    const comments = registerContentProvider(
+      PR_COMMENTS_SCHEME,
+      new PrCommentsContentProvider(
+        () => session.pr,
+        () => session.getPrComments()
+      )
+    );
+    this.commentsContentRegistration = comments?.registration;
+    this.commentsProvider = comments?.provider;
   }
 
   clearBaseCache(): void {
     this.baseProvider?.clear();
+    this.commentsProvider?.clear();
+  }
+
+  refreshCommentsDocument(): void {
+    const pr = this.session.pr;
+    if (pr && this.commentsProvider) {
+      this.commentsProvider.notifyChanged(buildPrCommentsUri(pr));
+    }
   }
 
   async openUnreviewed(filePath: string, focusRange?: LineRange): Promise<void> {
@@ -36,28 +56,83 @@ export class FileOpener implements vscode.Disposable {
     if (this.session.pr?.files.get(filePath)?.classification === 'removed') {
       return this.showDeletedFile(filePath, diffPr);
     }
+    await this.openFileView(filePath, diffPr, () => {
+      const summary = this.progress.summaryFor(filePath);
+      const status: ReviewStatus = summary?.status ?? 'unreviewed';
+      const unreviewedRanges = summary?.unreviewedRanges ?? [];
+      const nothingToReview = status === 'reviewed' || unreviewedRanges.length === 0;
+      this.showAmberHighlights(filePath, !nothingToReview);
+      return {
+        prRange: focusRange ?? unreviewedRanges[0],
+        afterShow: (editor, jumpRange) => {
+          if (nothingToReview) return showFullyReviewed(filePath, status);
+          if (editor && jumpRange) revealAt(editor, jumpRange);
+          const displayedRanges = this.session.drift
+            .displayRangesOf(filePath, unreviewedRanges)
+            .map((mapped) => mapped.displayRange);
+          vscode.window.showInformationMessage(`Unreviewed in ${filePath}: ${describeRanges(displayedRanges)}`);
+        },
+      };
+    });
+  }
+
+  async openAtLine(target: {
+    filePath?: string;
+    line?: number;
+    isOutdated?: boolean;
+    commentId?: string;
+    url?: string;
+    kind: 'thread' | 'general';
+  }): Promise<void> {
+    if (target.kind === 'general') {
+      await this.openGeneralComment(target.commentId, target.url);
+      return;
+    }
+    if (!target.filePath) {
+      await openExternalIfHttps(target.url);
+      return;
+    }
+    const diffPr = this.prForDiffView();
+    if (this.session.pr?.files.get(target.filePath)?.classification === 'removed') {
+      if (isHttpsUrl(target.url)) await openExternalIfHttps(target.url);
+      else await this.showDeletedFile(target.filePath, diffPr);
+      return;
+    }
+    const filePath = target.filePath;
+    await this.openFileView(filePath, diffPr, () => ({
+      prRange: target.line ? { startLine: target.line, endLine: target.line } : undefined,
+      afterShow: (editor, jumpRange) => {
+        if (editor && jumpRange) revealAt(editor, jumpRange);
+        if (target.isOutdated) {
+          const where = target.line ? ` (was line ${target.line})` : '';
+          vscode.window.showInformationMessage(`Outdated review comment on ${filePath}${where}.`);
+        }
+      },
+    }));
+  }
+
+  private async openFileView(
+    filePath: string,
+    diffPr: PrContext | undefined,
+    prepare: (document: vscode.TextDocument) => {
+      prRange: LineRange | undefined;
+      afterShow: (editor: vscode.TextEditor | undefined, jumpRange: vscode.Range | undefined) => void;
+    }
+  ): Promise<boolean> {
     const baseUri = diffPr ? buildPrBaseUri(diffPr, filePath, { status: diffPr.files.get(filePath)?.status }) : undefined;
     if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
     const document = await this.openOrWarn(filePath);
-    if (!document) return;
+    if (!document) return false;
     await this.session.drift.sync(document);
-    const summary = this.progress.summaryFor(filePath);
-    const status: ReviewStatus = summary?.status ?? 'unreviewed';
-    const unreviewedRanges = summary?.unreviewedRanges ?? [];
-    const nothingToReview = status === 'reviewed' || unreviewedRanges.length === 0;
-    this.showAmberHighlights(filePath, !nothingToReview);
-    const jumpRange = this.editorRangeOf(filePath, focusRange ?? unreviewedRanges[0]);
+    const { prRange, afterShow } = prepare(document);
+    const jumpRange = this.editorRangeOf(filePath, prRange);
     const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
     const editor = openedInDiff ? undefined : await vscode.window.showTextDocument(document);
     if (!openedInDiff && editor) this.onPlainEditorOpened?.(filePath);
     // Not forced: if the host already drew the newly shown editor, skip a second draw.
     this.decorations.refreshAllVisible(false);
-    if (nothingToReview) return showFullyReviewed(filePath, status);
-    if (editor && jumpRange) revealAt(editor, jumpRange);
-    const displayedRanges = this.session.drift
-      .displayRangesOf(filePath, unreviewedRanges)
-      .map((mapped) => mapped.displayRange);
-    vscode.window.showInformationMessage(`Unreviewed in ${filePath}: ${describeRanges(displayedRanges)}`);
+    afterShow(editor, jumpRange);
+    return true;
   }
 
   async toggleDiffView(): Promise<void> {
@@ -74,6 +149,21 @@ export class FileOpener implements vscode.Disposable {
 
   dispose(): void {
     this.baseContentRegistration?.dispose();
+    this.commentsContentRegistration?.dispose();
+    this.commentsProvider?.dispose();
+  }
+
+  private async openGeneralComment(commentId: string | undefined, url: string | undefined): Promise<void> {
+    const pr = this.session.pr;
+    if (!pr || !this.commentsProvider || !this.commentsContentRegistration) {
+      await openExternalIfHttps(url);
+      return;
+    }
+    const uri = buildPrCommentsUri(pr);
+    const document = await vscode.workspace.openTextDocument(uri);
+    const editor = await vscode.window.showTextDocument(document);
+    const lineIndex = this.commentsProvider.lineOfComment(commentId);
+    if (lineIndex !== undefined) revealAt(editor, new vscode.Range(lineIndex, 0, lineIndex, 0));
   }
 
   private diffViewEnabled(): boolean {
@@ -127,17 +217,21 @@ export class FileOpener implements vscode.Disposable {
   }
 }
 
-function registerBaseContentProvider(
-  session: ReviewSession
-): { registration: vscode.Disposable; provider: PrBaseContentProvider } | undefined {
+function registerContentProvider<T extends vscode.TextDocumentContentProvider>(
+  scheme: string,
+  provider: T
+): { registration: vscode.Disposable; provider: T } | undefined {
   const workspaceApi = partialWorkspaceApi();
   if (typeof workspaceApi.registerTextDocumentContentProvider !== 'function') return undefined;
   if (typeof vscode.Uri?.from !== 'function') return undefined;
-  const provider = new PrBaseContentProvider(session.github, () => session.repo.root);
   return {
-    registration: workspaceApi.registerTextDocumentContentProvider(PR_BASE_SCHEME, provider),
+    registration: workspaceApi.registerTextDocumentContentProvider(scheme, provider),
     provider,
   };
+}
+
+async function openExternalIfHttps(url: string | undefined): Promise<void> {
+  if (isHttpsUrl(url)) await vscode.env.openExternal(vscode.Uri.parse(url));
 }
 
 function openDeletedFileDiff(pr: PrContext, filePath: string): Promise<boolean> {

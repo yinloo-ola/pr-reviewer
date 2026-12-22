@@ -33,6 +33,7 @@ export class CommentWorkflow implements vscode.Disposable {
       getActivePr: () => session.pr,
       prToEditorLines: session.drift,
       getPendingComments: () => session.shownComments(),
+      getPrComments: () => session.getPrComments(),
       onDeleteComment: (commentId, reviewKey) => session.store.removePendingComment(reviewKey, commentId),
     });
   }
@@ -206,7 +207,7 @@ export class CommentWorkflow implements vscode.Disposable {
   }
 
   private async refreshedPr(): Promise<PrContext | undefined> {
-    if (this.session.pr) await this.loader.reload();
+    if (this.session.pr) await this.loader.reload({ refreshComments: false });
     else await this.loader.lookUpAgain();
     return this.session.pr;
   }

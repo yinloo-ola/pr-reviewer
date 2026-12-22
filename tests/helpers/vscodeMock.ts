@@ -299,6 +299,8 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         if (!editor) {
           editor = makeEditor(doc);
           state.visibleTextEditors.push(editor);
+        } else if (doc.uri?.scheme && doc.uri.scheme !== 'file') {
+          editor.document = doc;
         }
         state.activeTextEditor = editor;
         for (const l of state.onDidChangeActiveEditorListeners) await l(editor);
@@ -376,6 +378,22 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         return workspaceRoot ? path.relative(workspaceRoot, fsPath).replace(/\\/g, '/') : String(fsPath);
       },
       async openTextDocument(uriOrPath: any) {
+        if (typeof uriOrPath === 'object' && uriOrPath?.scheme && uriOrPath.scheme !== 'file') {
+          const provider = state.registeredContentProviders.get(uriOrPath.scheme);
+          if (provider) {
+            const text = await provider.provideTextDocumentContent(uriOrPath);
+            const doc = {
+              uri: uriOrPath,
+              text,
+              get lineCount() {
+                return doc.text.split('\n').length;
+              },
+              getText: () => doc.text,
+              lineAt: (line: number) => ({ text: doc.text.split('\n')[line] ?? '' }),
+            };
+            return doc;
+          }
+        }
         const fsPath = typeof uriOrPath === 'string' ? uriOrPath : uriOrPath.fsPath;
         const existing = state.openDocuments.get(fsPath);
         if (existing) return existing;
@@ -388,6 +406,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
 
   if (options.withComments) {
     vscodeMock.CommentMode = { Editing: 0, Preview: 1 };
+    vscodeMock.CommentThreadCollapsibleState = { Collapsed: 0, Expanded: 1 };
     vscodeMock.comments = {
       createCommentController() {
         return (state.commentController = {
@@ -397,6 +416,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
               uri,
               range,
               comments,
+              canReply: true,
               disposed: false,
               dispose: () => {
                 thread.comments = [];

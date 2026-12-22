@@ -1,7 +1,8 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { isInlineThread } from '../core/githubClient';
 import { rangesOfLines } from '../core/rangeMath';
-import type { PendingComment, PrContext } from '../core/types';
+import type { PendingComment, PrCommentEntry, PrCommentsSnapshot, PrContext, PrReviewThread } from '../core/types';
 import type { LocalDrift } from './localDrift';
 import {
   createCommentControllerIfSupported,
@@ -22,6 +23,7 @@ interface CommentHostCallbacks {
   getActivePr: () => PrContext | undefined;
   prToEditorLines: Pick<LocalDrift, 'editorRangesOf' | 'nearestEditorLineIndex'>;
   getPendingComments: () => { reviewKey: string; comments: readonly PendingComment[] };
+  getPrComments: () => PrCommentsSnapshot | undefined;
   onDeleteComment: (commentId: string, reviewKey: string) => Promise<void>;
 }
 
@@ -46,12 +48,30 @@ interface TrackedThread {
   shownComments: string;
 }
 
+interface DesiredThread {
+  threadKey: string;
+  reviewKey: string;
+  filePath: string;
+  prLine: number;
+  shownComments: string;
+  canReply: boolean;
+  buildComments: () => vscode.Comment[];
+}
+
 function shownCommentsOf(comments: readonly PendingComment[]): string {
   return JSON.stringify(comments.map((comment) => [comment.id, comment.body, Boolean(comment.url)]));
 }
 
+function shownThreadCommentsOf(comments: readonly PrCommentEntry[]): string {
+  return JSON.stringify(comments.map((comment) => [comment.id, comment.body, comment.author, comment.isMine, comment.createdAt]));
+}
+
 function threadKeyOf(reviewKey: string, comment: PendingComment): string {
   return `${reviewKey}::${comment.filePath}:${comment.line}`;
+}
+
+function githubThreadKeyOf(thread: PrReviewThread): string {
+  return `gh::${thread.id}`;
 }
 
 function groupByFileAndLine(reviewKey: string, comments: readonly PendingComment[]): Map<string, CommentsOnOneLine> {
@@ -80,6 +100,23 @@ function toNativeComment(comment: PendingComment, reviewKey: string): NativePend
     author: { name: isPosted ? 'You' : 'You (Pending)' },
     contextValue: isPosted ? 'postedComment' : 'pendingComment',
   };
+}
+
+function toNativeGitHubComment(entry: PrCommentEntry): vscode.Comment {
+  const authorName = entry.isMine ? `${entry.author} (You)` : entry.author;
+  const dateLabel = entry.createdAt ? entry.createdAt.slice(0, 10) : undefined;
+  return {
+    body: new vscode.MarkdownString(entry.body),
+    mode: vscode.CommentMode.Preview,
+    author: { name: authorName },
+    contextValue: 'githubComment',
+    ...(dateLabel ? { label: dateLabel } : {}),
+  };
+}
+
+function inlineGitHubThreads(snapshot: PrCommentsSnapshot | undefined): Array<PrReviewThread & { line: number }> {
+  if (!snapshot) return [];
+  return snapshot.threads.filter((thread): thread is PrReviewThread & { line: number } => isInlineThread(thread));
 }
 
 function isNativePendingComment(value: unknown): value is NativePendingComment {
@@ -112,6 +149,15 @@ function fallbackHoverMessage(comment: PendingComment): vscode.MarkdownString {
   return new vscode.MarkdownString(`**${state} PR Comment (L${comment.line}):**\n\n${comment.body}`);
 }
 
+function fallbackThreadHoverMessage(thread: PrReviewThread & { line: number }): vscode.MarkdownString {
+  const sections = thread.comments.map((entry) => {
+    const author = entry.isMine ? `${entry.author} (You)` : entry.author;
+    const date = entry.createdAt ? ` (${entry.createdAt.slice(0, 10)})` : '';
+    return `**${author}**${date}\n\n${entry.body}`;
+  });
+  return new vscode.MarkdownString(sections.join('\n\n---\n\n'));
+}
+
 export class CommentHost implements vscode.Disposable {
   private readonly nativeController: vscode.CommentController | undefined;
   private readonly fallbackDecoration: vscode.TextEditorDecorationType;
@@ -135,11 +181,12 @@ export class CommentHost implements vscode.Disposable {
   syncAll(): void {
     this.revision++;
     const { reviewKey, comments } = this.callbacks.getPendingComments();
+    const ghThreads = inlineGitHubThreads(this.callbacks.getPrComments());
     if (this.nativeController) {
-      this.syncNativeThreads(this.nativeController, reviewKey, comments);
+      this.syncNativeThreads(this.nativeController, reviewKey, comments, ghThreads);
       return;
     }
-    this.syncFallbackDecorations(reviewKey, comments, true);
+    this.syncFallbackDecorations(reviewKey, comments, ghThreads, true);
   }
 
   // VS Code also opens draft threads of its own; those are not ours.
@@ -162,11 +209,14 @@ export class CommentHost implements vscode.Disposable {
       return;
     }
     const fileComments = comments.filter((comment) => comment.filePath === filePath);
-    if (fileComments.length === 0) return;
+    const fileThreads = inlineGitHubThreads(this.callbacks.getPrComments()).filter(
+      (thread) => thread.filePath === filePath
+    );
+    if (fileComments.length === 0 && fileThreads.length === 0) return;
     this.revision++;
     for (const editor of getAllOpenEditors()) {
       if (this.callbacks.resolveFileKey(editor.document) === filePath) {
-        this.syncFallbackEditor(editor, reviewKey, fileComments, true);
+        this.syncFallbackEditor(editor, reviewKey, fileComments, fileThreads, true);
       }
     }
   }
@@ -174,7 +224,8 @@ export class CommentHost implements vscode.Disposable {
   syncVisibleEditorsIfNeeded(): void {
     if (this.nativeController) return;
     const { reviewKey, comments } = this.callbacks.getPendingComments();
-    this.syncFallbackDecorations(reviewKey, comments, false);
+    const ghThreads = inlineGitHubThreads(this.callbacks.getPrComments());
+    this.syncFallbackDecorations(reviewKey, comments, ghThreads, false);
   }
 
   async deleteFromNativeComment(arg: unknown): Promise<void> {
@@ -261,16 +312,49 @@ export class CommentHost implements vscode.Disposable {
   private syncNativeThreads(
     controller: vscode.CommentController,
     reviewKey: string,
-    comments: readonly PendingComment[]
+    comments: readonly PendingComment[],
+    ghThreads: readonly (PrReviewThread & { line: number })[]
   ): void {
     const repoRoot = this.callbacks.resolveRepoRoot();
-    const groups = groupByFileAndLine(reviewKey, comments);
-    this.disposeThreadsNotIn(groups);
+    const desired = this.buildDesiredThreads(reviewKey, comments, ghThreads);
+    this.disposeThreadsNotIn(desired);
     const openUris = this.openDocumentUrisByFile();
-    for (const [threadKey, group] of groups) {
-      const uri = openUris.get(group.filePath) ?? (repoRoot && vscode.Uri.file(path.join(repoRoot, group.filePath)));
-      if (uri) this.syncThread(controller, threadKey, group, uri);
+    for (const [threadKey, spec] of desired) {
+      const uri = openUris.get(spec.filePath) ?? (repoRoot && vscode.Uri.file(path.join(repoRoot, spec.filePath)));
+      if (uri) this.syncThread(controller, threadKey, spec, uri);
     }
+  }
+
+  private buildDesiredThreads(
+    reviewKey: string,
+    comments: readonly PendingComment[],
+    ghThreads: readonly (PrReviewThread & { line: number })[]
+  ): Map<string, DesiredThread> {
+    const desired = new Map<string, DesiredThread>();
+    for (const [threadKey, group] of groupByFileAndLine(reviewKey, comments)) {
+      desired.set(threadKey, {
+        threadKey,
+        reviewKey: group.reviewKey,
+        filePath: group.filePath,
+        prLine: group.line,
+        shownComments: shownCommentsOf(group.comments),
+        canReply: true,
+        buildComments: () => group.comments.map((comment) => toNativeComment(comment, group.reviewKey)),
+      });
+    }
+    for (const thread of ghThreads) {
+      const threadKey = githubThreadKeyOf(thread);
+      desired.set(threadKey, {
+        threadKey,
+        reviewKey,
+        filePath: thread.filePath,
+        prLine: thread.line,
+        shownComments: shownThreadCommentsOf(thread.comments),
+        canReply: false,
+        buildComments: () => thread.comments.map(toNativeGitHubComment),
+      });
+    }
+    return desired;
   }
 
   // One pass over the open documents, not one per thread.
@@ -283,9 +367,9 @@ export class CommentHost implements vscode.Disposable {
     return uris;
   }
 
-  private disposeThreadsNotIn(groups: Map<string, CommentsOnOneLine>): void {
+  private disposeThreadsNotIn(desired: Map<string, DesiredThread>): void {
     for (const [threadKey, tracked] of this.threadsByKey) {
-      if (groups.has(threadKey)) continue;
+      if (desired.has(threadKey)) continue;
       tracked.thread.dispose();
       this.threadsByKey.delete(threadKey);
     }
@@ -294,39 +378,39 @@ export class CommentHost implements vscode.Disposable {
   private syncThread(
     controller: vscode.CommentController,
     threadKey: string,
-    group: CommentsOnOneLine,
+    spec: DesiredThread,
     uri: vscode.Uri
   ): void {
-    const nativeComments = () => group.comments.map((comment) => toNativeComment(comment, group.reviewKey));
-    const shownComments = shownCommentsOf(group.comments);
-    const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(group.filePath, group.line);
+    const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(spec.filePath, spec.prLine);
     const tracked = this.threadsByKey.get(threadKey);
     if (tracked && tracked.thread.uri.fsPath === uri.fsPath) {
-      if (tracked.shownComments !== shownComments) {
-        tracked.thread.comments = nativeComments();
-        tracked.shownComments = shownComments;
+      if (tracked.shownComments !== spec.shownComments) {
+        tracked.thread.comments = spec.buildComments();
+        tracked.shownComments = spec.shownComments;
       }
       if (tracked.thread.range?.start.line !== lineIndex) tracked.thread.range = zeroWidthRangeAt(lineIndex);
       return;
     }
     tracked?.thread.dispose();
-    const thread = controller.createCommentThread(uri, zeroWidthRangeAt(lineIndex), nativeComments());
+    const thread = controller.createCommentThread(uri, zeroWidthRangeAt(lineIndex), spec.buildComments());
+    thread.canReply = spec.canReply;
     this.threadsByKey.set(threadKey, {
       thread,
-      reviewKey: group.reviewKey,
-      filePath: group.filePath,
-      prLine: group.line,
-      shownComments,
+      reviewKey: spec.reviewKey,
+      filePath: spec.filePath,
+      prLine: spec.prLine,
+      shownComments: spec.shownComments,
     });
   }
 
   private syncFallbackDecorations(
     reviewKey: string,
     comments: readonly PendingComment[],
+    ghThreads: readonly (PrReviewThread & { line: number })[],
     force: boolean
   ): void {
     for (const editor of getAllOpenEditors()) {
-      this.syncFallbackEditor(editor, reviewKey, comments, force);
+      this.syncFallbackEditor(editor, reviewKey, comments, ghThreads, force);
     }
   }
 
@@ -334,6 +418,7 @@ export class CommentHost implements vscode.Disposable {
     editor: vscode.TextEditor,
     reviewKey: string,
     comments: readonly PendingComment[],
+    ghThreads: readonly (PrReviewThread & { line: number })[],
     force: boolean
   ): void {
     if (isDocumentClosed(editor.document)) return;
@@ -344,7 +429,11 @@ export class CommentHost implements vscode.Disposable {
     if (!force && this.lastDrawnByEditorObject.get(editor) === drawStateKey) return;
 
     const fileComments = comments.filter((comment) => comment.filePath === fileKey);
-    const badges = fileComments.map((comment) => this.fallbackBadge(editor.document, fileKey, comment));
+    const fileThreads = ghThreads.filter((thread) => thread.filePath === fileKey);
+    const badges = [
+      ...fileComments.map((comment) => this.fallbackBadge(editor.document, fileKey, comment)),
+      ...fileThreads.map((thread) => this.fallbackThreadBadge(editor.document, fileKey, thread)),
+    ];
     editor.setDecorations(this.fallbackDecoration, badges);
     this.lastDrawnByEditorObject.set(editor, drawStateKey);
   }
@@ -361,6 +450,29 @@ export class CommentHost implements vscode.Disposable {
       renderOptions: {
         after: {
           contentText: `  💬 ${truncatePreview(comment.body)}`,
+          color: new vscode.ThemeColor('prReview.unreviewedForeground'),
+          fontStyle: 'italic',
+        },
+      },
+    };
+  }
+
+  private fallbackThreadBadge(
+    document: vscode.TextDocument,
+    fileKey: string,
+    thread: PrReviewThread & { line: number }
+  ): vscode.DecorationOptions {
+    const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(fileKey, thread.line);
+    const first = thread.comments[0]!;
+    const author = first.isMine ? 'You' : `@${first.author}`;
+    const previewText = first.body.replace(/\s+/g, ' ').trim();
+    const replySuffix = thread.comments.length > 1 ? ` (+${thread.comments.length - 1})` : '';
+    return {
+      range: endOfLineRange(document, lineIndex),
+      hoverMessage: fallbackThreadHoverMessage(thread),
+      renderOptions: {
+        after: {
+          contentText: `  💬 ${author}: ${truncatePreview(previewText, 32)}${replySuffix}`,
           color: new vscode.ThemeColor('prReview.unreviewedForeground'),
           fontStyle: 'italic',
         },

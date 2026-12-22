@@ -7,7 +7,7 @@ import { GitHubClient } from '../core/githubClient';
 import { PrCache } from '../core/prCache';
 import { carryOverComments, type HeadChangeFile } from '../core/reviewCarryOver';
 import { localReviewKey, prReviewKey, ReviewStore } from '../core/reviewStore';
-import type { PendingComment, PrContext } from '../core/types';
+import type { PendingComment, PrCommentsSnapshot, PrContext } from '../core/types';
 import { LocalDrift } from './localDrift';
 import { resolveActiveWorkspacePath } from './prSession';
 import { branchKeyOf, RepoTracker } from './repoTracker';
@@ -19,6 +19,7 @@ export interface ReviewUi {
   refreshEditors(): void;
   refreshFile(filePath: string): void;
   refreshMarksAndTree(): void;
+  refreshComments(): void;
 }
 
 export class ReviewSession {
@@ -28,7 +29,11 @@ export class ReviewSession {
   readonly github: GitHubClient;
   readonly drift: LocalDrift;
   readonly repo = new RepoTracker(() => this.clearPr());
-  // GitHub's existing comments are not loaded, so comments posted this session are shown from here.
+  // GitHub's review comments are loaded separately and kept here for the active PR.
+  private prCommentsKey: string | undefined;
+  private prComments: PrCommentsSnapshot | undefined;
+  private fetchedUrls: Set<string> = new Set();
+  // Comments posted this session before the next GitHub comments refresh catches up.
   private readonly postedThisSession = new Map<string, PendingComment[]>();
   private _pr: PrContext | undefined;
   private _lookedUpBranchKey: string | undefined;
@@ -71,11 +76,13 @@ export class ReviewSession {
   }
 
   activateCachedPr(branchKey: string, pr: PrContext): void {
+    this.dropCommentsIfDifferentPr(pr);
     this._pr = pr;
     this._lookedUpBranchKey = branchKey;
   }
 
   activatePr(repo: RepoContext, pr: PrContext): void {
+    this.dropCommentsIfDifferentPr(pr);
     this.repo.setActive(repo.repoRoot, repo.branch, repo);
     this._pr = pr;
     this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
@@ -84,21 +91,51 @@ export class ReviewSession {
   activateLocalMode(repo: RepoContext): void {
     this.repo.setActive(repo.repoRoot, repo.branch, repo);
     this._pr = undefined;
+    this.clearPrComments();
     this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
   }
 
   clearPr({ keepLookup = false } = {}): void {
     this._pr = undefined;
+    this.clearPrComments();
     if (!keepLookup) this._lookedUpBranchKey = undefined;
+  }
+
+  getPrComments(): PrCommentsSnapshot | undefined {
+    if (!this._pr || this.prCommentsKey !== prReviewKey(this._pr)) return undefined;
+    return this.prComments;
+  }
+
+  setPrComments(reviewKey: string, snapshot: PrCommentsSnapshot): void {
+    if (!this._pr || prReviewKey(this._pr) !== reviewKey) return;
+    this.prCommentsKey = reviewKey;
+    this.prComments = snapshot;
+    this.fetchedUrls = collectCommentUrls(snapshot);
+  }
+
+  clearPrComments(): void {
+    this.prCommentsKey = undefined;
+    this.prComments = undefined;
+    this.fetchedUrls.clear();
+  }
+
+  private dropCommentsIfDifferentPr(pr: PrContext): void {
+    if (this.prCommentsKey !== prReviewKey(pr)) this.clearPrComments();
   }
 
   reviewKey(): string {
     return this._pr ? prReviewKey(this._pr) : localReviewKey(this.repo.branch);
   }
 
-  shownComments(reviewKey = this.reviewKey()): { reviewKey: string; comments: PendingComment[] } {
+  shownComments(reviewKey = this.reviewKey()): { reviewKey: string; comments: readonly PendingComment[] } {
     const pending = this.store.getPendingComments(reviewKey);
-    return { reviewKey, comments: [...pending, ...(this.postedThisSession.get(reviewKey) ?? [])] };
+    const posted = this.postedThisSession.get(reviewKey);
+    if (!posted || posted.length === 0) return { reviewKey, comments: pending };
+    const urls = this.prCommentsKey === reviewKey ? this.fetchedUrls : undefined;
+    const unreflectedPosted =
+      !urls || urls.size === 0 ? posted : posted.filter((comment) => !comment.url || !urls.has(comment.url));
+    if (unreflectedPosted.length === 0) return { reviewKey, comments: pending };
+    return { reviewKey, comments: [...pending, ...unreflectedPosted] };
   }
 
   recordPostedComment(reviewKey: string, comment: PendingComment): void {
@@ -166,4 +203,14 @@ function pathInsideRepo(root: string, fsPath: string): string | undefined {
   const relativePath = normalizeRepoRelativePath(root, fsPath);
   const isOutsideRepo = relativePath === '..' || relativePath.startsWith('../');
   return isOutsideRepo ? undefined : relativePath;
+}
+
+function collectCommentUrls(snapshot: PrCommentsSnapshot): Set<string> {
+  const urls = new Set<string>();
+  for (const thread of snapshot.threads) {
+    for (const comment of thread.comments) {
+      if (comment.url) urls.add(comment.url);
+    }
+  }
+  return urls;
 }

@@ -1,6 +1,16 @@
-import { classifyPrFile, type GitHubPullFileDto } from './diff';
+import { classifyPrFile, toPosixPath, type GitHubPullFileDto } from './diff';
 import type { HeadChangeFile } from './reviewCarryOver';
-import type { PendingComment, PrContext, PrFileDiff, PrSummary, ReviewEvent } from './types';
+import type {
+  PendingComment,
+  PrCommentEntry,
+  PrCommentsSnapshot,
+  PrContext,
+  PrFileDiff,
+  PrGeneralComment,
+  PrReviewThread,
+  PrSummary,
+  ReviewEvent,
+} from './types';
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
 const REQUEST_TIMEOUT_MS = 15_000;
@@ -12,6 +22,8 @@ const PAGES_FETCHED_IN_PARALLEL = 4;
 const PRS_PER_PAGE = 100;
 // Looking for a fork PR pages through every open PR: past 1,000 it costs too much of the rate limit per branch.
 const FORK_SCAN_MAX_PAGES = 10;
+const COMMENTS_PER_PAGE = 100;
+const COMMENTS_EXTRA_MAX_PAGES = 5;
 const MAX_PARALLEL_PAGE_SPAN = 50;
 const MS_PER_SECOND = 1000;
 const MS_PER_MINUTE = 60_000;
@@ -48,6 +60,123 @@ interface GraphQlRequest {
   variables: Record<string, unknown>;
 }
 
+interface GraphQlPageInfo {
+  hasNextPage?: boolean;
+  endCursor?: string | null;
+}
+
+interface GraphQlConnection<TNode> {
+  pageInfo?: GraphQlPageInfo;
+  nodes?: Array<TNode | null>;
+}
+
+interface GraphQlCommentNode {
+  id?: string;
+  body?: string | null;
+  url?: string | null;
+  createdAt?: string | null;
+  author?: { login?: string | null } | null;
+}
+
+interface GraphQlReviewThreadNode {
+  id?: string;
+  isResolved?: boolean;
+  isOutdated?: boolean;
+  path?: string | null;
+  line?: number | null;
+  originalLine?: number | null;
+  diffSide?: 'LEFT' | 'RIGHT' | null;
+  subjectType?: 'LINE' | 'FILE' | null;
+  comments?: { nodes?: Array<GraphQlCommentNode | null> };
+}
+
+interface GraphQlReviewNode {
+  id?: string;
+  state?: string | null;
+  body?: string | null;
+  url?: string | null;
+  submittedAt?: string | null;
+  author?: { login?: string | null } | null;
+}
+
+interface GraphQlPullCommentsData {
+  viewer?: { login?: string | null } | null;
+  repository?: {
+    pullRequest?: {
+      reviewThreads?: GraphQlConnection<GraphQlReviewThreadNode>;
+      comments?: GraphQlConnection<GraphQlCommentNode>;
+      reviews?: GraphQlConnection<GraphQlReviewNode>;
+    } | null;
+  } | null;
+}
+
+const PR_COMMENTS_INITIAL_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: ${COMMENTS_PER_PAGE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine diffSide subjectType
+          comments(first: ${COMMENTS_PER_PAGE}) {
+            nodes { id body url createdAt author { login } }
+          }
+        }
+      }
+      comments(first: ${COMMENTS_PER_PAGE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body url createdAt author { login } }
+      }
+      reviews(first: ${COMMENTS_PER_PAGE}) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id state body url submittedAt author { login } }
+      }
+    }
+  }
+}`.trim();
+
+const PR_REVIEW_THREADS_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviewThreads(first: ${COMMENTS_PER_PAGE}, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id isResolved isOutdated path line originalLine diffSide subjectType
+          comments(first: ${COMMENTS_PER_PAGE}) {
+            nodes { id body url createdAt author { login } }
+          }
+        }
+      }
+    }
+  }
+}`.trim();
+
+const PR_ISSUE_COMMENTS_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      comments(first: ${COMMENTS_PER_PAGE}, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id body url createdAt author { login } }
+      }
+    }
+  }
+}`.trim();
+
+const PR_REVIEWS_PAGE_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      reviews(first: ${COMMENTS_PER_PAGE}, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id state body url submittedAt author { login } }
+      }
+    }
+  }
+}`.trim();
+
 interface TokenProvider {
   getToken(): Promise<string | undefined>;
   onUnauthorized(): Promise<string | undefined>;
@@ -71,6 +200,10 @@ interface PrMatchResult {
 
 export function findCommentsOutsideDiff(pr: PrContext, comments: readonly PendingComment[]): PendingComment[] {
   return comments.filter((comment) => comment.lineChanged || !isCommentableLine(pr, comment));
+}
+
+export function isInlineThread(thread: PrReviewThread): boolean {
+  return !thread.isOutdated && thread.subjectType !== 'FILE' && thread.diffSide !== 'LEFT' && thread.line !== undefined;
 }
 
 function isCommentableLine(pr: PrContext, comment: PendingComment): boolean {
@@ -266,6 +399,70 @@ function toReviewCommentDto(comment: PendingComment) {
   return { path: comment.filePath, line: comment.line, side: 'RIGHT', body: comment.body };
 }
 
+function presentNodes<TNode>(connection?: GraphQlConnection<TNode>): TNode[] {
+  return (connection?.nodes ?? []).filter((node): node is TNode => node !== null && node !== undefined);
+}
+
+export function stripHtmlComments(text: string): string {
+  return text.replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function toCommentEntry(node: GraphQlCommentNode, viewerLogin: string | undefined): PrCommentEntry | undefined {
+  if (!node.id) return undefined;
+  const author = node.author?.login ?? 'ghost';
+  return {
+    id: node.id,
+    author,
+    body: stripHtmlComments(node.body ?? '').trim(),
+    url: node.url ?? '',
+    createdAt: node.createdAt ?? '',
+    isMine: Boolean(viewerLogin && author === viewerLogin),
+  };
+}
+
+function toReviewThread(node: GraphQlReviewThreadNode, viewerLogin: string | undefined): PrReviewThread | undefined {
+  if (!node.id || !node.path || node.isResolved) return undefined;
+  const comments = (node.comments?.nodes ?? [])
+    .filter((comment): comment is GraphQlCommentNode => Boolean(comment))
+    .map((comment) => toCommentEntry(comment, viewerLogin))
+    .filter((comment): comment is PrCommentEntry => Boolean(comment));
+  if (comments.length === 0) return undefined;
+  return {
+    id: node.id,
+    filePath: toPosixPath(node.path),
+    ...(typeof node.line === 'number' ? { line: node.line } : {}),
+    ...(typeof node.originalLine === 'number' ? { originalLine: node.originalLine } : {}),
+    ...(node.diffSide ? { diffSide: node.diffSide } : {}),
+    ...(node.subjectType ? { subjectType: node.subjectType } : {}),
+    isResolved: Boolean(node.isResolved),
+    isOutdated: Boolean(node.isOutdated),
+    comments,
+  };
+}
+
+function toGeneralIssueComment(node: GraphQlCommentNode, viewerLogin: string | undefined): PrGeneralComment | undefined {
+  const entry = toCommentEntry(node, viewerLogin);
+  return entry ? { ...entry, kind: 'comment' } : undefined;
+}
+
+function toGeneralReview(node: GraphQlReviewNode, viewerLogin: string | undefined): PrGeneralComment | undefined {
+  if (!node.id || node.state === 'PENDING') return undefined;
+  const body = stripHtmlComments(node.body ?? '').trim();
+  const isVerdict = node.state === 'APPROVED' || node.state === 'CHANGES_REQUESTED';
+  if (!body && !isVerdict) return undefined;
+  const author = node.author?.login ?? 'ghost';
+  return {
+    id: node.id,
+    kind: 'review',
+    ...(node.state ? { state: node.state } : {}),
+    author,
+    body,
+    url: node.url ?? '',
+    createdAt: node.submittedAt ?? '',
+    isMine: Boolean(viewerLogin && author === viewerLogin),
+  };
+}
+
 export class GitHubClient {
   constructor(
     private readonly tokens: TokenProvider,
@@ -456,12 +653,79 @@ export class GitHubClient {
     }
   }
 
-  private async runGraphQl(graphQlRequest: GraphQlRequest): Promise<void> {
+  async fetchPrComments(owner: string, repo: string, pullNumber: number): Promise<PrCommentsSnapshot> {
+    const baseVars = { owner, repo, number: pullNumber };
+    const data = await this.runGraphQl<GraphQlPullCommentsData>({
+      query: PR_COMMENTS_INITIAL_QUERY,
+      variables: baseVars,
+    });
+    const viewerLogin = data.viewer?.login ?? undefined;
+    const prData = data.repository?.pullRequest;
+    if (!prData) return { ...(viewerLogin ? { viewerLogin } : {}), threads: [], generalComments: [] };
+
+    const [threadNodes, commentNodes, reviewNodes] = await Promise.all([
+      this.collectGraphQlPages(
+        prData.reviewThreads,
+        PR_REVIEW_THREADS_PAGE_QUERY,
+        baseVars,
+        (next) => next.repository?.pullRequest?.reviewThreads
+      ),
+      this.collectGraphQlPages(
+        prData.comments,
+        PR_ISSUE_COMMENTS_PAGE_QUERY,
+        baseVars,
+        (next) => next.repository?.pullRequest?.comments
+      ),
+      this.collectGraphQlPages(
+        prData.reviews,
+        PR_REVIEWS_PAGE_QUERY,
+        baseVars,
+        (next) => next.repository?.pullRequest?.reviews
+      ),
+    ]);
+
+    const threads = threadNodes
+      .map((node) => toReviewThread(node, viewerLogin))
+      .filter((thread): thread is PrReviewThread => Boolean(thread));
+    const generalComments = [
+      ...commentNodes
+        .map((node) => toGeneralIssueComment(node, viewerLogin))
+        .filter((item): item is PrGeneralComment => Boolean(item)),
+      ...reviewNodes
+        .map((node) => toGeneralReview(node, viewerLogin))
+        .filter((item): item is PrGeneralComment => Boolean(item)),
+    ].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+    return { ...(viewerLogin ? { viewerLogin } : {}), threads, generalComments };
+  }
+
+  private async collectGraphQlPages<TNode>(
+    initial: GraphQlConnection<TNode> | undefined,
+    query: string,
+    baseVars: Record<string, unknown>,
+    pick: (data: GraphQlPullCommentsData) => GraphQlConnection<TNode> | undefined
+  ): Promise<TNode[]> {
+    const items = presentNodes(initial);
+    let pageInfo = initial?.pageInfo;
+    for (let extra = 0; extra < COMMENTS_EXTRA_MAX_PAGES && pageInfo?.hasNextPage && pageInfo.endCursor; extra++) {
+      const next = await this.runGraphQl<GraphQlPullCommentsData>({
+        query,
+        variables: { ...baseVars, after: pageInfo.endCursor },
+      });
+      const connection = pick(next);
+      items.push(...presentNodes(connection));
+      pageInfo = connection?.pageInfo;
+    }
+    return items;
+  }
+
+  private async runGraphQl<TData = unknown>(graphQlRequest: GraphQlRequest): Promise<TData> {
     const response = await this.postJson(`${GITHUB_API_ORIGIN}/graphql`, graphQlRequest);
-    const result = (await response.json()) as { errors?: Array<{ message?: string }> };
+    const result = (await response.json()) as { data?: TData; errors?: Array<{ message?: string }> };
     if (result.errors?.length) {
       throw new Error(result.errors.map((error) => error.message).join('; '));
     }
+    return (result.data ?? {}) as TData;
   }
 
   async postReviewComment(pr: PrContext, comment: Pick<PendingComment, 'filePath' | 'line' | 'body'>): Promise<string> {

@@ -72,3 +72,41 @@ export interface PrReviewState {
   wholeFileReviewed: Record<string, boolean>;
   pendingComments: PendingComment[];
 }
+
+export interface PrCommentEntry {
+  id: string;
+  author: string;
+  body: string;
+  url: string;
+  createdAt: string;
+  isMine: boolean;
+}
+
+export interface PrReviewThread {
+  id: string;
+  filePath: string;
+  /** Current 1-based line on the PR head when active on a line; undefined if outdated or file-level. */
+  line?: number;
+  originalLine?: number;
+  diffSide?: 'LEFT' | 'RIGHT';
+  subjectType?: 'LINE' | 'FILE';
+  isResolved: boolean;
+  isOutdated: boolean;
+  comments: PrCommentEntry[];
+}
+
+export type GeneralCommentKind = 'comment' | 'review';
+
+export interface PrGeneralComment extends PrCommentEntry {
+  kind: GeneralCommentKind;
+  /** For review summaries: APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED. */
+  state?: string;
+}
+
+export interface PrCommentsSnapshot {
+  viewerLogin?: string;
+  /** Unresolved review threads (inline on current lines, plus outdated/file-level/LEFT-side threads). */
+  threads: PrReviewThread[];
+  /** General PR conversation comments and review summaries, oldest first. */
+  generalComments: PrGeneralComment[];
+}
