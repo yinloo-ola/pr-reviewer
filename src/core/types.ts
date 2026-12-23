@@ -32,6 +32,10 @@ export interface PrFileDiff {
   /** RIGHT-side `+` and context lines: the only lines GitHub accepts comments on. */
   commentableLines: Set<number>;
   previousPath?: string;
+  /** Git blob SHA from REST /pulls/{n}/files, used to recognize unchanged files across force-pushes. */
+  blobSha?: string;
+  /** Short hash of patch (when present) or non-patch identity fields, distinguishing shifted line numbers. */
+  patchHash?: string;
 }
 
 export interface PrSummary {

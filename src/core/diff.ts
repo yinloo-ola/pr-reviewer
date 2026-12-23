@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import type { PrFileClassification, PrFileDiff } from './types';
 
 export interface GitHubPullFileDto {
   filename: string;
   previous_filename?: string;
   status: string;
+  sha?: string;
   patch?: string;
   additions?: number;
   deletions?: number;
@@ -81,14 +83,25 @@ function classify(file: GitHubPullFileDto, changedLineCount: number): PrFileClas
   return 'binary';
 }
 
+function computePatchHash(file: GitHubPullFileDto, previousPath?: string): string {
+  const material =
+    file.patch !== undefined
+      ? `patch:${file.patch}`
+      : `meta:${file.status}:${previousPath ?? ''}:${file.additions ?? 0}:${file.deletions ?? 0}:${file.changes ?? 0}`;
+  return createHash('sha1').update(material).digest('hex').slice(0, 12);
+}
+
 export function classifyPrFile(file: GitHubPullFileDto): PrFileDiff {
   const { changedLines, commentableLines } = parsePatchLineSets(file.patch);
+  const previousPath = file.previous_filename ? toPosixPath(file.previous_filename) : undefined;
   return {
     filePath: toPosixPath(file.filename),
     status: file.status,
     classification: classify(file, changedLines.size),
     changedLines,
     commentableLines,
-    ...(file.previous_filename ? { previousPath: toPosixPath(file.previous_filename) } : {}),
+    ...(previousPath ? { previousPath } : {}),
+    ...(file.sha ? { blobSha: file.sha } : {}),
+    patchHash: computePatchHash(file, previousPath),
   };
 }
