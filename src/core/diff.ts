@@ -21,6 +21,7 @@ export interface DiffHunk {
 }
 
 const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+const PATCH_HASH_LENGTH = 12;
 
 export function toPosixPath(filePath: string): string {
   return filePath.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -88,7 +89,7 @@ function computePatchHash(file: GitHubPullFileDto, previousPath?: string): strin
     file.patch !== undefined
       ? `patch:${file.patch}`
       : `meta:${file.status}:${previousPath ?? ''}:${file.additions ?? 0}:${file.deletions ?? 0}:${file.changes ?? 0}`;
-  return createHash('sha1').update(material).digest('hex').slice(0, 12);
+  return createHash('sha1').update(material).digest('hex').slice(0, PATCH_HASH_LENGTH);
 }
 
 export function classifyPrFile(file: GitHubPullFileDto): PrFileDiff {

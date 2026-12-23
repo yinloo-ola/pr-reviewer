@@ -37,9 +37,10 @@ export class ReviewSession {
   private readonly postedThisSession = new Map<string, PendingComment[]>();
   // Last-known GitHub viewerViewedState === 'VIEWED' paths for active PR (used by Reset & markFileUnreviewed).
   private readonly lastKnownViewedPaths = new Map<string, Set<string>>();
-  // Monotonic edit sequence per file so stale inbound viewed snapshots never overwrite newer local toggles.
+  // Monotonic edit sequence per reviewKey/file so stale inbound viewed snapshots never overwrite newer local toggles.
   private editSeq = 0;
-  private readonly lastEditedSeq = new Map<string, number>();
+  private readonly lastEditedSeqByKey = new Map<string, Map<string, number>>();
+  private onPrCleared: (() => void) | undefined;
   private _pr: PrContext | undefined;
   private _lookedUpBranchKey: string | undefined;
 
@@ -80,14 +81,18 @@ export class ReviewSession {
     this._lookedUpBranchKey = branchKey;
   }
 
+  setOnPrCleared(listener: () => void): void {
+    this.onPrCleared = listener;
+  }
+
   activateCachedPr(branchKey: string, pr: PrContext): void {
-    this.dropCommentsIfDifferentPr(pr);
+    this.dropIfDifferentPr(pr);
     this._pr = pr;
     this._lookedUpBranchKey = branchKey;
   }
 
   activatePr(repo: RepoContext, pr: PrContext): void {
-    this.dropCommentsIfDifferentPr(pr);
+    this.dropIfDifferentPr(pr);
     this.repo.setActive(repo.repoRoot, repo.branch, repo);
     this._pr = pr;
     this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
@@ -96,13 +101,13 @@ export class ReviewSession {
   activateLocalMode(repo: RepoContext): void {
     this.repo.setActive(repo.repoRoot, repo.branch, repo);
     this._pr = undefined;
-    this.clearPrComments();
+    this.clearActivePrData();
     this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
   }
 
   clearPr({ keepLookup = false } = {}): void {
     this._pr = undefined;
-    this.clearPrComments();
+    this.clearActivePrData();
     if (!keepLookup) this._lookedUpBranchKey = undefined;
   }
 
@@ -122,15 +127,20 @@ export class ReviewSession {
     this.prCommentsKey = undefined;
     this.prComments = undefined;
     this.fetchedUrls.clear();
-    this.lastKnownViewedPaths.clear();
   }
 
-  private dropCommentsIfDifferentPr(pr: PrContext): void {
+  private clearActivePrData(): void {
+    this.clearPrComments();
+    this.lastKnownViewedPaths.clear();
+    this.lastEditedSeqByKey.clear();
+    this.onPrCleared?.();
+  }
+
+  private dropIfDifferentPr(pr: PrContext): void {
     const nextKey = prReviewKey(pr);
-    if (this.prCommentsKey !== nextKey) {
-      this.clearPrComments();
-      this.lastKnownViewedPaths.clear();
-    }
+    const activeKey = this._pr ? prReviewKey(this._pr) : undefined;
+    if (this.prCommentsKey && this.prCommentsKey !== nextKey) this.clearPrComments();
+    if (activeKey && activeKey !== nextKey) this.clearActivePrData();
   }
 
   getLastKnownViewedPaths(reviewKey: string): ReadonlySet<string> | undefined {
@@ -142,32 +152,65 @@ export class ReviewSession {
     this.lastKnownViewedPaths.set(reviewKey, new Set(viewedPaths));
   }
 
+  mergeLastKnownViewedPaths(
+    reviewKey: string,
+    snapshot: { viewedPaths: ReadonlySet<string>; complete: boolean },
+    skipPaths: ReadonlySet<string>
+  ): void {
+    if (!this._pr || prReviewKey(this._pr) !== reviewKey) return;
+    const previous = this.lastKnownViewedPaths.get(reviewKey);
+    if (snapshot.complete) {
+      const next = new Set<string>();
+      for (const filePath of snapshot.viewedPaths) {
+        if (!skipPaths.has(filePath)) next.add(filePath);
+      }
+      if (previous) {
+        for (const filePath of previous) {
+          if (skipPaths.has(filePath)) next.add(filePath);
+        }
+      }
+      this.lastKnownViewedPaths.set(reviewKey, next);
+      return;
+    }
+    const merged = new Set(previous);
+    for (const filePath of snapshot.viewedPaths) {
+      if (!skipPaths.has(filePath)) merged.add(filePath);
+    }
+    this.lastKnownViewedPaths.set(reviewKey, merged);
+  }
+
   removeLastKnownViewedPaths(reviewKey: string, filePaths: Iterable<string>): void {
     const known = this.lastKnownViewedPaths.get(reviewKey);
     if (!known) return;
     for (const filePath of filePaths) known.delete(filePath);
   }
 
-  clearLastKnownViewedPaths(reviewKey?: string): void {
-    if (reviewKey === undefined) this.lastKnownViewedPaths.clear();
-    else this.lastKnownViewedPaths.delete(reviewKey);
+  clearLastKnownViewedPaths(reviewKey: string): void {
+    this.lastKnownViewedPaths.delete(reviewKey);
   }
 
   currentEditSeq(): number {
     return this.editSeq;
   }
 
-  recordFileEdit(filePath: string): void {
-    this.lastEditedSeq.set(filePath, ++this.editSeq);
+  recordFileEdit(filePath: string, reviewKey = this.reviewKey()): void {
+    let map = this.lastEditedSeqByKey.get(reviewKey);
+    if (!map) {
+      map = new Map();
+      this.lastEditedSeqByKey.set(reviewKey, map);
+    }
+    map.set(filePath, ++this.editSeq);
   }
 
-  recordFilesEdited(filePaths: Iterable<string>): void {
-    for (const filePath of filePaths) this.recordFileEdit(filePath);
+  recordFilesEdited(filePaths: Iterable<string>, reviewKey = this.reviewKey()): void {
+    for (const filePath of filePaths) this.recordFileEdit(filePath, reviewKey);
   }
 
-  filesEditedSince(seq: number): Set<string> {
+  filesEditedSince(reviewKey: string, seq: number): Set<string> {
     const edited = new Set<string>();
-    for (const [filePath, fileSeq] of this.lastEditedSeq) {
+    const map = this.lastEditedSeqByKey.get(reviewKey);
+    if (!map) return edited;
+    for (const [filePath, fileSeq] of map) {
       if (fileSeq > seq) edited.add(filePath);
     }
     return edited;

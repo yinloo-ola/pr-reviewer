@@ -123,6 +123,8 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
     ]);
     // Inbound VIEWED sync must not echo markFileAsViewed back to GitHub.
     expect(graphql).toHaveLength(0);
+    // Head-sync notice reports how many unchanged files were kept instead of claiming all marks were reset.
+    expect(state.infoMessages.some((m: string) => m.includes('kept marks for 2 unchanged file(s)'))).toBe(true);
   });
 
   test('explicit refresh clears locally fully reviewed UNVIEWED file but keeps partial file untouched', async () => {
@@ -165,6 +167,7 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
     await tick(50);
 
     expect(await statusOf(tree, FILE_A)).toBe('unreviewed');
+    expect(pr42(workspaceStore).fileFingerprints?.[FILE_A]).toBeUndefined();
     expect(await statusOf(tree, FILE_B)).toBe('partial');
     expect(pr42(workspaceStore).reviewedByFile[FILE_B]).toEqual([{ startLine: 2, endLine: 3 }]);
     expect(graphql).toHaveLength(0);
@@ -235,11 +238,12 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
     await tick(50);
     expect(await statusOf(tree, FILE_A)).toBe('reviewed');
 
-    // Mismatched headSha
-    opts.viewedFilesData = viewedResponse('different-head-sha', [], false, null);
+    // Mismatched headSha with a VIEWED file must NOT add or clear marks.
+    opts.viewedFilesData = viewedResponse('different-head-sha', [{ path: FILE_B, viewerViewedState: 'VIEWED' }], false, null);
     await vscodeMock.commands.executeCommand('prReview.refreshTree');
     await tick(50);
     expect(await statusOf(tree, FILE_A)).toBe('reviewed');
+    expect(await statusOf(tree, FILE_B)).toBeUndefined();
   });
 
   test('unmarking a file or confirming reset while viewed fetch is in flight prevents stale VIEWED from re-marking it', async () => {
@@ -284,20 +288,17 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
       releaseViewed = resolve;
     });
     const graphql: any[] = [];
-    let callCount = 0;
     const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
       graphql,
       prFiles: [
         { filename: FILE_A, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-a' },
         { filename: FILE_B, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-b' },
       ],
-      viewedFilesData: () => {
-        callCount++;
-        return viewedResponse(headSha, [
+      viewedFilesData: () =>
+        viewedResponse(headSha, [
           { path: FILE_A, viewerViewedState: 'VIEWED' },
-          { path: FILE_B, viewerViewedState: callCount === 1 ? 'VIEWED' : 'VIEWED' },
-        ]);
-      },
+          { path: FILE_B, viewerViewedState: 'VIEWED' },
+        ]),
       initialWorkspaceState: {
         'prReview.state.v1': {
           'acme/widget#42': {
@@ -350,5 +351,103 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
     releaseViewed();
     await tick(60);
     expect(await statusOf(second.state.treeProviders.get('prReview.reviewTree'), FILE_A)).toBe('unreviewed');
+  });
+
+  test('explicit refresh clears unpreserved DISMISSED file, upgrades partial and zero-line VIEWED files, and skips clearing locally marked file during refresh', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const ZERO_FILE = 'packages/app/src/renamed.ts';
+    let releaseViewed!: () => void;
+    let viewedFilesGate: Promise<void> | undefined;
+    let viewedEntries: Array<{ path: string; viewerViewedState: 'VIEWED' | 'UNVIEWED' | 'DISMISSED' }> = [
+      { path: FILE_A, viewerViewedState: 'DISMISSED' },
+      { path: FILE_B, viewerViewedState: 'VIEWED' },
+      { path: ZERO_FILE, viewerViewedState: 'VIEWED' },
+      { path: FILE_C, viewerViewedState: 'UNVIEWED' },
+    ];
+    const opts: any = {
+      get viewedFilesGate() {
+        return viewedFilesGate;
+      },
+      prFiles: [
+        { filename: FILE_A, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-a' },
+        { filename: FILE_B, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-b' },
+        { filename: FILE_C, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-c' },
+        { filename: ZERO_FILE, status: 'renamed', previous_filename: 'old.ts', sha: 'blob-z' },
+      ],
+      viewedFilesData: () => viewedResponse(headSha, viewedEntries),
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'acme/widget#42': {
+            headSha,
+            reviewedByFile: {
+              [FILE_A]: [{ startLine: 2, endLine: 4 }],
+              [FILE_B]: [{ startLine: 2, endLine: 3 }],
+            },
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    };
+    const { vscodeMock, state, workspaceStore } = await openPrFile(subWorkspace, headSha, opts);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await tick(50);
+    const tree = state.treeProviders.get('prReview.reviewTree');
+
+    // Inbound VIEWED upgrades partial B to full changedLines and marks zero-line file wholeFileReviewed.
+    expect(await statusOf(tree, FILE_B)).toBe('reviewed');
+    expect(pr42(workspaceStore).reviewedByFile[FILE_B]).toEqual([{ startLine: 2, endLine: 4 }]);
+    expect(await statusOf(tree, ZERO_FILE)).toBe('reviewed');
+    expect(pr42(workspaceStore).wholeFileReviewed[ZERO_FILE]).toBe(true);
+    expect(pr42(workspaceStore).reviewedByFile[ZERO_FILE]).toBeUndefined();
+    // Initial selectPr is additive: A (DISMISSED) stays reviewed.
+    expect(await statusOf(tree, FILE_A)).toBe('reviewed');
+
+    // Explicit refresh clears unpreserved DISMISSED A.
+    await vscodeMock.commands.executeCommand('prReview.refreshTree');
+    await tick(50);
+    expect(await statusOf(tree, FILE_A)).toBe('unreviewed');
+
+    // Start a gated explicit refresh returning C = UNVIEWED while user marks C reviewed locally.
+    viewedFilesGate = new Promise<void>((resolve) => {
+      releaseViewed = resolve;
+    });
+    const refreshPromise = vscodeMock.commands.executeCommand('prReview.refreshTree');
+    await tick(20);
+    await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', await nodeFor(tree, FILE_C));
+    expect(await statusOf(tree, FILE_C)).toBe('reviewed');
+    releaseViewed();
+    await refreshPromise;
+    await tick(50);
+    expect(await statusOf(tree, FILE_C)).toBe('reviewed');
+  });
+
+  test('markFileUnreviewed sends unmarkFileAsViewed only for unreviewed files present in lastKnownViewedPaths', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const graphql: any[] = [];
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
+      graphql,
+      prFiles: [
+        { filename: FILE_A, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-a' },
+        { filename: FILE_B, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-b' },
+      ],
+      viewedFilesData: viewedResponse(headSha, [
+        { path: FILE_A, viewerViewedState: 'VIEWED' },
+        { path: FILE_B, viewerViewedState: 'UNVIEWED' },
+      ]),
+    });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await tick(50);
+    const tree = state.treeProviders.get('prReview.reviewTree');
+
+    // B is unreviewed and NOT in lastKnownViewedPaths -> no mutation sent.
+    await vscodeMock.commands.executeCommand('prReview.markFileUnreviewed', await nodeFor(tree, FILE_B));
+    expect(graphql).toHaveLength(0);
+
+    // A is in lastKnownViewedPaths -> unmarkFileAsViewed sent.
+    await vscodeMock.commands.executeCommand('prReview.markFileUnreviewed', await nodeFor(tree, FILE_A));
+    expect(graphql).toHaveLength(1);
+    expect(graphql[0].query).toContain('unmarkFileAsViewed');
+    expect(viewedPaths(graphql[0])).toEqual([FILE_A]);
   });
 });

@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import { normalizeSelectionToOneBased } from '../core/rangeMath';
+import { hasAnyMarksForFile } from '../core/reviewStore';
 import { createSerialQueue } from '../core/serialQueue';
 import type { LineRange, PrFileDiff, PrReviewState } from '../core/types';
 import type { PrLoader } from './prLoader';
@@ -80,17 +81,13 @@ export class ReviewMarking {
           if (!this.session.pr?.files.has(toggle.filePath)) return false;
           if (toggle.isReviewed) return true;
           if (forcedReviewed !== false) return false;
-          const hasLocalMarks = Boolean(
-            state.wholeFileReviewed[toggle.filePath] || (state.reviewedByFile[toggle.filePath]?.length ?? 0) > 0
-          );
-          return hasLocalMarks || Boolean(knownViewed?.has(toggle.filePath));
+          return hasAnyMarksForFile(state, toggle.filePath) || Boolean(knownViewed?.has(toggle.filePath));
         })
         .map((toggle) => toggle.filePath)
     );
     await this.applyChange(filePaths, () => this.session.store.setFilesReviewed(reviewKey, markAsReviewed, toggles), {
       reviewedBefore,
     });
-    if (!markAsReviewed) this.session.removeLastKnownViewedPaths(reviewKey, reviewedBefore);
   }
 
   async reset(): Promise<void> {
@@ -102,13 +99,14 @@ export class ReviewMarking {
     if (confirm !== 'Reset') return;
     const reviewKey = this.session.reviewKey();
     const pr = this.session.pr;
-    const prFiles = pr?.nodeId ? [...pr.files.keys()] : [];
+    const allPrFiles = pr ? [...pr.files.keys()] : [];
+    const prFilesWithNodeId = pr?.nodeId ? allPrFiles : [];
     const knownViewed = this.session.getLastKnownViewedPaths(reviewKey);
-    const previouslyReviewed = prFiles.filter(
+    const previouslyReviewed = prFilesWithNodeId.filter(
       (filePath) => this.progress.isFullyReviewedPrFile(filePath) || Boolean(knownViewed?.has(filePath))
     );
     this.loader.invalidateViewedLoad();
-    this.session.recordFilesEdited(prFiles);
+    this.session.recordFilesEdited(allPrFiles, reviewKey);
     await this.session.store.resetReviewedState(reviewKey);
     this.session.clearLastKnownViewedPaths(reviewKey);
     this.ui.refreshMarksAndTree();
@@ -160,6 +158,9 @@ export class ReviewMarking {
     const reviewedNow = this.reviewedPrFilesIn(filePaths);
     const newlyReviewed = filePaths.filter((filePath) => reviewedNow.has(filePath) && !reviewedBefore.has(filePath));
     const noLongerReviewed = filePaths.filter((filePath) => !reviewedNow.has(filePath) && reviewedBefore.has(filePath));
+    if (noLongerReviewed.length > 0) {
+      this.session.removeLastKnownViewedPaths(this.session.reviewKey(), noLongerReviewed);
+    }
     await Promise.all([this.setViewedOnGitHub(newlyReviewed, true), this.setViewedOnGitHub(noLongerReviewed, false)]);
   }
 

@@ -688,6 +688,12 @@ export class GitHubClient {
     const dismissedPaths = new Set<string>();
     let headSha: string | undefined;
     let cursor: string | undefined;
+    const snapshot = (complete: boolean): ViewedFilesSnapshot => ({
+      ...(headSha ? { headSha } : {}),
+      viewedPaths,
+      dismissedPaths,
+      complete,
+    });
 
     for (let page = 0; page < VIEWED_FILES_MAX_PAGES; page++) {
       const data = await this.runGraphQl<GraphQlPullViewedFilesData>({
@@ -696,14 +702,20 @@ export class GitHubClient {
       });
       const prData = data.repository?.pullRequest;
       const filesConnection = prData?.files;
-      if (!prData || !filesConnection) {
-        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
+      const pageInfo = filesConnection?.pageInfo;
+      if (
+        !prData ||
+        !filesConnection ||
+        !Array.isArray(filesConnection.nodes) ||
+        !pageInfo ||
+        typeof pageInfo.hasNextPage !== 'boolean'
+      ) {
+        return snapshot(false);
       }
       const pageHeadSha = prData.headRefOid ?? undefined;
+      if (!pageHeadSha) return snapshot(false);
       if (headSha === undefined) headSha = pageHeadSha;
-      else if (pageHeadSha !== headSha) {
-        return { headSha, viewedPaths, dismissedPaths, complete: false };
-      }
+      else if (pageHeadSha !== headSha) return snapshot(false);
 
       for (const node of presentNodes(filesConnection)) {
         if (!node.path) continue;
@@ -712,17 +724,12 @@ export class GitHubClient {
         else if (node.viewerViewedState === 'DISMISSED') dismissedPaths.add(normalized);
       }
 
-      const pageInfo = filesConnection.pageInfo;
-      if (!pageInfo?.hasNextPage) {
-        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: true };
-      }
-      if (!pageInfo.endCursor) {
-        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
-      }
+      if (!pageInfo.hasNextPage) return snapshot(true);
+      if (!pageInfo.endCursor || pageInfo.endCursor === cursor) return snapshot(false);
       cursor = pageInfo.endCursor;
     }
 
-    return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
+    return snapshot(false);
   }
 
   async fetchPrComments(owner: string, repo: string, pullNumber: number): Promise<PrCommentsSnapshot> {

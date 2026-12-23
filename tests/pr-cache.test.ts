@@ -136,8 +136,30 @@ describe('PrCache', () => {
     const loaded = cache.get('r:fp');
     expect(loaded?.files.get('src/a.ts')?.blobSha).toBe('abc123blob');
     expect(loaded?.files.get('src/a.ts')?.patchHash).toBe(patched.patchHash);
-    // Older cached entry lacking blobSha/patchHash loads without error.
-    expect(loaded?.files.get('a.ts')?.blobSha).toBeUndefined();
-    expect(loaded?.files.get('a.ts')?.patchHash).toBeUndefined();
+    // Pre-seeded legacy cache entry lacking blobSha/patchHash loads without error.
+    storage.data.set('prReview.prCache.v2', {
+      'r:legacy': {
+        owner: 'acme',
+        repo: 'widget',
+        pullNumber: 9,
+        title: 'Legacy PR',
+        headRef: 'old',
+        headSha: 'oldsha',
+        baseRef: 'main',
+        files: [
+          {
+            filePath: 'legacy.ts',
+            status: 'modified',
+            classification: 'diff',
+            changedLines: [1],
+            commentableLines: [1],
+          },
+        ],
+      },
+    });
+    const legacyFile = cache.get('r:legacy')?.files.get('legacy.ts');
+    expect(legacyFile?.changedLines).toEqual(new Set([1]));
+    expect(legacyFile?.blobSha).toBeUndefined();
+    expect(legacyFile?.patchHash).toBeUndefined();
   });
 });

@@ -387,6 +387,7 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(afterForce.wholeFileReviewed['full-to-zero.ts']).toBe(true);
     expect(afterForce.reviewedByFile['full-to-zero.ts']).toBeUndefined();
     expect(afterForce.reviewedByFile['partial-shifted.ts']).toBeUndefined();
+    expect(afterForce.fileFingerprints?.['partial-shifted.ts']).toBeUndefined();
     expect(afterForce.reviewedByFile['changed.ts']).toBeUndefined();
     expect(afterForce.reviewedByFile['missing-sha.ts']).toBeUndefined();
     expect(afterForce.reviewedByFile['removed.ts']).toBeUndefined();
@@ -413,6 +414,27 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(afterFf.fileFingerprints?.['full-shifted.ts']?.wasFullyReviewed).toBe(false);
     expect(afterFf.fileFingerprints?.['exact-partial.ts']).toBeUndefined();
     expect(afterFf.fileFingerprints?.['renamed-ep.ts']?.blobSha).toBe('blob-ep');
+
+    // Removing the unreviewed line on fast-forward upgrades wasFullyReviewed from false -> true.
+    const v4Files = new Map([
+      ['full-shifted.ts', file('full-shifted.ts', [5, 6, 7], 'blob-fs-trimmed', 'p-fs-4')],
+    ]);
+    await store.syncPrHead(
+      'pr',
+      'sha4',
+      {
+        fromSha: 'sha3',
+        files: [{ filePath: 'full-shifted.ts', status: 'modified', patch: '@@ -7,2 +7,1 @@\n line 7\n-line 8' }],
+      },
+      v4Files
+    );
+    expect(store.getStateView('pr').fileFingerprints?.['full-shifted.ts']?.wasFullyReviewed).toBe(true);
+
+    // Shallow-copy immutability: mutating again does not alter a previously read view's fileFingerprints.
+    const beforeView = store.getStateView('pr');
+    await store.setFilesReviewed('pr', false, [{ filePath: 'full-shifted.ts' }]);
+    expect(beforeView.fileFingerprints?.['full-shifted.ts']).toBeDefined();
+    expect(store.getStateView('pr').fileFingerprints?.['full-shifted.ts']).toBeUndefined();
 
     // Backfill on same headSha for upgraded states lacking fingerprints.
     const legacyStorage = createMemoryStorage();

@@ -650,6 +650,50 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     expect(nullPr.complete).toBe(false);
     expect(nullPr.viewedPaths.size).toBe(0);
 
+    // Explicit files: null => incomplete
+    const nullFilesClient = makeClient(
+      async () =>
+        new Response(JSON.stringify({ data: { repository: { pullRequest: { headRefOid: 'sha-1', files: null } } } }), {
+          status: 200,
+        })
+    );
+    expect((await nullFilesClient.fetchViewedFilePaths('acme', 'repo', 42)).complete).toBe(false);
+
+    // Missing pageInfo or non-array nodes => incomplete
+    const badPageInfoClient = makeClient(
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: { repository: { pullRequest: { headRefOid: 'sha-1', files: { nodes: [] } } } },
+          }),
+          { status: 200 }
+        )
+    );
+    expect((await badPageInfoClient.fetchViewedFilePaths('acme', 'repo', 42)).complete).toBe(false);
+
+    // Missing headRefOid on page 0 followed by SHA on page 1 => incomplete
+    const nullHeadClient = makeClient(
+      async () =>
+        new Response(
+          JSON.stringify(page(undefined, [{ path: 'src/a.ts', viewerViewedState: 'VIEWED' }], false, null)),
+          { status: 200 }
+        )
+    );
+    expect((await nullHeadClient.fetchViewedFilePaths('acme', 'repo', 42)).complete).toBe(false);
+
+    // Stuck cursor (endCursor === previous cursor) => stops immediately as incomplete
+    let stuckCalls = 0;
+    const stuckCursorClient = makeClient(async () => {
+      stuckCalls++;
+      return new Response(
+        JSON.stringify(page('sha-1', [{ path: 'src/a.ts', viewerViewedState: 'VIEWED' }], true, 'same')),
+        { status: 200 }
+      );
+    });
+    const stuck = await stuckCursorClient.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(stuck.complete).toBe(false);
+    expect(stuckCalls).toBe(2);
+
     // headRefOid changed mid-pagination => incomplete
     let call = 0;
     const headChangedClient = makeClient(async () => {

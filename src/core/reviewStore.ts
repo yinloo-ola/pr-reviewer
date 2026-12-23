@@ -70,16 +70,18 @@ function reviewedFilePaths(state: Readonly<PrReviewState>): string[] {
   return [...new Set([...Object.keys(state.reviewedByFile), ...Object.keys(state.wholeFileReviewed)])];
 }
 
-function hasAnyMarksForFile(state: Readonly<PrReviewState>, filePath: string): boolean {
+type ReviewMarkMaps = Pick<PrReviewState, 'reviewedByFile' | 'wholeFileReviewed'>;
+
+export function hasAnyMarksForFile(state: Readonly<ReviewMarkMaps>, filePath: string): boolean {
   return Boolean(state.wholeFileReviewed[filePath] || (state.reviewedByFile[filePath]?.length ?? 0) > 0);
 }
 
-function isFileFullyReviewed(state: Readonly<PrReviewState>, filePath: string, file: PrFileDiff): boolean {
+function isFileFullyReviewed(state: Readonly<ReviewMarkMaps>, filePath: string, file: PrFileDiff): boolean {
   if (file.changedLines.size === 0) return Boolean(state.wholeFileReviewed[filePath]);
   return computeFileSummary(filePath, state.reviewedByFile[filePath] ?? [], file.changedLines).status === 'reviewed';
 }
 
-function buildFingerprint(state: Readonly<PrReviewState>, filePath: string, file: PrFileDiff): PrFileFingerprint | undefined {
+function buildFingerprint(state: Readonly<ReviewMarkMaps>, filePath: string, file: PrFileDiff): PrFileFingerprint | undefined {
   if (!file.blobSha) return undefined;
   return {
     blobSha: file.blobSha,
@@ -111,7 +113,7 @@ function rebuildFingerprints(state: PrReviewState, nextFiles: ReadonlyMap<string
   state.fileFingerprints = next;
 }
 
-function markFileFullyReviewedFromDiff(state: PrReviewState, filePath: string, file: PrFileDiff): void {
+function markFileFullyReviewedFromDiff(state: ReviewMarkMaps, filePath: string, file: PrFileDiff): void {
   if (file.changedLines.size === 0) {
     state.wholeFileReviewed[filePath] = true;
     delete state.reviewedByFile[filePath];
@@ -125,22 +127,24 @@ function preserveMatchingFingerprints(
   state: PrReviewState,
   nextFiles: ReadonlyMap<string, PrFileDiff>
 ): { preservedCount: number; preservedExactPaths: Set<string> } {
-  const nextRanges: Record<string, LineRange[]> = {};
-  const nextWhole: Record<string, boolean> = {};
+  const nextMarks: ReviewMarkMaps = { reviewedByFile: {}, wholeFileReviewed: {} };
   const nextFingerprints: Record<string, PrFileFingerprint> = {};
   const preservedExactPaths = new Set<string>();
   let preservedCount = 0;
 
   for (const filePath of reviewedFilePaths(state)) {
+    if (!hasAnyMarksForFile(state, filePath)) continue;
     const stored = state.fileFingerprints?.[filePath];
     const nextFile = nextFiles.get(filePath);
     if (!stored?.blobSha || !nextFile?.blobSha || stored.blobSha !== nextFile.blobSha) continue;
 
-    if (stored.patchHash === nextFile.patchHash) {
+    const exactPatchMatch =
+      stored.patchHash !== undefined && nextFile.patchHash !== undefined && stored.patchHash === nextFile.patchHash;
+    if (exactPatchMatch) {
       const ranges = state.reviewedByFile[filePath];
-      if (ranges && ranges.length > 0) nextRanges[filePath] = ranges;
-      if (state.wholeFileReviewed[filePath]) nextWhole[filePath] = true;
-      const fp = buildFingerprint({ ...state, reviewedByFile: nextRanges, wholeFileReviewed: nextWhole }, filePath, nextFile);
+      if (ranges && ranges.length > 0) nextMarks.reviewedByFile[filePath] = ranges;
+      if (state.wholeFileReviewed[filePath]) nextMarks.wholeFileReviewed[filePath] = true;
+      const fp = buildFingerprint(nextMarks, filePath, nextFile);
       if (fp) nextFingerprints[filePath] = fp;
       preservedExactPaths.add(filePath);
       preservedCount++;
@@ -148,22 +152,15 @@ function preserveMatchingFingerprints(
     }
 
     if (stored.wasFullyReviewed) {
-      if (nextFile.changedLines.size === 0) {
-        nextWhole[filePath] = true;
-      } else {
-        nextRanges[filePath] = [...rangesOfLines(nextFile.changedLines)];
-      }
-      nextFingerprints[filePath] = {
-        blobSha: nextFile.blobSha,
-        ...(nextFile.patchHash !== undefined ? { patchHash: nextFile.patchHash } : {}),
-        wasFullyReviewed: true,
-      };
+      markFileFullyReviewedFromDiff(nextMarks, filePath, nextFile);
+      const fp = buildFingerprint(nextMarks, filePath, nextFile);
+      if (fp) nextFingerprints[filePath] = fp;
       preservedCount++;
     }
   }
 
-  state.reviewedByFile = nextRanges;
-  state.wholeFileReviewed = nextWhole;
+  state.reviewedByFile = nextMarks.reviewedByFile;
+  state.wholeFileReviewed = nextMarks.wholeFileReviewed;
   state.fileFingerprints = nextFingerprints;
   return { preservedCount, preservedExactPaths };
 }

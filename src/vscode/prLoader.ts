@@ -48,7 +48,9 @@ export class PrLoader {
   constructor(
     private readonly session: ReviewSession,
     private readonly ui: ReviewUi
-  ) {}
+  ) {
+    this.session.setOnPrCleared(() => this.invalidateViewedLoad());
+  }
 
   invalidateViewedLoad(): void {
     this.viewedLoadSeq++;
@@ -316,8 +318,8 @@ export class PrLoader {
         if (seq !== this.viewedLoadSeq) return;
         if (!this.session.pr || prReviewKey(this.session.pr) !== reviewKey) return;
         if (!snapshot.headSha || snapshot.headSha !== pr.headSha) return;
-        this.session.setLastKnownViewedPaths(reviewKey, snapshot.viewedPaths);
-        const skipPaths = this.session.filesEditedSince(options.editSeq);
+        const skipPaths = this.session.filesEditedSince(reviewKey, options.editSeq);
+        this.session.mergeLastKnownViewedPaths(reviewKey, snapshot, skipPaths);
         const { added, cleared } = await this.session.store.syncGitHubViewedFiles(reviewKey, snapshot, pr.files, {
           clearMissingFullyReviewed: options.clearMissingFullyReviewed && snapshot.complete,
           preservedExactPaths: options.preservedExactPaths,
