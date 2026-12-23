@@ -21,3 +21,6 @@ First release: line-level review marks, a sidebar progress tree with folders, si
 - Fetch & Checkout no longer resets a `pr-<n>` branch that has its own commits.
 - A stalled `git` command now fails after two minutes instead of hanging.
 - Select Pull Request notices commits made on the branch since it was last opened.
+- Force-pushing or rebasing a PR now preserves review marks on unchanged files (via blob/patch fingerprints) instead of resetting everything.
+- GitHub per-file "Viewed" state syncs into the extension on load/refresh (and clears locally fully reviewed `UNVIEWED` or unpreserved `DISMISSED` files on explicit manual refresh / 422 reload, without ever clearing partial files).
+- **Mark File as Not Reviewed** on a partially reviewed file now unmarks the file on GitHub too, and **Reset** unmarks last-known GitHub `VIEWED` files as well.

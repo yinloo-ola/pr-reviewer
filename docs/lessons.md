@@ -33,6 +33,8 @@
 ## Background Revalidation
 - **A background refresh must be quiet and must treat "couldn't reach GitHub" as unknown.** Only a definite "no open PR" may delete cached PR data; network errors, rate limits and ambiguous matches keep what we have.
 - **Cap pages when a lookup scans an unbounded listing, and treat hitting the cap as "undecided".** One branch lookup must not spend dozens of rate-limited requests in a large repo; point the user at the manual path instead.
+- **Guard parallel inbound state sync against revision drift, incomplete pagination, and concurrent local edits.** Verify both parallel responses share the same head/revision, treat missing/null pagination fields (`nodes`, `pageInfo`, missing head ref, or missing/stuck cursor) as incomplete before clearing local data, and skip items edited since the fetch started in *both* additive and clearing branches.
+- **Never clear locally partial/in-progress work on a remote "not completed" status.** Preserve unchanged items across rewritten history rather than letting a server-side `DISMISSED` flag immediately undo local preservation on the same refresh.
 
 ## Testing the Bundle
 - **`GitHubClient` captures `fetch` at construction.** Configure the mock before `activate`, or the test silently exercises the old mock.
@@ -50,6 +52,8 @@ For RSCode, run `bun run test:rscode`. Note that RSCode ignores `--extensionDeve
 ## Forks disagree on whole-line ranges and `after` decorations at column 0
 
 VS Code draws an `isWholeLine` decoration `Range(start, 0, end, 0)` on every line from `start` to `end`. RSCode treats column-0 ends as exclusive and skips line `end`, and renders `after` decorations on column-0 ranges at the start of the line before the code. Highlights use one range per block (`oneRangePerBlock` via `wholeLinesRange`) ending past column 0. An empty line has no column past 0: RSCode clamps column 1 back to 0 and drops it, so trailing empty lines of a block get one single-line range each (checked by screenshots in RSCode 1.151). Commenting ranges use `wholeLinesRange` so the end line finishes past column 0, and `after` decorations (`← unreviewed`, fallback `💬` badges) use `endOfLineRange`.
+
+RSCode also renders `group: "inline"` TreeView context entries inside the right-click menu, duplicating commands listed in both `inline` and `1_review`. Gate `1_review` duplicates on `!prReview.inlineInContextMenu` (set from `vscode.env.appName` in `activate()`).
 
 ## Facts the code relies on
 
