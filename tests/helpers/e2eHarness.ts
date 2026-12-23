@@ -61,7 +61,12 @@ export interface MockGitHubOpts {
   prCommentsData?: unknown;
   prCommentsError?: string;
   postedComments?: any[];
-  prFiles?: Array<{ filename: string; status: string; patch?: string }>;
+  prFiles?: Array<{ filename: string; status: string; patch?: string; sha?: string; previous_filename?: string }>;
+  viewedFilesData?: unknown | ((headSha: string) => unknown);
+  viewedFilesError?: string;
+  viewedFilesGate?: Promise<void>;
+  /** Mutated dynamically in tests that switch PR files mid-test. */
+  getPrFiles?: () => Array<{ filename: string; status: string; patch?: string; sha?: string; previous_filename?: string }>;
 }
 
 export const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
@@ -163,6 +168,16 @@ export function mockGitHubWithPr42(headSha: string, opts: MockGitHubOpts = {}) {
         const reply = opts.graphqlError ? { errors: [{ message: opts.graphqlError }] } : { data: {} };
         return new Response(JSON.stringify(reply), { status: 200 });
       }
+      const isViewedQuery = typeof payload.query === 'string' && /viewerViewedState/.test(payload.query);
+      if (isViewedQuery) {
+        await opts.viewedFilesGate;
+        if (opts.viewedFilesError) {
+          return new Response(JSON.stringify({ errors: [{ message: opts.viewedFilesError }] }), { status: 200 });
+        }
+        const currentHead = opts.head?.sha ?? headSha;
+        const raw = typeof opts.viewedFilesData === 'function' ? opts.viewedFilesData(currentHead) : opts.viewedFilesData;
+        return new Response(JSON.stringify({ data: raw ?? {} }), { status: 200 });
+      }
       const reply = opts.prCommentsError
         ? { errors: [{ message: opts.prCommentsError }] }
         : { data: opts.prCommentsData ?? {} };
@@ -185,7 +200,9 @@ export function mockGitHubWithPr42(headSha: string, opts: MockGitHubOpts = {}) {
       return new Response(JSON.stringify(prPayload), { status: 200 });
     }
     if (url.includes('/repos/acme/widget/pulls/42/files')) {
-      return new Response(JSON.stringify(opts.prFiles ?? [{ filename: PR_FILE, status: 'modified', patch: PR_PATCH }]), {
+      const files =
+        opts.getPrFiles?.() ?? opts.prFiles ?? [{ filename: PR_FILE, status: 'modified', patch: PR_PATCH }];
+      return new Response(JSON.stringify(files), {
         status: 200,
       });
     }
