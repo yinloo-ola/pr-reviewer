@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import type { HeadChangeFile } from '../core/reviewCarryOver';
 import { prReviewKey, localReviewKey } from '../core/reviewStore';
-import type { PrCommentsSnapshot, PrContext } from '../core/types';
+import type { PrCommentsSnapshot, PrContext, ViewedFilesSnapshot } from '../core/types';
 import { detectPrSession, type PrSessionResult, selectPrInteractively } from './prSession';
 import { branchKeyOf } from './repoTracker';
 import type { RepoContext } from '../core/gitCli';
@@ -41,6 +41,7 @@ export class PrLoader {
   private runningLookup: Promise<void> | undefined;
   private runningCommentsLoad: { key: string; promise: Promise<void> } | undefined;
   private commentsLoadSeq = 0;
+  private viewedLoadSeq = 0;
   private readonly announcedDrafts = new Set<string>();
   private readonly announcedTruncation = new Set<string>();
 
@@ -48,6 +49,10 @@ export class PrLoader {
     private readonly session: ReviewSession,
     private readonly ui: ReviewUi
   ) {}
+
+  invalidateViewedLoad(): void {
+    this.viewedLoadSeq++;
+  }
 
   async ensureDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
     if (this.runningLookup) return this.waitForRunningLookup(options);
@@ -69,19 +74,27 @@ export class PrLoader {
     this.ui.refreshAll();
   }
 
-  async reload(options?: { refreshComments?: boolean }): Promise<void> {
+  async reload(options?: { refreshComments?: boolean; syncViewedClear?: boolean }): Promise<void> {
     const pr = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!pr || !githubRepo) return;
     const refreshComments = options?.refreshComments ?? true;
+    const viewedEditSeq = this.session.currentEditSeq();
     const commentsPromise = refreshComments
       ? this.session.github.fetchPrComments(pr.owner, pr.repo, pr.pullNumber)
       : undefined;
+    const viewedFilesPromise = this.session.github.fetchViewedFilePaths(pr.owner, pr.repo, pr.pullNumber);
     commentsPromise?.catch(() => undefined);
+    viewedFilesPromise.catch(() => undefined);
     const refreshed = await this.session.github.loadPrContext(pr.owner, pr.repo, pr.pullNumber);
     await this.adopt(
-      { repo: githubRepo, pr: refreshed, commentsPromise },
-      { forceComments: refreshComments, skipComments: !refreshComments }
+      { repo: githubRepo, pr: refreshed, commentsPromise, viewedFilesPromise },
+      {
+        forceComments: refreshComments,
+        skipComments: !refreshComments,
+        viewedEditSeq,
+        syncViewedClear: options?.syncViewedClear,
+      }
     );
     this.ui.refreshAll();
   }
@@ -95,7 +108,7 @@ export class PrLoader {
   async refresh(): Promise<void> {
     if (!this.session.pr) return this.lookUpAgain();
     try {
-      await this.reload();
+      await this.reload({ syncViewedClear: true });
     } catch (error) {
       vscode.window.showWarningMessage(`Could not refresh PR from GitHub (${errorMessage(error)}).`);
       this.ui.refreshAll();
@@ -153,12 +166,13 @@ export class PrLoader {
 
   private async detectPr(branchKey: string): Promise<void> {
     const githubRepo = await this.session.repo.githubContext();
+    const viewedEditSeq = this.session.currentEditSeq();
     const detected = githubRepo ? await detectPrSession(this.session.github, githubRepo) : undefined;
     if (this.session.repo.branchKey() !== branchKey) return;
     this.session.markLookedUp(branchKey);
     if (!detected) return;
     try {
-      await this.adopt(detected);
+      await this.adopt(detected, { viewedEditSeq });
     } catch (error) {
       vscode.window.showWarningMessage(
         `Could not load PR #${detected.pr?.pullNumber} (${errorMessage(error)}). Your review marks are kept; refresh to try again.`
@@ -176,22 +190,33 @@ export class PrLoader {
     const previous = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!githubRepo) return;
+    const viewedEditSeq = this.session.currentEditSeq();
     const detected = await detectPrSession(this.session.github, githubRepo, { quiet: true });
     if (!this.isStillActiveSession(branchKey, previous?.pullNumber) || !detected) return;
     // The branch leading to no PR does not mean it closed: it may have been picked from another branch.
     const branchFoundNoPr = !detected.pr && !detected.lookupFailed;
-    const pr = branchFoundNoPr ? await this.reloadIfStillOpen(previous, branchKey) : detected.pr;
+    const reloaded = branchFoundNoPr ? await this.reloadIfStillOpen(previous, branchKey) : undefined;
+    const pr = branchFoundNoPr ? reloaded?.pr : detected.pr;
+    const viewedFilesPromise = branchFoundNoPr ? reloaded?.viewedFilesPromise : detected.viewedFilesPromise;
     if (pr && this.isStillActiveSession(branchKey, previous?.pullNumber)) {
-      await this.adoptInBackground(detected.repo, pr, previous, detected.commentsPromise);
+      await this.adoptInBackground(detected.repo, pr, previous, detected.commentsPromise, viewedFilesPromise, viewedEditSeq);
     }
   }
 
-  private async reloadIfStillOpen(previous: PrContext | undefined, branchKey: string): Promise<PrContext | undefined> {
+  private async reloadIfStillOpen(
+    previous: PrContext | undefined,
+    branchKey: string
+  ): Promise<{ pr: PrContext; viewedFilesPromise?: Promise<ViewedFilesSnapshot> } | undefined> {
     if (!previous) return undefined;
     const { github } = this.session;
     const openPr = await github.getOpenPr(previous.owner, previous.repo, previous.pullNumber);
     if (!this.isStillActiveSession(branchKey, previous.pullNumber)) return undefined;
-    if (openPr) return github.loadPrContext(previous.owner, previous.repo, openPr);
+    if (openPr) {
+      const viewedFilesPromise = github.fetchViewedFilePaths(previous.owner, previous.repo, previous.pullNumber);
+      viewedFilesPromise.catch(() => undefined);
+      const pr = await github.loadPrContext(previous.owner, previous.repo, openPr);
+      return { pr, viewedFilesPromise };
+    }
     await this.forgetClosedPr(previous, branchKey);
     return undefined;
   }
@@ -199,6 +224,7 @@ export class PrLoader {
   // Unsent comments are kept even when the PR is gone.
   private async forgetClosedPr(closedPr: PrContext, branchKey: string): Promise<void> {
     const reviewKey = prReviewKey(closedPr);
+    this.invalidateViewedLoad();
     this.session.clearPr({ keepLookup: true });
     this.session.clearPostedComments(reviewKey);
     await this.session.prCache.delete(branchKey);
@@ -210,10 +236,12 @@ export class PrLoader {
     repo: RepoContext,
     pr: PrContext,
     previous: PrContext | undefined,
-    commentsPromise?: Promise<PrCommentsSnapshot>
+    commentsPromise?: Promise<PrCommentsSnapshot>,
+    viewedFilesPromise?: Promise<ViewedFilesSnapshot>,
+    viewedEditSeq?: number
   ): Promise<void> {
     const changed = pr.headSha !== previous?.headSha || pr.files.size !== previous?.files.size;
-    await this.adopt({ repo, pr, commentsPromise });
+    await this.adopt({ repo, pr, commentsPromise, viewedFilesPromise }, { viewedEditSeq });
     if (changed) this.ui.refreshAll();
   }
 
@@ -223,9 +251,10 @@ export class PrLoader {
       vscode.window.showErrorMessage(`${this.session.repo.root} has no GitHub origin remote to list PRs from.`);
       return;
     }
+    const viewedEditSeq = this.session.currentEditSeq();
     const selected = await selectPrInteractively(this.session.github, githubRepo);
     if (!selected) return;
-    await this.adopt(selected);
+    await this.adopt(selected, { viewedEditSeq });
     this.ui.refreshAll();
     if (selected.pr) {
       const { pullNumber, owner, repo } = selected.pr;
@@ -234,10 +263,16 @@ export class PrLoader {
   }
 
   private async adopt(
-    { repo, pr, commentsPromise }: PrSessionResult,
-    options?: { forceComments?: boolean; skipComments?: boolean }
+    { repo, pr, commentsPromise, viewedFilesPromise }: PrSessionResult,
+    options?: {
+      forceComments?: boolean;
+      skipComments?: boolean;
+      viewedEditSeq?: number;
+      syncViewedClear?: boolean;
+    }
   ): Promise<void> {
     if (!pr) {
+      this.invalidateViewedLoad();
       this.session.activateLocalMode(repo);
       return;
     }
@@ -252,9 +287,50 @@ export class PrLoader {
     if (!options?.skipComments) {
       void this.loadCommentsFor(pr, { force: options?.forceComments, prefetched: commentsPromise });
     }
+    if (viewedFilesPromise) {
+      void this.applyViewedFilesFor(pr, {
+        prefetched: viewedFilesPromise,
+        editSeq: options?.viewedEditSeq ?? this.session.currentEditSeq(),
+        clearMissingFullyReviewed: Boolean(options?.syncViewedClear),
+        preservedExactPaths: headSync.preservedExactPaths,
+      });
+    }
     this.announceHeadSync(pr, headSync);
     this.announceTruncatedFileList(pr, reviewKey);
     this.announceOfflineDrafts(repo.branch);
+  }
+
+  private applyViewedFilesFor(
+    pr: PrContext,
+    options: {
+      prefetched: Promise<ViewedFilesSnapshot>;
+      editSeq: number;
+      clearMissingFullyReviewed: boolean;
+      preservedExactPaths?: ReadonlySet<string>;
+    }
+  ): Promise<void> {
+    const reviewKey = prReviewKey(pr);
+    const seq = ++this.viewedLoadSeq;
+    return options.prefetched
+      .then(async (snapshot) => {
+        if (seq !== this.viewedLoadSeq) return;
+        if (!this.session.pr || prReviewKey(this.session.pr) !== reviewKey) return;
+        if (!snapshot.headSha || snapshot.headSha !== pr.headSha) return;
+        this.session.setLastKnownViewedPaths(reviewKey, snapshot.viewedPaths);
+        const skipPaths = this.session.filesEditedSince(options.editSeq);
+        const { added, cleared } = await this.session.store.syncGitHubViewedFiles(reviewKey, snapshot, pr.files, {
+          clearMissingFullyReviewed: options.clearMissingFullyReviewed && snapshot.complete,
+          preservedExactPaths: options.preservedExactPaths,
+          skipPaths,
+        });
+        if (seq !== this.viewedLoadSeq) return;
+        if (added.length > 0 || cleared.length > 0) {
+          this.ui.refreshMarksAndTree();
+        }
+      })
+      .catch((error) => {
+        console.warn(`PR Review: could not load viewed state for PR #${pr.pullNumber}: ${errorMessage(error)}`);
+      });
   }
 
   private loadCommentsFor(

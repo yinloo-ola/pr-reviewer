@@ -2,7 +2,7 @@ import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import { normalizeSelectionToOneBased } from '../core/rangeMath';
 import { createSerialQueue } from '../core/serialQueue';
-import type { LineRange, PrReviewState } from '../core/types';
+import type { LineRange, PrFileDiff, PrReviewState } from '../core/types';
 import type { PrLoader } from './prLoader';
 import type { ReviewProgress } from './reviewProgress';
 import type { ReviewSession, ReviewUi } from './reviewSession';
@@ -14,6 +14,7 @@ interface FileToggle {
   filePath: string;
   ranges: readonly LineRange[] | undefined;
   isReviewed: boolean;
+  file?: PrFileDiff;
 }
 
 export class ReviewMarking {
@@ -42,7 +43,9 @@ export class ReviewMarking {
       return;
     }
     const reviewKey = this.session.reviewKey();
-    await this.applyChange([filePath], () => this.session.store.toggleFileRange(reviewKey, filePath, prLines));
+    this.session.recordFileEdit(filePath);
+    const prFile = this.session.pr?.files.get(filePath);
+    await this.applyChange([filePath], () => this.session.store.toggleFileRange(reviewKey, filePath, prLines, prFile));
   }
 
   async toggleFiles(clicked?: ReviewTarget, selected?: readonly ReviewTarget[]): Promise<void> {
@@ -66,17 +69,28 @@ export class ReviewMarking {
     const filePaths = [...new Set(targets.flatMap((target) => this.filePathsOf(target)))];
     if (filePaths.length === 0) return;
     const reviewKey = this.session.reviewKey();
+    this.session.recordFilesEdited(filePaths);
     const state = this.session.store.getStateView(reviewKey);
     const toggles = filePaths.map((filePath) => this.toggleOf(filePath, state));
     const markAsReviewed = forcedReviewed ?? !toggles.every((toggle) => toggle.isReviewed);
+    const knownViewed = this.session.getLastKnownViewedPaths(reviewKey);
     const reviewedBefore = new Set(
       toggles
-        .filter((toggle) => toggle.isReviewed && Boolean(this.session.pr?.files.has(toggle.filePath)))
+        .filter((toggle) => {
+          if (!this.session.pr?.files.has(toggle.filePath)) return false;
+          if (toggle.isReviewed) return true;
+          if (forcedReviewed !== false) return false;
+          const hasLocalMarks = Boolean(
+            state.wholeFileReviewed[toggle.filePath] || (state.reviewedByFile[toggle.filePath]?.length ?? 0) > 0
+          );
+          return hasLocalMarks || Boolean(knownViewed?.has(toggle.filePath));
+        })
         .map((toggle) => toggle.filePath)
     );
     await this.applyChange(filePaths, () => this.session.store.setFilesReviewed(reviewKey, markAsReviewed, toggles), {
       reviewedBefore,
     });
+    if (!markAsReviewed) this.session.removeLastKnownViewedPaths(reviewKey, reviewedBefore);
   }
 
   async reset(): Promise<void> {
@@ -87,21 +101,29 @@ export class ReviewMarking {
     );
     if (confirm !== 'Reset') return;
     const reviewKey = this.session.reviewKey();
-    const prFiles = this.session.pr?.nodeId ? [...this.session.pr.files.keys()] : [];
-    const previouslyReviewed = prFiles.filter((filePath) => this.progress.isFullyReviewedPrFile(filePath));
+    const pr = this.session.pr;
+    const prFiles = pr?.nodeId ? [...pr.files.keys()] : [];
+    const knownViewed = this.session.getLastKnownViewedPaths(reviewKey);
+    const previouslyReviewed = prFiles.filter(
+      (filePath) => this.progress.isFullyReviewedPrFile(filePath) || Boolean(knownViewed?.has(filePath))
+    );
+    this.loader.invalidateViewedLoad();
+    this.session.recordFilesEdited(prFiles);
     await this.session.store.resetReviewedState(reviewKey);
+    this.session.clearLastKnownViewedPaths(reviewKey);
     this.ui.refreshMarksAndTree();
     await this.setViewedOnGitHub(previouslyReviewed, false);
   }
 
   private toggleOf(filePath: string, state: Readonly<PrReviewState>): FileToggle {
-    const hasNoChangedLines = this.session.pr?.files.get(filePath)?.changedLines.size === 0;
+    const file = this.session.pr?.files.get(filePath);
+    const hasNoChangedLines = file?.changedLines.size === 0;
     const summary = hasNoChangedLines ? undefined : this.progress.summaryFor(filePath);
     // Files with no lines to mark are reviewed as a whole.
     if (!summary || summary.totalLines === 0) {
-      return { filePath, ranges: undefined, isReviewed: Boolean(state.wholeFileReviewed[filePath]) };
+      return { filePath, ranges: undefined, isReviewed: Boolean(state.wholeFileReviewed[filePath]), file };
     }
-    return { filePath, ranges: summary.unreviewedRanges, isReviewed: summary.status === 'reviewed' };
+    return { filePath, ranges: summary.unreviewedRanges, isReviewed: summary.status === 'reviewed', file };
   }
 
   private filePathsOf(target: ReviewTarget | undefined): string[] {

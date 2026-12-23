@@ -72,22 +72,26 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
       graphql,
       getPrFiles: () => currentFiles,
       viewedFilesData: (sha: string) => viewedResponse(sha, viewedEntries),
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'acme/widget#42': {
+            headSha,
+            reviewedByFile: {
+              [FILE_B]: [{ startLine: 2, endLine: 3 }],
+            },
+            wholeFileReviewed: {},
+            pendingComments: [{ id: 'c1', filePath: FILE_A, line: 2, body: 'keep me across force-push' }],
+          },
+        },
+      },
     };
     const { vscodeMock, state, workspaceStore } = await openPrFile(subWorkspace, headSha, opts);
     await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await tick(50);
     const tree = state.treeProviders.get('prReview.reviewTree');
 
-    // Mark A fully reviewed, B partially reviewed (lines 2-3 of 2-4), and queue a pending comment on A.
+    // Mark A fully reviewed (and reflect that VIEWED state on GitHub).
     await vscodeMock.commands.executeCommand('prReview.toggleFileReviewed', await nodeFor(tree, FILE_A));
-    const currentState = workspaceStore.get('prReview.state.v1');
-    currentState['acme/widget#42'].reviewedByFile[FILE_B] = [{ startLine: 2, endLine: 3 }];
-    currentState['acme/widget#42'].pendingComments = [
-      { id: 'c1', filePath: FILE_A, line: 2, body: 'keep me across force-push' },
-    ];
-    workspaceStore.set('prReview.state.v1', currentState);
-    // Refresh once on same head to ensure B's fingerprint is backfilled if needed.
-    await vscodeMock.commands.executeCommand('prReview.refreshTree');
-    await tick(50);
     graphql.length = 0;
 
     // Simulate force-push: compare returns 404, A and B unchanged, D modified but marked VIEWED on GitHub, A marked DISMISSED.
@@ -271,5 +275,80 @@ describe('Feature acceptance: preserve review marks across force-pushes and sync
     releaseViewed();
     await tick(60);
     expect(await statusOf(tree, FILE_A)).toBe('unreviewed');
+  });
+
+  test('resetPrState unmarks locally reviewed and last-known VIEWED files once and invalidates in-flight viewed snapshots', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    let releaseViewed!: () => void;
+    const viewedFilesGate = new Promise<void>((resolve) => {
+      releaseViewed = resolve;
+    });
+    const graphql: any[] = [];
+    let callCount = 0;
+    const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
+      graphql,
+      prFiles: [
+        { filename: FILE_A, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-a' },
+        { filename: FILE_B, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-b' },
+      ],
+      viewedFilesData: () => {
+        callCount++;
+        return viewedResponse(headSha, [
+          { path: FILE_A, viewerViewedState: 'VIEWED' },
+          { path: FILE_B, viewerViewedState: callCount === 1 ? 'VIEWED' : 'VIEWED' },
+        ]);
+      },
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'acme/widget#42': {
+            headSha,
+            reviewedByFile: { [FILE_A]: [{ startLine: 2, endLine: 4 }] },
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    await tick(50);
+
+    // Confirm Reset: both A (locally reviewed) and B (last-known VIEWED) are unmarked on GitHub once.
+    state.nextWarningButton = 'Reset';
+    await vscodeMock.commands.executeCommand('prReview.resetPrState');
+    expect(graphql).toHaveLength(1);
+    expect(graphql[0].query).toContain('unmarkFileAsViewed');
+    expect(viewedPaths(graphql[0]).sort()).toEqual([FILE_A, FILE_B]);
+
+    // A second Reset does not re-send the already-cleared lastKnownViewedPaths.
+    graphql.length = 0;
+    state.nextWarningButton = 'Reset';
+    await vscodeMock.commands.executeCommand('prReview.resetPrState');
+    expect(graphql).toHaveLength(0);
+
+    // Verify reset invalidates an in-flight viewedFilesPromise so it cannot re-mark A.
+    const gated = createTrackedTempRepo();
+    const gatedGraphql: any[] = [];
+    const second = await openPrFile(gated.subWorkspace, gated.headSha, {
+      graphql: gatedGraphql,
+      viewedFilesGate,
+      prFiles: [{ filename: FILE_A, status: 'modified', patch: PATCH_3_LINES, sha: 'blob-a' }],
+      viewedFilesData: viewedResponse(gated.headSha, [{ path: FILE_A, viewerViewedState: 'VIEWED' }]),
+      initialWorkspaceState: {
+        'prReview.state.v1': {
+          'acme/widget#42': {
+            headSha: gated.headSha,
+            reviewedByFile: { [FILE_A]: [{ startLine: 2, endLine: 4 }] },
+            wholeFileReviewed: {},
+            pendingComments: [],
+          },
+        },
+      },
+    });
+    await second.vscodeMock.commands.executeCommand('prReview.selectPr');
+    second.state.nextWarningButton = 'Reset';
+    await second.vscodeMock.commands.executeCommand('prReview.resetPrState');
+    releaseViewed();
+    await tick(60);
+    expect(await statusOf(second.state.treeProviders.get('prReview.reviewTree'), FILE_A)).toBe('unreviewed');
   });
 });

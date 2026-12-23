@@ -1,6 +1,13 @@
 import { computeFileSummary, mergeRanges, rangesOfLines, toggleReviewedRange } from './rangeMath';
 import { carryOverReviewed, type HeadChangeFile } from './reviewCarryOver';
-import type { LineRange, PendingComment, PrFileDiff, PrFileFingerprint, PrReviewState } from './types';
+import type {
+  LineRange,
+  PendingComment,
+  PrFileDiff,
+  PrFileFingerprint,
+  PrReviewState,
+  ViewedFilesSnapshot,
+} from './types';
 
 const STATE_KEY = 'prReview.state.v1';
 const DEFAULT_MAX_ENTRIES = 50;
@@ -352,6 +359,52 @@ export class ReviewStore {
 
   resetReviewedState(key: string): Promise<void> {
     return this.mutateState(key, clearReviewMarks);
+  }
+
+  async syncGitHubViewedFiles(
+    key: string,
+    snapshot: ViewedFilesSnapshot,
+    files: ReadonlyMap<string, PrFileDiff>,
+    options: {
+      clearMissingFullyReviewed: boolean;
+      preservedExactPaths?: ReadonlySet<string>;
+      skipPaths?: ReadonlySet<string>;
+    }
+  ): Promise<{ added: string[]; cleared: string[] }> {
+    const current = this.readAll()[key] ?? EMPTY_STATE;
+    const added: string[] = [];
+    const cleared: string[] = [];
+
+    for (const filePath of snapshot.viewedPaths) {
+      if (options.skipPaths?.has(filePath)) continue;
+      const file = files.get(filePath);
+      if (!file) continue;
+      if (!isFileFullyReviewed(current, filePath, file)) added.push(filePath);
+    }
+
+    if (options.clearMissingFullyReviewed && snapshot.complete) {
+      for (const [filePath, file] of files) {
+        if (options.skipPaths?.has(filePath)) continue;
+        if (snapshot.viewedPaths.has(filePath)) continue;
+        if (snapshot.dismissedPaths.has(filePath) && options.preservedExactPaths?.has(filePath)) continue;
+        if (isFileFullyReviewed(current, filePath, file)) cleared.push(filePath);
+      }
+    }
+
+    if (added.length === 0 && cleared.length === 0) return { added, cleared };
+
+    await this.mutateState(key, (state) => {
+      for (const filePath of added) {
+        const file = files.get(filePath);
+        if (!file) continue;
+        markFileFullyReviewedFromDiff(state, filePath, file);
+        setFileFingerprint(state, filePath, file);
+      }
+      for (const filePath of cleared) {
+        clearFileReviewMarks(state, filePath);
+      }
+    });
+    return { added, cleared };
   }
 
   addPendingComment(key: string, comment: PendingComment): Promise<void> {

@@ -399,8 +399,10 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
       filesStartedResolve = resolve;
     });
     let filesFinished = false;
-    let graphqlRequests = 0;
+    let commentsRequests = 0;
+    let viewedRequests = 0;
     let commentsStartedBeforeFilesFinished = false;
+    let viewedStartedBeforeFilesFinished = false;
 
     globalThis.fetch = (async (input: any, init?: any) => {
       const url = typeof input === 'string' ? input : input.url;
@@ -412,8 +414,14 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
         return response;
       }
       if (url.endsWith('/graphql')) {
-        graphqlRequests++;
-        if (!filesFinished) commentsStartedBeforeFilesFinished = true;
+        const body = init?.body ? JSON.parse(init.body) : {};
+        if (typeof body.query === 'string' && body.query.includes('viewerViewedState')) {
+          viewedRequests++;
+          if (!filesFinished) viewedStartedBeforeFilesFinished = true;
+        } else {
+          commentsRequests++;
+          if (!filesFinished) commentsStartedBeforeFilesFinished = true;
+        }
       }
       return baseFetch(input, init);
     }) as typeof fetch;
@@ -428,14 +436,17 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     await filesStarted;
     await tick();
     expect(commentsStartedBeforeFilesFinished).toBe(true);
-    expect(graphqlRequests).toBe(1);
+    expect(viewedStartedBeforeFilesFinished).toBe(true);
+    expect(commentsRequests).toBe(1);
+    expect(viewedRequests).toBe(1);
 
     releaseFiles();
     await refreshPromise;
     await tick();
 
-    // Still only one GraphQL request: adopt() reused the prefetched promise.
-    expect(graphqlRequests).toBe(1);
+    // Still only one comments and one viewed GraphQL request: adopt() reused both prefetched promises.
+    expect(commentsRequests).toBe(1);
+    expect(viewedRequests).toBe(1);
     const branchReads = gitSpawns.filter((args) => args.join(' ') === 'rev-parse --abbrev-ref HEAD').length;
     expect(branchReads).toBe(1);
     await state.treeProviders.get('prReview.reviewTree').getChildren();

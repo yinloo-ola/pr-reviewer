@@ -132,11 +132,13 @@ describe('E2E: TreeView grouping, batch toggles, and settings', () => {
     const partialNode = await nodeFor(prFile);
     expect(partialNode.contextValue).toBe('reviewFilePartial');
 
-    // Mark File as Not Reviewed clears the partial marks without sending an unmark mutation to GitHub.
+    // Mark File as Not Reviewed clears the partial marks and sends unmarkFileAsViewed so GitHub matches.
     await vscodeMock.commands.executeCommand('prReview.markFileUnreviewed', partialNode);
     expect((await nodeFor(prFile)).contextValue).toBe('reviewFileUnreviewed');
     expect(workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile[prFile]).toBeUndefined();
-    expect(graphql).toHaveLength(0);
+    expect(graphql).toHaveLength(1);
+    expect(graphql[0].query).toContain('unmarkFileAsViewed');
+    expect(viewedPaths(graphql[0])).toEqual([prFile]);
 
     // Move back to partial, then Mark File as Reviewed completes it and marks Viewed on GitHub.
     await vscodeMock.commands.executeCommand('prReview.markReviewed');
@@ -148,8 +150,9 @@ describe('E2E: TreeView grouping, batch toggles, and settings', () => {
     expect(workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile[prFile]).toEqual([
       { startLine: 3, endLine: 5 },
     ]);
-    expect(graphql).toHaveLength(1);
-    expect(viewedPaths(graphql[0])).toEqual([prFile]);
+    expect(graphql).toHaveLength(2);
+    expect(graphql[1].query).toContain('markFileAsViewed');
+    expect(viewedPaths(graphql[1])).toEqual([prFile]);
   });
 
   test('sidebar title button opens the loaded PR in the system browser', async () => {

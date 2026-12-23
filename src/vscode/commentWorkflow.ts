@@ -249,7 +249,9 @@ export class CommentWorkflow implements vscode.Disposable {
       'Reload PR'
     );
     if (choice !== 'Reload PR') return;
-    await this.loader.reload().catch((reloadError) => vscode.window.showErrorMessage(errorMessage(reloadError)));
+    await this.loader
+      .reload({ syncViewedClear: true })
+      .catch((reloadError) => vscode.window.showErrorMessage(errorMessage(reloadError)));
   }
 }
 
