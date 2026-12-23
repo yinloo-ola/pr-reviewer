@@ -84,7 +84,7 @@ export const findCommentMarks = (state: MockState, editor: any) =>
   [...state.decorationsByEditor.get(editor)!.values()].find((ranges: any[]) => ranges[0]?.renderOptions);
 
 export const gitSpawns: string[][] = [];
-const countingChildProcess = (() => {
+export const countingChildProcess = (() => {
   const real = createRequire(import.meta.url)('node:child_process');
   const realPromisified = real.execFile[promisify.custom];
   const execFile = (...args: any[]) => real.execFile(...args);

@@ -10,6 +10,7 @@ interface RepoLookup {
   repoRoot: string;
   branch: string;
   repoContext?: RepoContext;
+  headStamp?: string;
 }
 
 export function branchKeyOf(repoRoot: string, branch: string): string {
@@ -53,15 +54,23 @@ function isSameOrInside(dir: string, folder: string): boolean {
 
 // Always re-read the branch: the active branch belongs to whichever repo was active before.
 async function lookupWithFreshBranch(repoRoot: string): Promise<RepoLookup> {
+  const headStamp = headStampOf(repoRoot);
   const branch = await getLocalBranch(repoRoot).catch(() => NO_BRANCH);
-  return { repoRoot, branch };
+  return { repoRoot, branch, headStamp };
 }
 
 async function lookupRepo(dir: string, knownRoot: string | undefined): Promise<RepoLookup | undefined> {
   try {
     if (knownRoot) return await lookupWithFreshBranch(knownRoot);
     const repoContext = await getRepoContext(dir).catch(() => undefined);
-    if (repoContext) return { repoRoot: repoContext.repoRoot, branch: repoContext.branch, repoContext };
+    if (repoContext) {
+      return {
+        repoRoot: repoContext.repoRoot,
+        branch: repoContext.branch,
+        repoContext,
+        headStamp: headStampOf(repoContext.repoRoot),
+      };
+    }
     return await lookupWithFreshBranch(await resolveRepoRoot(dir));
   } catch {
     return undefined;
@@ -109,8 +118,10 @@ export class RepoTracker {
     const found = await this.sharedLookup(dir, knownRoot);
     if (!found) return undefined;
     this.remember(dir, found.repoRoot);
-    if (this.isLatestSwitch(switchId) && this.updateActive(found.repoRoot, found.branch, found.repoContext)) {
-      this.onRepoOrBranchChanged();
+    if (this.isLatestSwitch(switchId)) {
+      const changed = this.updateActive(found.repoRoot, found.branch, found.repoContext);
+      if (found.headStamp) this.headWhenBranchRead = found.headStamp;
+      if (changed) this.onRepoOrBranchChanged();
     }
     return found.repoRoot;
   }

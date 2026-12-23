@@ -71,10 +71,15 @@ export class PrLoader {
     const pr = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!pr || !githubRepo) return;
+    const refreshComments = options?.refreshComments ?? true;
+    const commentsPromise = refreshComments
+      ? this.session.github.fetchPrComments(pr.owner, pr.repo, pr.pullNumber)
+      : undefined;
+    commentsPromise?.catch(() => undefined);
     const refreshed = await this.session.github.loadPrContext(pr.owner, pr.repo, pr.pullNumber);
     await this.adopt(
-      { repo: githubRepo, pr: refreshed },
-      { forceComments: options?.refreshComments ?? true, skipComments: options?.refreshComments === false }
+      { repo: githubRepo, pr: refreshed, commentsPromise },
+      { forceComments: refreshComments, skipComments: !refreshComments }
     );
     this.ui.refreshAll();
   }
@@ -175,7 +180,7 @@ export class PrLoader {
     const branchFoundNoPr = !detected.pr && !detected.lookupFailed;
     const pr = branchFoundNoPr ? await this.reloadIfStillOpen(previous, branchKey) : detected.pr;
     if (pr && this.isStillActiveSession(branchKey, previous?.pullNumber)) {
-      await this.adoptInBackground(detected.repo, pr, previous);
+      await this.adoptInBackground(detected.repo, pr, previous, detected.commentsPromise);
     }
   }
 
@@ -199,9 +204,14 @@ export class PrLoader {
     this.ui.refreshAll();
   }
 
-  private async adoptInBackground(repo: RepoContext, pr: PrContext, previous: PrContext | undefined): Promise<void> {
+  private async adoptInBackground(
+    repo: RepoContext,
+    pr: PrContext,
+    previous: PrContext | undefined,
+    commentsPromise?: Promise<PrCommentsSnapshot>
+  ): Promise<void> {
     const changed = pr.headSha !== previous?.headSha || pr.files.size !== previous?.files.size;
-    await this.adopt({ repo, pr });
+    await this.adopt({ repo, pr, commentsPromise });
     if (changed) this.ui.refreshAll();
   }
 
@@ -222,7 +232,7 @@ export class PrLoader {
   }
 
   private async adopt(
-    { repo, pr }: PrSessionResult,
+    { repo, pr, commentsPromise }: PrSessionResult,
     options?: { forceComments?: boolean; skipComments?: boolean }
   ): Promise<void> {
     if (!pr) {
@@ -237,20 +247,25 @@ export class PrLoader {
     if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
     this.session.activatePr(repo, pr);
     await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
-    if (!options?.skipComments) void this.loadCommentsFor(pr, { force: options?.forceComments });
+    if (!options?.skipComments) {
+      void this.loadCommentsFor(pr, { force: options?.forceComments, prefetched: commentsPromise });
+    }
     this.announceHeadSync(pr, headSync);
     this.announceTruncatedFileList(pr, reviewKey);
     this.announceOfflineDrafts(repo.branch);
   }
 
-  private loadCommentsFor(pr: PrContext, options?: { force?: boolean }): Promise<void> {
+  private loadCommentsFor(
+    pr: PrContext,
+    options?: { force?: boolean; prefetched?: Promise<PrCommentsSnapshot> }
+  ): Promise<void> {
     const reviewKey = prReviewKey(pr);
-    if (!options?.force && this.runningCommentsLoad?.key === reviewKey) {
+    if (!options?.force && !options?.prefetched && this.runningCommentsLoad?.key === reviewKey) {
       return this.runningCommentsLoad.promise;
     }
     const seq = ++this.commentsLoadSeq;
-    const promise = this.session.github
-      .fetchPrComments(pr.owner, pr.repo, pr.pullNumber)
+    const source = options?.prefetched ?? this.session.github.fetchPrComments(pr.owner, pr.repo, pr.pullNumber);
+    const promise = source
       .then((snapshot) => {
         if (seq !== this.commentsLoadSeq) return;
         if (!this.session.pr || prReviewKey(this.session.pr) !== reviewKey) return;

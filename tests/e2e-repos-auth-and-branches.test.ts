@@ -4,14 +4,17 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
+  countingChildProcess,
   filesIn,
   gitIn,
   gitSpawns,
+  mockGitHubWithPr42,
   PR_FILE,
   pr42,
   setupE2eHooks,
   tick,
 } from './helpers/e2eHarness';
+import { createForkVscodeMock, loadBundledExtension as loadExtension } from './helpers/vscodeMock';
 
 describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
   const { createTrackedTempRepo, trackTempDir, openPrFile } = setupE2eHooks();
@@ -358,5 +361,84 @@ describe('E2E: repo tracking, branch changes, auth, and PR selection', () => {
     const tree = state.treeProviders.get('prReview.reviewTree');
     const loadedPr42Files = (await Promise.all((await tree.getChildren()).map((g: any) => filesIn(tree, g)))).flat();
     expect(loadedPr42Files.map((f: any) => f.summary.filePath)).toEqual([PR_FILE]);
+  });
+
+  test('cold PR load fetches comments in parallel with PR files once, and reads the branch once', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    mockGitHubWithPr42(headSha, {
+      prCommentsData: {
+        viewer: { login: 'me' },
+        repository: {
+          pullRequest: {
+            reviewThreads: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+            comments: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              nodes: [
+                {
+                  id: 'ic-1',
+                  body: 'Looks good',
+                  url: 'https://github.com/acme/widget/pull/42#issuecomment-1',
+                  createdAt: '2026-12-22T08:00:00Z',
+                  author: { login: 'alice' },
+                },
+              ],
+            },
+            reviews: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: [] },
+          },
+        },
+      },
+    });
+
+    const baseFetch = globalThis.fetch;
+    let releaseFiles!: () => void;
+    const filesGate = new Promise<void>((resolve) => {
+      releaseFiles = resolve;
+    });
+    let filesStartedResolve!: () => void;
+    const filesStarted = new Promise<void>((resolve) => {
+      filesStartedResolve = resolve;
+    });
+    let filesFinished = false;
+    let graphqlRequests = 0;
+    let commentsStartedBeforeFilesFinished = false;
+
+    globalThis.fetch = (async (input: any, init?: any) => {
+      const url = typeof input === 'string' ? input : input.url;
+      if (url.includes('/repos/acme/widget/pulls/42/files')) {
+        filesStartedResolve();
+        await filesGate;
+        const response = await baseFetch(input, init);
+        filesFinished = true;
+        return response;
+      }
+      if (url.endsWith('/graphql')) {
+        graphqlRequests++;
+        if (!filesFinished) commentsStartedBeforeFilesFinished = true;
+      }
+      return baseFetch(input, init);
+    }) as typeof fetch;
+
+    const { vscodeMock, state, context } = createForkVscodeMock(subWorkspace);
+    const doc = await vscodeMock.workspace.openTextDocument(path.join(subWorkspace, 'src', 'index.ts'));
+    await vscodeMock.window.showTextDocument(doc);
+    gitSpawns.length = 0;
+    loadExtension(vscodeMock, countingChildProcess).activate(context);
+
+    const refreshPromise = vscodeMock.commands.executeCommand('prReview.refreshTree');
+    await filesStarted;
+    await tick();
+    expect(commentsStartedBeforeFilesFinished).toBe(true);
+    expect(graphqlRequests).toBe(1);
+
+    releaseFiles();
+    await refreshPromise;
+    await tick();
+
+    // Still only one GraphQL request: adopt() reused the prefetched promise.
+    expect(graphqlRequests).toBe(1);
+    const branchReads = gitSpawns.filter((args) => args.join(' ') === 'rev-parse --abbrev-ref HEAD').length;
+    expect(branchReads).toBe(1);
+    await state.treeProviders.get('prReview.reviewTree').getChildren();
+    expect(state.createdTreeViews.get('prReview.reviewTree')?.description).toContain('1 comment');
   });
 });

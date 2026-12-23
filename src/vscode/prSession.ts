@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { checkoutPrBranch, getRepoContext, type RepoContext } from '../core/gitCli';
 import { GitHubClient, matchOpenPr } from '../core/githubClient';
-import type { PrContext, PrSummary } from '../core/types';
+import type { PrCommentsSnapshot, PrContext, PrSummary } from '../core/types';
 import { errorMessage } from '../core/errors';
 
 const FETCH_AND_CHECKOUT = 'Fetch & Checkout PR';
@@ -22,6 +22,8 @@ export function resolveActiveWorkspacePath(): string | undefined {
 export interface PrSessionResult {
   repo: RepoContext;
   pr?: PrContext;
+  /** Prefetched in parallel with the PR file list so comments do not wait for pagination. */
+  commentsPromise?: Promise<PrCommentsSnapshot>;
   /** GitHub was unreachable, or a quiet lookup could not decide: a missing `pr` does not mean the PR is gone. */
   lookupFailed?: boolean;
 }
@@ -61,8 +63,11 @@ async function resolveRepoOrShowError(knownRepo?: RepoContext): Promise<RepoCont
 }
 
 async function loadSession(client: GitHubClient, repo: RepoContext, summary: PrSummary): Promise<PrSessionResult> {
+  const commentsPromise = client.fetchPrComments(repo.owner, repo.repo, summary.pullNumber);
+  // Prevent an unhandled rejection if loadPrContext throws or the caller discards this prefetch.
+  commentsPromise.catch(() => undefined);
   const pr = await client.loadPrContext(repo.owner, repo.repo, summary);
-  return { repo, pr };
+  return { repo, pr, commentsPromise };
 }
 
 export async function detectPrSession(
