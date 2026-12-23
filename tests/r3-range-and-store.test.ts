@@ -324,5 +324,108 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
     expect(store.getReviewedRanges('old-clean', 'a.ts')).toEqual([]);
     expect(store.getReviewedRanges('new-clean', 'a.ts')).toEqual([{ startLine: 1, endLine: 1 }]);
   });
+
+  test('R2: syncPrHead preserves unchanged files on force-push, handles shifted blobs safely, backfills fingerprints, and recomputes wasFullyReviewed on fast-forward', async () => {
+    const file = (
+      filePath: string,
+      lines: number[],
+      blobSha?: string,
+      patchHash?: string,
+      status = 'modified'
+    ) => ({
+      filePath,
+      status,
+      classification: lines.length === 0 ? ('renamed' as const) : ('diff' as const),
+      changedLines: new Set(lines),
+      commentableLines: new Set(lines),
+      ...(blobSha !== undefined ? { blobSha } : {}),
+      ...(patchHash !== undefined ? { patchHash } : {}),
+    });
+
+    const store = new ReviewStore(createMemoryStorage());
+    const v1Files = new Map([
+      ['exact-partial.ts', file('exact-partial.ts', [1, 2, 3], 'blob-ep', 'p-ep')],
+      ['full-shifted.ts', file('full-shifted.ts', [1, 2], 'blob-fs', 'p-fs-1')],
+      ['full-to-zero.ts', file('full-to-zero.ts', [1, 2], 'blob-fz', 'p-fz-1')],
+      ['partial-shifted.ts', file('partial-shifted.ts', [1, 2, 3], 'blob-ps', 'p-ps-1')],
+      ['changed.ts', file('changed.ts', [1, 2], 'blob-ch-1', 'p-ch-1')],
+      ['missing-sha.ts', file('missing-sha.ts', [1, 2], undefined, 'p-ms')],
+      ['removed.ts', file('removed.ts', [1, 2], 'blob-rm', 'p-rm')],
+    ]);
+
+    await store.syncPrHead('pr', 'sha1', undefined, v1Files);
+    await store.toggleFileRange('pr', 'exact-partial.ts', { startLine: 1, endLine: 2 }, v1Files.get('exact-partial.ts'));
+    await store.setFilesReviewed('pr', true, [
+      { filePath: 'full-shifted.ts', ranges: [{ startLine: 1, endLine: 2 }], file: v1Files.get('full-shifted.ts') },
+      { filePath: 'full-to-zero.ts', ranges: [{ startLine: 1, endLine: 2 }], file: v1Files.get('full-to-zero.ts') },
+      { filePath: 'changed.ts', ranges: [{ startLine: 1, endLine: 2 }], file: v1Files.get('changed.ts') },
+      { filePath: 'missing-sha.ts', ranges: [{ startLine: 1, endLine: 2 }], file: v1Files.get('missing-sha.ts') },
+      { filePath: 'removed.ts', ranges: [{ startLine: 1, endLine: 2 }], file: v1Files.get('removed.ts') },
+    ]);
+    await store.toggleFileRange('pr', 'partial-shifted.ts', { startLine: 1, endLine: 2 }, v1Files.get('partial-shifted.ts'));
+    await store.addPendingComment('pr', { id: 'c1', filePath: 'changed.ts', line: 1, body: 'keep comment' });
+
+    const v2Files = new Map([
+      ['exact-partial.ts', file('exact-partial.ts', [1, 2, 3], 'blob-ep', 'p-ep')],
+      ['full-shifted.ts', file('full-shifted.ts', [5, 6, 7], 'blob-fs', 'p-fs-2')],
+      ['full-to-zero.ts', file('full-to-zero.ts', [], 'blob-fz', 'p-fz-2')],
+      ['partial-shifted.ts', file('partial-shifted.ts', [5, 6, 7], 'blob-ps', 'p-ps-2')],
+      ['changed.ts', file('changed.ts', [1, 2], 'blob-ch-2', 'p-ch-2')],
+      ['missing-sha.ts', file('missing-sha.ts', [1, 2], undefined, 'p-ms')],
+    ]);
+
+    const res = await store.syncPrHead('pr', 'sha2', undefined, v2Files);
+    expect(res.headChanged).toBe(true);
+    expect(res.carriedOver).toBe(false);
+    expect(res.preservedCount).toBe(3);
+    expect([...(res.preservedExactPaths ?? [])]).toEqual(['exact-partial.ts']);
+
+    const afterForce = store.getStateView('pr');
+    expect(afterForce.reviewedByFile['exact-partial.ts']).toEqual([{ startLine: 1, endLine: 2 }]);
+    expect(afterForce.reviewedByFile['full-shifted.ts']).toEqual([{ startLine: 5, endLine: 7 }]);
+    expect(afterForce.wholeFileReviewed['full-shifted.ts']).toBeUndefined();
+    expect(afterForce.wholeFileReviewed['full-to-zero.ts']).toBe(true);
+    expect(afterForce.reviewedByFile['full-to-zero.ts']).toBeUndefined();
+    expect(afterForce.reviewedByFile['partial-shifted.ts']).toBeUndefined();
+    expect(afterForce.reviewedByFile['changed.ts']).toBeUndefined();
+    expect(afterForce.reviewedByFile['missing-sha.ts']).toBeUndefined();
+    expect(afterForce.reviewedByFile['removed.ts']).toBeUndefined();
+    expect(afterForce.fileFingerprints?.['removed.ts']).toBeUndefined();
+    expect(afterForce.pendingComments).toHaveLength(1);
+
+    // Fast-forward adding a line to full-shifted.ts downgrades wasFullyReviewed to false, and renames move fingerprint keys.
+    const v3Files = new Map([
+      ['full-shifted.ts', file('full-shifted.ts', [5, 6, 7, 8], 'blob-fs-new', 'p-fs-3')],
+      ['renamed-ep.ts', file('renamed-ep.ts', [1, 2, 3], 'blob-ep', 'p-ep', 'renamed')],
+    ]);
+    await store.syncPrHead(
+      'pr',
+      'sha3',
+      {
+        fromSha: 'sha2',
+        files: [
+          { filePath: 'renamed-ep.ts', previousPath: 'exact-partial.ts', status: 'renamed' },
+        ],
+      },
+      v3Files
+    );
+    const afterFf = store.getStateView('pr');
+    expect(afterFf.fileFingerprints?.['full-shifted.ts']?.wasFullyReviewed).toBe(false);
+    expect(afterFf.fileFingerprints?.['exact-partial.ts']).toBeUndefined();
+    expect(afterFf.fileFingerprints?.['renamed-ep.ts']?.blobSha).toBe('blob-ep');
+
+    // Backfill on same headSha for upgraded states lacking fingerprints.
+    const legacyStorage = createMemoryStorage();
+    const legacyStore = new ReviewStore(legacyStorage);
+    await legacyStore.syncPrHead('legacy', 'shaX');
+    await legacyStore.toggleFileRange('legacy', 'full-shifted.ts', { startLine: 5, endLine: 8 });
+    expect(legacyStore.getStateView('legacy').fileFingerprints?.['full-shifted.ts']).toBeUndefined();
+    await legacyStore.syncPrHead('legacy', 'shaX', undefined, v3Files);
+    expect(legacyStore.getStateView('legacy').fileFingerprints?.['full-shifted.ts']).toEqual({
+      blobSha: 'blob-fs-new',
+      patchHash: 'p-fs-3',
+      wasFullyReviewed: true,
+    });
+  });
 });
 

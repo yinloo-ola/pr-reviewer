@@ -70,10 +70,24 @@ export interface FileReviewSummary {
   classification: PrFileClassification | 'offline';
 }
 
+export interface PrFileFingerprint {
+  blobSha: string;
+  patchHash?: string;
+  wasFullyReviewed?: boolean;
+}
+
+export interface ViewedFilesSnapshot {
+  headSha?: string;
+  viewedPaths: Set<string>;
+  dismissedPaths: Set<string>;
+  complete: boolean;
+}
+
 export interface PrReviewState {
   headSha?: string;
   reviewedByFile: Record<string, LineRange[]>;
   wholeFileReviewed: Record<string, boolean>;
+  fileFingerprints?: Record<string, PrFileFingerprint>;
   pendingComments: PendingComment[];
 }
 

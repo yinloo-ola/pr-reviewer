@@ -1,6 +1,6 @@
-import { mergeRanges, toggleReviewedRange } from './rangeMath';
+import { computeFileSummary, mergeRanges, rangesOfLines, toggleReviewedRange } from './rangeMath';
 import { carryOverReviewed, type HeadChangeFile } from './reviewCarryOver';
-import type { LineRange, PendingComment, PrReviewState } from './types';
+import type { LineRange, PendingComment, PrFileDiff, PrFileFingerprint, PrReviewState } from './types';
 
 const STATE_KEY = 'prReview.state.v1';
 const DEFAULT_MAX_ENTRIES = 50;
@@ -30,6 +30,7 @@ function copyOrCreateState(stored?: PrReviewState): PrReviewState {
       headSha: undefined,
       reviewedByFile: {},
       wholeFileReviewed: {},
+      fileFingerprints: {},
       pendingComments: [],
     };
   }
@@ -37,6 +38,7 @@ function copyOrCreateState(stored?: PrReviewState): PrReviewState {
     headSha: stored.headSha,
     reviewedByFile: { ...(stored.reviewedByFile ?? {}) },
     wholeFileReviewed: { ...(stored.wholeFileReviewed ?? {}) },
+    fileFingerprints: { ...(stored.fileFingerprints ?? {}) },
     pendingComments: [...(stored.pendingComments ?? [])],
   };
 }
@@ -48,11 +50,115 @@ function hasPendingComments(state: PrReviewState): boolean {
 function clearReviewMarks(state: PrReviewState): void {
   state.reviewedByFile = {};
   state.wholeFileReviewed = {};
+  state.fileFingerprints = {};
 }
 
 function clearFileReviewMarks(state: PrReviewState, filePath: string): void {
   delete state.reviewedByFile[filePath];
   delete state.wholeFileReviewed[filePath];
+  if (state.fileFingerprints) delete state.fileFingerprints[filePath];
+}
+
+function reviewedFilePaths(state: Readonly<PrReviewState>): string[] {
+  return [...new Set([...Object.keys(state.reviewedByFile), ...Object.keys(state.wholeFileReviewed)])];
+}
+
+function hasAnyMarksForFile(state: Readonly<PrReviewState>, filePath: string): boolean {
+  return Boolean(state.wholeFileReviewed[filePath] || (state.reviewedByFile[filePath]?.length ?? 0) > 0);
+}
+
+function isFileFullyReviewed(state: Readonly<PrReviewState>, filePath: string, file: PrFileDiff): boolean {
+  if (file.changedLines.size === 0) return Boolean(state.wholeFileReviewed[filePath]);
+  return computeFileSummary(filePath, state.reviewedByFile[filePath] ?? [], file.changedLines).status === 'reviewed';
+}
+
+function buildFingerprint(state: Readonly<PrReviewState>, filePath: string, file: PrFileDiff): PrFileFingerprint | undefined {
+  if (!file.blobSha) return undefined;
+  return {
+    blobSha: file.blobSha,
+    ...(file.patchHash !== undefined ? { patchHash: file.patchHash } : {}),
+    wasFullyReviewed: isFileFullyReviewed(state, filePath, file),
+  };
+}
+
+function setFileFingerprint(state: PrReviewState, filePath: string, file: PrFileDiff | undefined): void {
+  state.fileFingerprints ??= {};
+  if (!file?.blobSha || !hasAnyMarksForFile(state, filePath)) {
+    delete state.fileFingerprints[filePath];
+    return;
+  }
+  const fp = buildFingerprint(state, filePath, file);
+  if (fp) state.fileFingerprints[filePath] = fp;
+  else delete state.fileFingerprints[filePath];
+}
+
+function rebuildFingerprints(state: PrReviewState, nextFiles: ReadonlyMap<string, PrFileDiff>): void {
+  const next: Record<string, PrFileFingerprint> = {};
+  for (const filePath of reviewedFilePaths(state)) {
+    if (!hasAnyMarksForFile(state, filePath)) continue;
+    const file = nextFiles.get(filePath);
+    if (!file) continue;
+    const fp = buildFingerprint(state, filePath, file);
+    if (fp) next[filePath] = fp;
+  }
+  state.fileFingerprints = next;
+}
+
+function markFileFullyReviewedFromDiff(state: PrReviewState, filePath: string, file: PrFileDiff): void {
+  if (file.changedLines.size === 0) {
+    state.wholeFileReviewed[filePath] = true;
+    delete state.reviewedByFile[filePath];
+    return;
+  }
+  state.reviewedByFile[filePath] = [...rangesOfLines(file.changedLines)];
+  delete state.wholeFileReviewed[filePath];
+}
+
+function preserveMatchingFingerprints(
+  state: PrReviewState,
+  nextFiles: ReadonlyMap<string, PrFileDiff>
+): { preservedCount: number; preservedExactPaths: Set<string> } {
+  const nextRanges: Record<string, LineRange[]> = {};
+  const nextWhole: Record<string, boolean> = {};
+  const nextFingerprints: Record<string, PrFileFingerprint> = {};
+  const preservedExactPaths = new Set<string>();
+  let preservedCount = 0;
+
+  for (const filePath of reviewedFilePaths(state)) {
+    const stored = state.fileFingerprints?.[filePath];
+    const nextFile = nextFiles.get(filePath);
+    if (!stored?.blobSha || !nextFile?.blobSha || stored.blobSha !== nextFile.blobSha) continue;
+
+    if (stored.patchHash === nextFile.patchHash) {
+      const ranges = state.reviewedByFile[filePath];
+      if (ranges && ranges.length > 0) nextRanges[filePath] = ranges;
+      if (state.wholeFileReviewed[filePath]) nextWhole[filePath] = true;
+      const fp = buildFingerprint({ ...state, reviewedByFile: nextRanges, wholeFileReviewed: nextWhole }, filePath, nextFile);
+      if (fp) nextFingerprints[filePath] = fp;
+      preservedExactPaths.add(filePath);
+      preservedCount++;
+      continue;
+    }
+
+    if (stored.wasFullyReviewed) {
+      if (nextFile.changedLines.size === 0) {
+        nextWhole[filePath] = true;
+      } else {
+        nextRanges[filePath] = [...rangesOfLines(nextFile.changedLines)];
+      }
+      nextFingerprints[filePath] = {
+        blobSha: nextFile.blobSha,
+        ...(nextFile.patchHash !== undefined ? { patchHash: nextFile.patchHash } : {}),
+        wasFullyReviewed: true,
+      };
+      preservedCount++;
+    }
+  }
+
+  state.reviewedByFile = nextRanges;
+  state.wholeFileReviewed = nextWhole;
+  state.fileFingerprints = nextFingerprints;
+  return { preservedCount, preservedExactPaths };
 }
 
 function markFileReviewed(state: PrReviewState, filePath: string, ranges: readonly LineRange[] | undefined): void {
@@ -175,29 +281,54 @@ export class ReviewStore {
   syncPrHead(
     key: string,
     headSha: string,
-    changes?: { fromSha: string; files: readonly HeadChangeFile[] }
-  ): Promise<{ headChanged: boolean; carriedOver?: boolean; previousSha?: string }> {
+    changes?: { fromSha: string; files: readonly HeadChangeFile[] },
+    nextFiles?: ReadonlyMap<string, PrFileDiff>
+  ): Promise<{
+    headChanged: boolean;
+    carriedOver?: boolean;
+    preservedCount?: number;
+    preservedExactPaths?: Set<string>;
+    previousSha?: string;
+  }> {
     return this.mutateState(key, (state) => {
       const previousSha = state.headSha;
       if (!previousSha) {
         state.headSha = headSha;
         return { headChanged: false };
       }
-      if (previousSha === headSha) return { headChanged: false };
+      if (previousSha === headSha) {
+        if (nextFiles) {
+          state.fileFingerprints ??= {};
+          for (const filePath of reviewedFilePaths(state)) {
+            if (!state.fileFingerprints[filePath]) {
+              setFileFingerprint(state, filePath, nextFiles.get(filePath));
+            }
+          }
+        }
+        return { headChanged: false };
+      }
       state.headSha = headSha;
       if (changes?.fromSha === previousSha) {
         Object.assign(state, carryOverReviewed(state, changes.files));
+        if (nextFiles) rebuildFingerprints(state, nextFiles);
+        else state.fileFingerprints = {};
         return { headChanged: true, carriedOver: true, previousSha };
       }
+      if (nextFiles) {
+        const { preservedCount, preservedExactPaths } = preserveMatchingFingerprints(state, nextFiles);
+        return { headChanged: true, carriedOver: false, preservedCount, preservedExactPaths, previousSha };
+      }
       clearReviewMarks(state);
-      return { headChanged: true, carriedOver: false, previousSha };
+      return { headChanged: true, carriedOver: false, preservedCount: 0, previousSha };
     });
   }
 
-  toggleFileRange(key: string, filePath: string, selection: LineRange): Promise<LineRange[]> {
+  toggleFileRange(key: string, filePath: string, selection: LineRange, file?: PrFileDiff): Promise<LineRange[]> {
     return this.mutateState(key, (state) => {
       const updated = toggleReviewedRange(state.reviewedByFile[filePath] ?? [], selection);
       setFileRanges(state, filePath, updated);
+      if (file) setFileFingerprint(state, filePath, file);
+      else if (updated.length === 0 && state.fileFingerprints) delete state.fileFingerprints[filePath];
       return updated;
     });
   }
@@ -205,12 +336,16 @@ export class ReviewStore {
   setFilesReviewed(
     key: string,
     reviewed: boolean,
-    files: ReadonlyArray<{ filePath: string; ranges?: readonly LineRange[] }>
+    files: ReadonlyArray<{ filePath: string; ranges?: readonly LineRange[]; file?: PrFileDiff }>
   ): Promise<void> {
     return this.mutateState(key, (state) => {
-      for (const { filePath, ranges } of files) {
-        if (reviewed) markFileReviewed(state, filePath, ranges);
-        else clearFileReviewMarks(state, filePath);
+      for (const { filePath, ranges, file } of files) {
+        if (reviewed) {
+          markFileReviewed(state, filePath, ranges);
+          if (file) setFileFingerprint(state, filePath, file);
+        } else {
+          clearFileReviewMarks(state, filePath);
+        }
       }
     });
   }

@@ -18,6 +18,8 @@ export interface HeadChanges {
 interface HeadSync {
   headChanged: boolean;
   carriedOver?: boolean;
+  preservedCount?: number;
+  preservedExactPaths?: Set<string>;
 }
 
 const GITHUB_FILE_LIST_LIMIT = GITHUB_PR_MAX_LISTED_FILES.toLocaleString('en-US');
@@ -243,7 +245,7 @@ export class PrLoader {
     // failed compare throws here and changes nothing: the marks wait for the next refresh instead of resetting.
     const reviewKey = prReviewKey(pr);
     const changes = await this.changesSinceReviewedHead(reviewKey, pr);
-    const headSync = await this.session.store.syncPrHead(reviewKey, pr.headSha, changes);
+    const headSync = await this.session.store.syncPrHead(reviewKey, pr.headSha, changes, pr.files);
     if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
     this.session.activatePr(repo, pr);
     await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
@@ -295,13 +297,20 @@ export class PrLoader {
     return files && { fromSha: reviewedSha, files };
   }
 
-  private announceHeadSync(pr: PrContext, { headChanged, carriedOver }: HeadSync): void {
+  private announceHeadSync(pr: PrContext, { headChanged, carriedOver, preservedCount }: HeadSync): void {
     if (!headChanged) return;
-    vscode.window.showInformationMessage(
-      carriedOver
-        ? `PR #${pr.pullNumber} has new commits — review marks and pending comments moved with unchanged code; changed lines need review again.`
-        : `PR #${pr.pullNumber} history was rewritten (or its new commits could not be compared) — reviewed markers were reset; pending comments were preserved.`
-    );
+    if (carriedOver) {
+      vscode.window.showInformationMessage(
+        `PR #${pr.pullNumber} has new commits — review marks and pending comments moved with unchanged code; changed lines need review again.`
+      );
+      return;
+    }
+    const preserved = preservedCount ?? 0;
+    const message =
+      preserved > 0
+        ? `PR #${pr.pullNumber} history was rewritten — kept marks for ${preserved} unchanged file(s); changed files were reset and pending comments were preserved.`
+        : `PR #${pr.pullNumber} history was rewritten (or its new commits could not be compared) — reviewed markers were reset; pending comments were preserved.`;
+    vscode.window.showInformationMessage(message);
   }
 
   private announceTruncatedFileList(pr: PrContext, reviewKey: string): void {
