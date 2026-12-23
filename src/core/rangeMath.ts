@@ -142,6 +142,24 @@ function subtractSortedRanges(targets: readonly LineRange[], removed: readonly L
   return remaining;
 }
 
+// Both inputs must be sorted and non-overlapping; linear in the number of ranges.
+export function intersectSortedRanges(first: readonly LineRange[], second: readonly LineRange[]): LineRange[] {
+  if (first.length === 0 || second.length === 0) return [];
+  const result: LineRange[] = [];
+  let i = 0;
+  let j = 0;
+  while (i < first.length && j < second.length) {
+    const a = first[i]!;
+    const b = second[j]!;
+    const startLine = Math.max(a.startLine, b.startLine);
+    const endLine = Math.min(a.endLine, b.endLine);
+    if (startLine <= endLine) result.push({ startLine, endLine });
+    if (a.endLine < b.endLine) i++;
+    else j++;
+  }
+  return result;
+}
+
 type TargetLines = readonly number[] | ReadonlySet<number>;
 
 function targetRangesOf(targetLines: TargetLines): readonly LineRange[] {

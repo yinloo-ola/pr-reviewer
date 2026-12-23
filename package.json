@@ -40,6 +40,8 @@
     "onCommand:prReview.openUnreviewed",
     "onCommand:prReview.openPrComment",
     "onCommand:prReview.toggleFileReviewed",
+    "onCommand:prReview.markFileReviewed",
+    "onCommand:prReview.markFileUnreviewed",
     "onCommand:prReview.deleteThreadComment",
     "onCommand:prReview.toggleDiffView",
     "onCommand:prReview.openPrOnGitHub"
@@ -108,6 +110,16 @@
         "command": "prReview.toggleFileReviewed",
         "title": "PR Review: Toggle Reviewed",
         "icon": "$(check)"
+      },
+      {
+        "command": "prReview.markFileReviewed",
+        "title": "PR Review: Mark File as Reviewed",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prReview.markFileUnreviewed",
+        "title": "PR Review: Mark File as Not Reviewed",
+        "icon": "$(circle-slash)"
       },
       {
         "command": "prReview.deleteThreadComment",
@@ -189,12 +201,27 @@
       "view/item/context": [
         {
           "command": "prReview.toggleFileReviewed",
-          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(Folder|FileUnreviewed|FileReviewed)$/",
           "group": "inline"
         },
         {
           "command": "prReview.toggleFileReviewed",
-          "when": "view == prReview.reviewTree && viewItem =~ /^review(File|Folder)/",
+          "when": "view == prReview.reviewTree && viewItem =~ /^review(Folder|FileUnreviewed|FileReviewed)$/ && !prReview.inlineInContextMenu",
+          "group": "1_review"
+        },
+        {
+          "command": "prReview.markFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem == reviewFilePartial",
+          "group": "inline"
+        },
+        {
+          "command": "prReview.markFileReviewed",
+          "when": "view == prReview.reviewTree && viewItem == reviewFilePartial && !prReview.inlineInContextMenu",
+          "group": "1_review"
+        },
+        {
+          "command": "prReview.markFileUnreviewed",
+          "when": "view == prReview.reviewTree && viewItem == reviewFilePartial",
           "group": "1_review"
         }
       ],

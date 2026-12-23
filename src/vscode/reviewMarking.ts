@@ -46,13 +46,29 @@ export class ReviewMarking {
   }
 
   async toggleFiles(clicked?: ReviewTarget, selected?: readonly ReviewTarget[]): Promise<void> {
+    await this.updateFiles(undefined, clicked, selected);
+  }
+
+  async setFilesReviewed(
+    reviewed: boolean,
+    clicked?: ReviewTarget,
+    selected?: readonly ReviewTarget[]
+  ): Promise<void> {
+    await this.updateFiles(reviewed, clicked, selected);
+  }
+
+  private async updateFiles(
+    forcedReviewed: boolean | undefined,
+    clicked?: ReviewTarget,
+    selected?: readonly ReviewTarget[]
+  ): Promise<void> {
     const targets = targetsOfClick(clicked, selected);
     const filePaths = [...new Set(targets.flatMap((target) => this.filePathsOf(target)))];
     if (filePaths.length === 0) return;
     const reviewKey = this.session.reviewKey();
     const state = this.session.store.getStateView(reviewKey);
     const toggles = filePaths.map((filePath) => this.toggleOf(filePath, state));
-    const markAsReviewed = !toggles.every((toggle) => toggle.isReviewed);
+    const markAsReviewed = forcedReviewed ?? !toggles.every((toggle) => toggle.isReviewed);
     const reviewedBefore = new Set(
       toggles
         .filter((toggle) => toggle.isReviewed && Boolean(this.session.pr?.files.has(toggle.filePath)))

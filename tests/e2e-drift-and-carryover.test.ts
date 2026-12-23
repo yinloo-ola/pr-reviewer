@@ -21,14 +21,14 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
     const { vscodeMock, state, editor } = await openPrFile(subWorkspace, headSha);
     await vscodeMock.commands.executeCommand('prReview.selectPr');
     await vscodeMock.commands.executeCommand('prReview.openUnreviewed', PR_FILE);
-    editor.selection = new vscodeMock.Selection(0, 0, 1, 1);
+    editor.selection = new vscodeMock.Selection(2, 0, 3, 1);
     await vscodeMock.commands.executeCommand('prReview.markReviewed');
     const byRuler = (id: string) =>
       state.createdDecorationTypes.find((t: any) => t.options?.overviewRulerColor?.id === id);
     const drawn = (type: any) => state.decorationsByEditor.get(editor)!.get(type) ?? [];
     for (const [id, lines] of [
-      ['prReview.unreviewedForeground', [3, 5]],
-      ['prReview.reviewedForeground', [1, 2]],
+      ['prReview.unreviewedForeground', [5, 5]],
+      ['prReview.reviewedForeground', [3, 4]],
     ] as const) {
       const ranges = drawn(byRuler(id));
       expect(ranges.map((r: any) => [r.start.line + 1, r.end.line + 1])).toEqual([[...lines]]);
@@ -375,12 +375,28 @@ describe('E2E: editor decorations, local drift, and head carry-over', () => {
     expect(drawn().get(label)!.map((r: any) => r.start.line)).toEqual([endOfUnreviewedLines3To5]);
   });
 
+  test('decorations: marking a selection only highlights PR-changed lines green', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const { vscodeMock, state, editor } = await openPrFile(subWorkspace, headSha);
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    // Changed lines in the fixture PR are 3-5 (0-based 2-4); select lines 1-6.
+    editor.selection = new vscodeMock.Selection(0, 0, 5, 1);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+
+    const greenType = state.createdDecorationTypes.find(
+      (t: any) => t.options.overviewRulerColor?.id === 'prReview.reviewedForeground'
+    );
+    const greenRanges = state.decorationsByEditor.get(editor)!.get(greenType)!;
+    expect(greenRanges.map((r: any) => [r.start.line + 1, r.end.line + 1])).toEqual([[3, 5]]);
+  });
+
   test('decorations: an editor re-shown with the same host id is redrawn', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const { vscodeMock, state, editor, makeEditor } = await openPrFile(subWorkspace, headSha);
     editor.id = 'editor-1';
     await vscodeMock.commands.executeCommand('prReview.selectPr');
-    editor.selection = new vscodeMock.Selection(0, 0, 1, 0);
+    // Select changed line 3 (0-based 2) so a green decoration is drawn.
+    editor.selection = new vscodeMock.Selection(2, 0, 3, 0);
     await vscodeMock.commands.executeCommand('prReview.markReviewed');
 
     const reshownWithSameId = makeEditor(editor.document);

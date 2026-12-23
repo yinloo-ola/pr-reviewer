@@ -23,6 +23,8 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
       'prReview.refreshTree',
       'prReview.openUnreviewed',
       'prReview.toggleFileReviewed',
+      'prReview.markFileReviewed',
+      'prReview.markFileUnreviewed',
     ];
 
     const declaredCommands = (pkg.contributes?.commands ?? []).map((c: any) => c.command);
@@ -43,6 +45,31 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
         (m: any) => m.command === 'prReview.addComment'
       )
     ).toBe(true);
+
+    const itemContext = pkg.contributes?.menus?.['view/item/context'] ?? [];
+    const seen = new Set<string>();
+    for (const entry of itemContext) {
+      const key = `${entry.command}|${entry.group}|${entry.when}`;
+      expect(seen.has(key)).toBe(false);
+      seen.add(key);
+    }
+    const partialEntries = itemContext.filter((m: any) => m.when?.includes('reviewFilePartial'));
+    expect(partialEntries.map((m: any) => ({ command: m.command, group: m.group }))).toEqual([
+      { command: 'prReview.markFileReviewed', group: 'inline' },
+      { command: 'prReview.markFileReviewed', group: '1_review' },
+      { command: 'prReview.markFileUnreviewed', group: '1_review' },
+    ]);
+    expect(
+      itemContext
+        .filter((m: any) => m.command === 'prReview.toggleFileReviewed')
+        .map((m: any) => ({ group: m.group, gated: m.when?.includes('!prReview.inlineInContextMenu') }))
+    ).toEqual([
+      { group: 'inline', gated: false },
+      { group: '1_review', gated: true },
+    ]);
+    expect(
+      partialEntries.find((m: any) => m.command === 'prReview.markFileReviewed' && m.group === '1_review')?.when
+    ).toContain('!prReview.inlineInContextMenu');
   });
 
   test('TypeScript type-checks and Bun builds dist/extension.js for Node CJS', () => {
@@ -60,6 +87,7 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
     const ext = loadBundledExtension(vscodeMock);
 
     expect(() => ext.activate(context)).not.toThrow();
+    expect(state.contexts.get('prReview.inlineInContextMenu')).toBe(false);
     expect(state.createdTreeViews.has('prReview.reviewTree')).toBe(true);
     for (const cmd of [
       'prReview.markReviewed',
@@ -71,9 +99,21 @@ describe('R1: fork-compatible manifest, explicit activations, and CJS bundle', (
       'prReview.refreshTree',
       'prReview.openUnreviewed',
       'prReview.toggleFileReviewed',
+      'prReview.markFileReviewed',
+      'prReview.markFileUnreviewed',
     ]) {
       expect(state.commands.has(cmd)).toBe(true);
     }
+  });
+
+  test('sets prReview.inlineInContextMenu context key only on RSCode', () => {
+    const rscode = createForkVscodeMock(undefined, { appName: 'RSCode' });
+    loadBundledExtension(rscode.vscodeMock).activate(rscode.context);
+    expect(rscode.state.contexts.get('prReview.inlineInContextMenu')).toBe(true);
+
+    const vscodeHost = createForkVscodeMock(undefined, { appName: 'Visual Studio Code' });
+    loadBundledExtension(vscodeHost.vscodeMock).activate(vscodeHost.context);
+    expect(vscodeHost.state.contexts.get('prReview.inlineInContextMenu')).toBe(false);
   });
 
   test('manifest is publishable: files, trust, scoped keys, types match engine, theme colours declared', () => {

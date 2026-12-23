@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { intersectSortedRanges, rangesOfLines } from '../core/rangeMath';
 import type { FileReviewSummary, LineRange } from '../core/types';
 import { PR_BASE_SCHEME } from './baseContentProvider';
 import { PR_COMMENTS_SCHEME } from './prCommentsProvider';
@@ -122,6 +123,12 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       registerInActiveRepo('prReview.toggleFileReviewed', (clicked?: ReviewTarget, selected?: ReviewTarget[]) =>
         this.marking.toggleFiles(clicked, selected)
       ),
+      registerInActiveRepo('prReview.markFileReviewed', (clicked?: ReviewTarget, selected?: ReviewTarget[]) =>
+        this.marking.setFilesReviewed(true, clicked, selected)
+      ),
+      registerInActiveRepo('prReview.markFileUnreviewed', (clicked?: ReviewTarget, selected?: ReviewTarget[]) =>
+        this.marking.setFilesReviewed(false, clicked, selected)
+      ),
       registerInActiveRepo('prReview.openPrOnGitHub', () => this.loader.openOnGitHub()),
       registerInActiveRepo('prReview.openPrComment', (target: PrCommentOpenTarget) => this.opener.openAtLine(target)),
       register('prReview.toggleDiffView', () => this.opener.toggleDiffView()),
@@ -168,7 +175,12 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private createDecorations(): DecorationManager {
     const { session } = this;
     return new DecorationManager((document) => session.fileKeyOf(document), {
-      getReviewedRanges: (filePath) => session.store.getReviewedRanges(session.reviewKey(), filePath),
+      getReviewedRanges: (filePath) => {
+        const reviewed = session.store.getReviewedRanges(session.reviewKey(), filePath);
+        const prFile = session.pr?.files.get(filePath);
+        if (!prFile) return reviewed;
+        return intersectSortedRanges(reviewed, rangesOfLines(prFile.changedLines));
+      },
       getUnreviewedRanges: (filePath) => this.progress.unreviewedRanges(filePath),
       toEditorRanges: (filePath, ranges) => session.drift.editorRangesOf(filePath, ranges),
     });

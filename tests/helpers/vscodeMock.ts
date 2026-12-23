@@ -7,6 +7,7 @@ export interface MockOptions {
   withDiffView?: boolean;
   withTreeVisibility?: boolean;
   initialTreeVisible?: boolean;
+  appName?: string;
   initialWorkspaceState?: Record<string, unknown>;
   preopenedDocs?: Array<{ fsPath: string; text: string }>;
   onShowTextDocument?: () => void;
@@ -14,6 +15,7 @@ export interface MockOptions {
 
 export interface MockState {
   commands: Map<string, (...args: any[]) => any>;
+  contexts: Map<string, any>;
   nextWarningButton?: string;
   nextErrorButton?: string;
   treeProviders: Map<string, any>;
@@ -78,6 +80,7 @@ export function loadBundledExtension(vscodeMock: any, childProcessOverride?: unk
 export function createForkVscodeMock(workspaceRoot?: string, options: MockOptions = {}) {
   const state: MockState = {
     commands: new Map(),
+    contexts: new Map(),
     treeProviders: new Map(),
     createdTreeViews: new Map(),
     configListeners: [],
@@ -244,6 +247,10 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         return { dispose: () => state.commands.delete(name) };
       },
       executeCommand(name: string, ...args: any[]) {
+        if (name === 'setContext') {
+          state.contexts.set(args[0], args[1]);
+          return Promise.resolve(undefined);
+        }
         if (options.withDiffView && name === 'vscode.diff') {
           state.diffCalls.push({ left: args[0], right: args[1], title: args[2], options: args[3] });
           return Promise.resolve(undefined);
@@ -331,6 +338,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
       },
     },
     env: {
+      ...(options.appName !== undefined ? { appName: options.appName } : {}),
       openExternal: async (uri: any) => {
         state.openedExternalUrls.push(String(uri));
         return true;

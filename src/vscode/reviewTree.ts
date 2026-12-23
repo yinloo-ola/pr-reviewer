@@ -137,13 +137,18 @@ function fileCollapsibleState(summary: FileReviewSummary, commentCount: number):
   return vscode.TreeItemCollapsibleState.None;
 }
 
+function fileContextValue(status: ReviewStatus): string {
+  if (status === 'partial') return 'reviewFilePartial';
+  if (status === 'reviewed') return 'reviewFileReviewed';
+  return 'reviewFileUnreviewed';
+}
+
 export class FileNode extends vscode.TreeItem {
   summary!: FileReviewSummary;
 
   constructor(summary: FileReviewSummary, unreviewedCount: number, threads: readonly PrReviewThread[] = []) {
     super(path.posix.basename(summary.filePath));
     this.id = `file:${summary.filePath}`;
-    this.contextValue = 'reviewFile';
     this.command = {
       command: 'prReview.openUnreviewed',
       title: 'Open File Review Status',
@@ -155,6 +160,7 @@ export class FileNode extends vscode.TreeItem {
   // Updated in place: VS Code refreshes only the tree item object it was given.
   show(summary: FileReviewSummary, unreviewedCount: number, threads: readonly PrReviewThread[] = []): void {
     this.summary = summary;
+    this.contextValue = fileContextValue(summary.status);
     const tag = zeroLineTag(summary.classification);
     const baseDescription = tag ?? diffProgressText(summary, unreviewedCount);
     this.description = `${baseDescription}${commentBadgeText(threads.length)}`;

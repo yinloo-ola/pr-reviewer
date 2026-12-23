@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   computeContiguousFileSummary,
   computeFileSummary,
+  intersectSortedRanges,
   mergeRanges,
   normalizeSelectionToOneBased,
   rangesOfLines,
@@ -63,6 +64,29 @@ describe('R3: 1-based range math, selection normalization, and PR-scoped state',
 
     expect(mergeRanges([{ startLine: 5, endLine: 6 }, { startLine: 2, endLine: 3 }, { startLine: 4, endLine: 4 }])).toEqual([
       { startLine: 2, endLine: 6 },
+    ]);
+  });
+
+  test('intersectSortedRanges returns only overlapping sub-ranges in linear order', () => {
+    expect(intersectSortedRanges([], [{ startLine: 1, endLine: 5 }])).toEqual([]);
+    expect(intersectSortedRanges([{ startLine: 1, endLine: 5 }], [])).toEqual([]);
+    expect(
+      intersectSortedRanges(
+        [
+          { startLine: 1, endLine: 10 },
+          { startLine: 15, endLine: 20 },
+        ],
+        [
+          { startLine: 3, endLine: 5 },
+          { startLine: 8, endLine: 12 },
+          { startLine: 18, endLine: 18 },
+          { startLine: 25, endLine: 30 },
+        ]
+      )
+    ).toEqual([
+      { startLine: 3, endLine: 5 },
+      { startLine: 8, endLine: 10 },
+      { startLine: 18, endLine: 18 },
     ]);
   });
 

@@ -107,6 +107,51 @@ describe('E2E: TreeView grouping, batch toggles, and settings', () => {
     expect(reviewed()).toEqual(['README.md', 'packages/app/model/a.go']);
   });
 
+  test('sidebar: partially reviewed files expose distinct contextValue and mark reviewed/not reviewed actions', async () => {
+    const { subWorkspace, headSha } = createTrackedTempRepo();
+    const graphql: any[] = [];
+    const { vscodeMock, state, editor, workspaceStore } = await openPrFile(subWorkspace, headSha, { graphql });
+    await vscodeMock.commands.executeCommand('prReview.selectPr');
+    const tree = state.treeProviders.get('prReview.reviewTree');
+    const prFile = 'packages/app/src/index.ts';
+
+    const nodeFor = async (filePath: string) => {
+      const groups = await tree.getChildren();
+      for (const group of groups) {
+        const match = (await filesIn(tree, group)).find((f: any) => f.summary.filePath === filePath);
+        if (match) return match;
+      }
+      return undefined;
+    };
+
+    expect((await nodeFor(prFile)).contextValue).toBe('reviewFileUnreviewed');
+
+    // Review only lines 3-4 of the changed lines (3-5) so the file becomes partially reviewed.
+    editor.selection = new vscodeMock.Selection(2, 0, 3, 1);
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    const partialNode = await nodeFor(prFile);
+    expect(partialNode.contextValue).toBe('reviewFilePartial');
+
+    // Mark File as Not Reviewed clears the partial marks without sending an unmark mutation to GitHub.
+    await vscodeMock.commands.executeCommand('prReview.markFileUnreviewed', partialNode);
+    expect((await nodeFor(prFile)).contextValue).toBe('reviewFileUnreviewed');
+    expect(workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile[prFile]).toBeUndefined();
+    expect(graphql).toHaveLength(0);
+
+    // Move back to partial, then Mark File as Reviewed completes it and marks Viewed on GitHub.
+    await vscodeMock.commands.executeCommand('prReview.markReviewed');
+    const partialAgain = await nodeFor(prFile);
+    expect(partialAgain.contextValue).toBe('reviewFilePartial');
+
+    await vscodeMock.commands.executeCommand('prReview.markFileReviewed', partialAgain);
+    expect((await nodeFor(prFile)).contextValue).toBe('reviewFileReviewed');
+    expect(workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile[prFile]).toEqual([
+      { startLine: 3, endLine: 5 },
+    ]);
+    expect(graphql).toHaveLength(1);
+    expect(viewedPaths(graphql[0])).toEqual([prFile]);
+  });
+
   test('sidebar title button opens the loaded PR in the system browser', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const { vscodeMock, state } = await openPrFile(subWorkspace, headSha);
