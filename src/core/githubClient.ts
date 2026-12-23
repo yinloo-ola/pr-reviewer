@@ -10,6 +10,7 @@ import type {
   PrReviewThread,
   PrSummary,
   ReviewEvent,
+  ViewedFilesSnapshot,
 } from './types';
 
 const GITHUB_API_ORIGIN = 'https://api.github.com';
@@ -18,6 +19,8 @@ const GITHUB_COMPARE_MAX_LISTED_FILES = 300;
 export const GITHUB_PR_MAX_LISTED_FILES = 3000;
 // One request per batch instead of per file, kept small enough for GraphQL limits.
 const FILES_PER_VIEWED_MUTATION = 50;
+const VIEWED_FILES_PER_PAGE = 100;
+const VIEWED_FILES_MAX_PAGES = GITHUB_PR_MAX_LISTED_FILES / VIEWED_FILES_PER_PAGE;
 const PAGES_FETCHED_IN_PARALLEL = 4;
 const PRS_PER_PAGE = 100;
 // Looking for a fork PR pages through every open PR: past 1,000 it costs too much of the rate limit per branch.
@@ -109,6 +112,33 @@ interface GraphQlPullCommentsData {
     } | null;
   } | null;
 }
+
+interface GraphQlPullFileNode {
+  path?: string | null;
+  viewerViewedState?: string | null;
+}
+
+interface GraphQlPullViewedFilesData {
+  repository?: {
+    pullRequest?: {
+      headRefOid?: string | null;
+      files?: GraphQlConnection<GraphQlPullFileNode> | null;
+    } | null;
+  } | null;
+}
+
+const PR_VIEWED_FILES_QUERY = `
+query($owner: String!, $repo: String!, $number: Int!, $after: String) {
+  repository(owner: $owner, name: $repo) {
+    pullRequest(number: $number) {
+      headRefOid
+      files(first: ${VIEWED_FILES_PER_PAGE}, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { path viewerViewedState }
+      }
+    }
+  }
+}`.trim();
 
 const PR_COMMENTS_INITIAL_QUERY = `
 query($owner: String!, $repo: String!, $number: Int!) {
@@ -651,6 +681,48 @@ export class GitHubClient {
     for (const batch of chunk(filePaths, FILES_PER_VIEWED_MUTATION)) {
       await this.runGraphQl(buildViewedMutation(mutationName, pr.nodeId, batch));
     }
+  }
+
+  async fetchViewedFilePaths(owner: string, repo: string, pullNumber: number): Promise<ViewedFilesSnapshot> {
+    const viewedPaths = new Set<string>();
+    const dismissedPaths = new Set<string>();
+    let headSha: string | undefined;
+    let cursor: string | undefined;
+
+    for (let page = 0; page < VIEWED_FILES_MAX_PAGES; page++) {
+      const data = await this.runGraphQl<GraphQlPullViewedFilesData>({
+        query: PR_VIEWED_FILES_QUERY,
+        variables: { owner, repo, number: pullNumber, ...(cursor ? { after: cursor } : {}) },
+      });
+      const prData = data.repository?.pullRequest;
+      const filesConnection = prData?.files;
+      if (!prData || !filesConnection) {
+        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
+      }
+      const pageHeadSha = prData.headRefOid ?? undefined;
+      if (headSha === undefined) headSha = pageHeadSha;
+      else if (pageHeadSha !== headSha) {
+        return { headSha, viewedPaths, dismissedPaths, complete: false };
+      }
+
+      for (const node of presentNodes(filesConnection)) {
+        if (!node.path) continue;
+        const normalized = toPosixPath(node.path);
+        if (node.viewerViewedState === 'VIEWED') viewedPaths.add(normalized);
+        else if (node.viewerViewedState === 'DISMISSED') dismissedPaths.add(normalized);
+      }
+
+      const pageInfo = filesConnection.pageInfo;
+      if (!pageInfo?.hasNextPage) {
+        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: true };
+      }
+      if (!pageInfo.endCursor) {
+        return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
+      }
+      cursor = pageInfo.endCursor;
+    }
+
+    return { ...(headSha ? { headSha } : {}), viewedPaths, dismissedPaths, complete: false };
   }
 
   async fetchPrComments(owner: string, repo: string, pullNumber: number): Promise<PrCommentsSnapshot> {

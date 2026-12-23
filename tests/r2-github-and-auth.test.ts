@@ -583,4 +583,103 @@ describe('R2: git remote/root, diff parsing, PR matching, and token resolution',
     );
     expect(await readFileAtGitRef('/repo', ['missing'], 'src/a.ts', runner)).toBeUndefined();
   });
+
+  test('R3: fetchViewedFilePaths paginates, separates VIEWED and DISMISSED, checks headRefOid consistency, and guards incomplete responses', async () => {
+    const page = (
+      headRefOid: string | undefined,
+      nodes: Array<{ path: string; viewerViewedState: string }>,
+      hasNextPage: boolean,
+      endCursor: string | null
+    ) => ({
+      data: {
+        repository: {
+          pullRequest: {
+            headRefOid,
+            files: { pageInfo: { hasNextPage, endCursor }, nodes },
+          },
+        },
+      },
+    });
+
+    // Multi-page happy path
+    const client = makeClient(async (_url, init) => {
+      const body = JSON.parse(init.body);
+      if (!body.variables.after) {
+        return new Response(
+          JSON.stringify(
+            page(
+              'sha-1',
+              [
+                { path: '/src\\a.ts', viewerViewedState: 'VIEWED' },
+                { path: 'src/b.ts', viewerViewedState: 'UNVIEWED' },
+              ],
+              true,
+              'cursor-1'
+            )
+          ),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify(page('sha-1', [{ path: 'src/c.ts', viewerViewedState: 'DISMISSED' }], false, null)),
+        { status: 200 }
+      );
+    });
+
+    const ok = await client.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(ok.headSha).toBe('sha-1');
+    expect([...ok.viewedPaths]).toEqual(['src/a.ts']);
+    expect([...ok.dismissedPaths]).toEqual(['src/c.ts']);
+    expect(ok.complete).toBe(true);
+
+    // hasNextPage: true with null endCursor => incomplete
+    const missingCursorClient = makeClient(
+      async () =>
+        new Response(
+          JSON.stringify(page('sha-1', [{ path: 'src/a.ts', viewerViewedState: 'VIEWED' }], true, null)),
+          { status: 200 }
+        )
+    );
+    const missingCursor = await missingCursorClient.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(missingCursor.complete).toBe(false);
+    expect([...missingCursor.viewedPaths]).toEqual(['src/a.ts']);
+
+    // Null pullRequest => incomplete
+    const nullPrClient = makeClient(async () => new Response(JSON.stringify({ data: {} }), { status: 200 }));
+    const nullPr = await nullPrClient.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(nullPr.complete).toBe(false);
+    expect(nullPr.viewedPaths.size).toBe(0);
+
+    // headRefOid changed mid-pagination => incomplete
+    let call = 0;
+    const headChangedClient = makeClient(async () => {
+      call++;
+      return new Response(
+        JSON.stringify(
+          call === 1
+            ? page('sha-1', [{ path: 'src/a.ts', viewerViewedState: 'VIEWED' }], true, 'c1')
+            : page('sha-2', [{ path: 'src/b.ts', viewerViewedState: 'VIEWED' }], false, null)
+        ),
+        { status: 200 }
+      );
+    });
+    const headChanged = await headChangedClient.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(headChanged.complete).toBe(false);
+
+    // Cap at 30 pages (3,000 files)
+    let pageCalls = 0;
+    const cappedClient = makeClient(async () => {
+      pageCalls++;
+      return new Response(
+        JSON.stringify(
+          page('sha-1', [{ path: `src/f${pageCalls}.ts`, viewerViewedState: 'VIEWED' }], true, `c${pageCalls}`)
+        ),
+        { status: 200 }
+      );
+    });
+    const capped = await cappedClient.fetchViewedFilePaths('acme', 'repo', 42);
+    expect(pageCalls).toBe(30);
+    expect(capped.complete).toBe(false);
+    expect(capped.viewedPaths.size).toBe(30);
+  });
 });
