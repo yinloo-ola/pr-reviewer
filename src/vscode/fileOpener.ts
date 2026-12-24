@@ -23,7 +23,12 @@ export class FileOpener implements vscode.Disposable {
     private readonly session: ReviewSession,
     private readonly progress: ReviewProgress,
     private readonly decorations: DecorationManager,
-    private readonly onPlainEditorOpened?: (filePath: string) => void
+    private readonly hooks: {
+      beforeOpen?: () => Promise<void>;
+      beginEditorSwitch?: () => () => void;
+      onPlainEditorPreparing?: (filePath: string) => boolean;
+      onPlainEditorFailed?: (filePath: string, wasNewlyAdded: boolean) => void;
+    } = {}
   ) {
     const base = registerContentProvider(PR_BASE_SCHEME, new PrBaseContentProvider(session.github, () => session.repo.root));
     this.baseContentRegistration = base?.registration;
@@ -52,6 +57,7 @@ export class FileOpener implements vscode.Disposable {
   }
 
   async openUnreviewed(filePath: string, focusRange?: LineRange): Promise<void> {
+    await this.hooks.beforeOpen?.();
     const diffPr = this.prForDiffView();
     if (this.session.pr?.files.get(filePath)?.classification === 'removed') {
       return this.showDeletedFile(filePath, diffPr);
@@ -92,6 +98,7 @@ export class FileOpener implements vscode.Disposable {
       await openExternalIfHttps(target.url);
       return;
     }
+    await this.hooks.beforeOpen?.();
     const diffPr = this.prForDiffView();
     if (this.session.pr?.files.get(target.filePath)?.classification === 'removed') {
       if (isHttpsUrl(target.url)) await openExternalIfHttps(target.url);
@@ -119,20 +126,34 @@ export class FileOpener implements vscode.Disposable {
       afterShow: (editor: vscode.TextEditor | undefined, jumpRange: vscode.Range | undefined) => void;
     }
   ): Promise<boolean> {
-    const baseUri = diffPr ? buildPrBaseUri(diffPr, filePath, { status: diffPr.files.get(filePath)?.status }) : undefined;
-    if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
-    const document = await this.openOrWarn(filePath);
-    if (!document) return false;
-    await this.session.drift.sync(document);
-    const { prRange, afterShow } = prepare(document);
-    const jumpRange = this.editorRangeOf(filePath, prRange);
-    const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
-    const editor = openedInDiff ? undefined : await vscode.window.showTextDocument(document);
-    if (!openedInDiff && editor) this.onPlainEditorOpened?.(filePath);
-    // Not forced: if the host already drew the newly shown editor, skip a second draw.
-    this.decorations.refreshAllVisible(false);
-    afterShow(editor, jumpRange);
-    return true;
+    const endSwitch = this.hooks.beginEditorSwitch?.() ?? (() => undefined);
+    try {
+      const baseUri = diffPr ? buildPrBaseUri(diffPr, filePath, { status: diffPr.files.get(filePath)?.status }) : undefined;
+      if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
+      const document = await this.openOrWarn(filePath);
+      if (!document) return false;
+      await this.session.drift.sync(document);
+      const { prRange, afterShow } = prepare(document);
+      const jumpRange = this.editorRangeOf(filePath, prRange);
+      const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
+      let editor: vscode.TextEditor | undefined;
+      if (!openedInDiff) {
+        const wasNewlyAdded = this.hooks.onPlainEditorPreparing?.(filePath) ?? false;
+        try {
+          editor = await vscode.window.showTextDocument(document);
+        } catch (error) {
+          this.hooks.onPlainEditorFailed?.(filePath, wasNewlyAdded);
+          throw error;
+        }
+        if (!editor) this.hooks.onPlainEditorFailed?.(filePath, wasNewlyAdded);
+      }
+      // Not forced: if the host already drew the newly shown editor, skip a second draw.
+      this.decorations.refreshAllVisible(false);
+      afterShow(editor, jumpRange);
+      return true;
+    } finally {
+      endSwitch();
+    }
   }
 
   async toggleDiffView(): Promise<void> {

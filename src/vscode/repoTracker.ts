@@ -62,13 +62,15 @@ async function lookupWithFreshBranch(repoRoot: string): Promise<RepoLookup> {
 async function lookupRepo(dir: string, knownRoot: string | undefined): Promise<RepoLookup | undefined> {
   try {
     if (knownRoot) return await lookupWithFreshBranch(knownRoot);
+    const preReadStamp = headStampOf(dir);
     const repoContext = await getRepoContext(dir).catch(() => undefined);
     if (repoContext) {
+      const stamp = preReadStamp ?? headStampOf(repoContext.repoRoot);
       return {
         repoRoot: repoContext.repoRoot,
         branch: repoContext.branch,
         repoContext,
-        headStamp: headStampOf(repoContext.repoRoot),
+        headStamp: stamp,
       };
     }
     return await lookupWithFreshBranch(await resolveRepoRoot(dir));
@@ -84,6 +86,8 @@ export class RepoTracker {
   private latestSwitchId = 0;
   // HEAD as it was when the active branch was last read from git.
   private headWhenBranchRead: string | undefined;
+  private lastFreshHeadStamp: { repoRoot: string; branch: string; stamp: string } | undefined;
+  private inFlightBranchSync: { root: string; promise: Promise<boolean> } | undefined;
   private readonly rootByDir = new Map<string, string>();
   private readonly inFlightLookupByDir = new Map<string, Promise<RepoLookup | undefined>>();
 
@@ -138,26 +142,45 @@ export class RepoTracker {
     }
   }
 
-  setActive(repoRoot: string, branch: string, repoCtx?: RepoContext): void {
-    this.headWhenBranchRead = undefined;
+  setActive(repoRoot: string, branch: string, repoCtx?: RepoContext, headStamp?: string): void {
+    const resolvedStamp =
+      headStamp ??
+      (this.lastFreshHeadStamp?.repoRoot === repoRoot && this.lastFreshHeadStamp.branch === branch
+        ? this.lastFreshHeadStamp.stamp
+        : undefined);
+    if (resolvedStamp) {
+      this.headWhenBranchRead = resolvedStamp;
+    } else if (repoRoot !== this.activeRoot || branch !== this.activeBranch) {
+      this.headWhenBranchRead = undefined;
+    }
     this.updateActive(repoRoot, branch, repoCtx);
   }
 
   clearCache(): void {
     this.rootByDir.clear();
     this.cachedGithubContext = undefined;
+    this.lastFreshHeadStamp = undefined;
   }
 
-  // Runs before every command and tree load, so git runs only when HEAD changed since the last read.
-  async syncCheckedOutBranch(): Promise<void> {
+  // Runs before every command, resume, and tree load, so git runs only when HEAD changed since the last read.
+  async syncCheckedOutBranch(): Promise<boolean> {
     const root = this.activeRoot;
-    if (!root) return;
+    if (!root) return false;
     const head = headStampOf(root);
-    if (head && head === this.headWhenBranchRead) return;
-    const branch = await getLocalBranch(root).catch(() => undefined);
-    if (!branch || this.activeRoot !== root) return;
-    this.headWhenBranchRead = head;
-    if (this.updateActive(root, branch)) this.onRepoOrBranchChanged();
+    if (head && head === this.headWhenBranchRead) return false;
+    if (this.inFlightBranchSync?.root === root) return this.inFlightBranchSync.promise;
+    const promise = (async () => {
+      const branch = await getLocalBranch(root).catch(() => undefined);
+      if (!branch || this.activeRoot !== root) return false;
+      this.headWhenBranchRead = head;
+      const changed = this.updateActive(root, branch);
+      if (changed) this.onRepoOrBranchChanged();
+      return changed;
+    })().finally(() => {
+      if (this.inFlightBranchSync?.promise === promise) this.inFlightBranchSync = undefined;
+    });
+    this.inFlightBranchSync = { root, promise };
+    return promise;
   }
 
   private updateActive(repoRoot: string, branch: string, repoCtx?: RepoContext): boolean {
@@ -178,8 +201,14 @@ export class RepoTracker {
       const headSha = await getHeadSha(root).catch(() => cached.headSha);
       return { ...cached, headSha };
     }
+    const preReadStamp = headStampOf(root);
     const repoContext = await getRepoContext(root).catch(() => undefined);
-    if (repoContext && this.activeRoot === root) this.cachedGithubContext = repoContext;
+    if (repoContext && this.activeRoot === root) {
+      this.cachedGithubContext = repoContext;
+      if (preReadStamp) {
+        this.lastFreshHeadStamp = { repoRoot: repoContext.repoRoot, branch: repoContext.branch, stamp: preReadStamp };
+      }
+    }
     return repoContext;
   }
 

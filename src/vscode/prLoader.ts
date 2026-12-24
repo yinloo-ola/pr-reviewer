@@ -42,6 +42,7 @@ export class PrLoader {
   private runningCommentsLoad: { key: string; promise: Promise<void> } | undefined;
   private commentsLoadSeq = 0;
   private viewedLoadSeq = 0;
+  private onManualRefresh: (() => void) | undefined;
   private readonly announcedDrafts = new Set<string>();
   private readonly announcedTruncation = new Set<string>();
 
@@ -50,10 +51,20 @@ export class PrLoader {
     private readonly ui: ReviewUi
   ) {
     this.session.setOnPrCleared(() => this.invalidateViewedLoad());
+    this.session.onPrInvalidated(() => this.invalidateCommentsLoad());
+  }
+
+  setOnManualRefresh(listener: () => void): void {
+    this.onManualRefresh = listener;
   }
 
   invalidateViewedLoad(): void {
     this.viewedLoadSeq++;
+  }
+
+  invalidateCommentsLoad(): void {
+    this.commentsLoadSeq++;
+    this.runningCommentsLoad = undefined;
   }
 
   async ensureDetected(options: { allowInteractiveAuth: boolean }): Promise<void> {
@@ -109,6 +120,7 @@ export class PrLoader {
 
   async refresh(): Promise<void> {
     if (!this.session.pr) return this.lookUpAgain();
+    this.onManualRefresh?.();
     try {
       await this.reload({ syncViewedClear: true });
     } catch (error) {

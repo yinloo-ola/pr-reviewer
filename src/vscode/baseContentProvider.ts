@@ -69,21 +69,25 @@ function readFromLocalGit(repoRoot: string, mergeBase: string | undefined, reque
 }
 
 const MAX_CACHED_BASE_FILES = 50;
+const MAX_CACHED_BASE_BYTES = 5 * 1024 * 1024;
+const MAX_SINGLE_BASE_FILE_BYTES = 1 * 1024 * 1024;
 const MAX_CACHED_MERGE_BASES = 30;
 
 function setLru<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
   map.delete(key);
   map.set(key, value);
-  if (map.size > maxEntries) {
+  while (map.size > maxEntries) {
     const oldestKey = map.keys().next().value;
-    if (oldestKey !== undefined) map.delete(oldestKey);
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
   }
 }
 
 // The base side is the merge-base of the PR's base and head (what GitHub diffs against), so commits that landed on
 // the base branch after the PR branched never show up as reverse changes. Local git first, then GitHub.
 export class PrBaseContentProvider implements vscode.TextDocumentContentProvider {
-  private readonly cache = new Map<string, string>();
+  private readonly cache = new Map<string, { content: string; bytes: number }>();
+  private cachedBytes = 0;
   private readonly inFlight = new Map<string, Promise<string>>();
   private readonly resolvedMergeBase = new Map<string, string>();
   private readonly inFlightMergeBase = new Map<string, Promise<string | undefined>>();
@@ -102,8 +106,8 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
     const cacheKey = cacheKeyOf(request);
     const cached = this.cache.get(cacheKey);
     if (cached !== undefined) {
-      setLru(this.cache, cacheKey, cached, MAX_CACHED_BASE_FILES);
-      return cached;
+      this.touchCachedBase(cacheKey, cached);
+      return cached.content;
     }
 
     let pending = this.inFlight.get(cacheKey);
@@ -117,16 +121,41 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
   clear(): void {
     this.generation++;
     this.cache.clear();
+    this.cachedBytes = 0;
     this.inFlight.clear();
     this.resolvedMergeBase.clear();
     this.inFlightMergeBase.clear();
+  }
+
+  private touchCachedBase(cacheKey: string, entry: { content: string; bytes: number }): void {
+    this.cache.delete(cacheKey);
+    this.cache.set(cacheKey, entry);
+  }
+
+  private setCachedBase(cacheKey: string, content: string): void {
+    const bytes = Buffer.byteLength(content, 'utf8');
+    if (bytes > MAX_SINGLE_BASE_FILE_BYTES) return;
+    const existing = this.cache.get(cacheKey);
+    if (existing) {
+      this.cachedBytes -= existing.bytes;
+      this.cache.delete(cacheKey);
+    }
+    this.cache.set(cacheKey, { content, bytes });
+    this.cachedBytes += bytes;
+    while (this.cache.size > MAX_CACHED_BASE_FILES || this.cachedBytes > MAX_CACHED_BASE_BYTES) {
+      const oldestKey = this.cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.cache.get(oldestKey);
+      this.cache.delete(oldestKey);
+      if (oldest) this.cachedBytes -= oldest.bytes;
+    }
   }
 
   private async loadAndCache(cacheKey: string, request: BaseFileRequest): Promise<string> {
     const generation = this.generation;
     const content = await this.readBaseSide(request);
     if (content === undefined) return '';
-    if (generation === this.generation) setLru(this.cache, cacheKey, content, MAX_CACHED_BASE_FILES);
+    if (generation === this.generation) this.setCachedBase(cacheKey, content);
     return content;
   }
 

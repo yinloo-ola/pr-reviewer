@@ -50,6 +50,9 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private treeVisible: boolean;
   private active: boolean;
   private clearedTree = false;
+  private inFlightFileOpens = 0;
+  private activitySeq = 0;
+  private pendingResumePromise: Promise<void> | undefined;
 
   constructor(context: vscode.ExtensionContext) {
     this.session = new ReviewSession(context, (filePath) => this.redrawMovedLines(filePath));
@@ -68,10 +71,22 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       },
       () => this.session.getPrComments()
     );
-    this.opener = new FileOpener(this.session, this.progress, this.decorations, (filePath) => {
-      this.plainReviewFiles.add(filePath);
-      this.syncActivityState();
+    this.opener = new FileOpener(this.session, this.progress, this.decorations, {
+      beforeOpen: () => this.ensureBranchSyncedBeforeOpen(),
+      beginEditorSwitch: () => this.beginEditorSwitch(),
+      onPlainEditorPreparing: (filePath) => {
+        const wasPresent = this.plainReviewFiles.has(filePath);
+        this.plainReviewFiles.add(filePath);
+        this.syncActivityState();
+        return !wasPresent;
+      },
+      onPlainEditorFailed: (filePath, wasNewlyAdded) => {
+        if (wasNewlyAdded) this.plainReviewFiles.delete(filePath);
+        this.syncActivityState();
+      },
     });
+    this.session.onPrInvalidated(() => this.opener.clearBaseCache());
+    this.loader.setOnManualRefresh(() => this.opener.clearBaseCache());
     this.treeView = vscode.window.createTreeView('prReview.reviewTree', {
       treeDataProvider: this.treeProvider,
       showCollapseAll: true,
@@ -169,6 +184,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   }
 
   dispose(): void {
+    this.activitySeq++;
+    this.opener.clearBaseCache();
+    this.session.clearPrComments();
+    this.session.repo.clearCache();
     for (const disposable of this.disposables) disposable.dispose();
   }
 
@@ -235,45 +254,83 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     return false;
   }
 
+  private beginEditorSwitch(): () => void {
+    this.inFlightFileOpens++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.inFlightFileOpens = Math.max(0, this.inFlightFileOpens - 1);
+      this.syncActivityState();
+    };
+  }
+
+  private async ensureBranchSyncedBeforeOpen(): Promise<void> {
+    if (this.pendingResumePromise) {
+      await this.pendingResumePromise;
+      return;
+    }
+    await this.session.repo.syncCheckedOutBranch();
+  }
+
   private syncActivityState(): void {
     const nextActive = this.computeIsActive();
     if (nextActive === this.active) return;
-    if (nextActive) this.resume();
-    else this.suspend();
+    if (nextActive) {
+      this.resume();
+      return;
+    }
+    // Suppress transient suspend during openFileView transitions without forcing resume when inactive.
+    if (this.inFlightFileOpens > 0) return;
+    this.suspend();
   }
 
   private suspend(): void {
+    this.activitySeq++;
+    this.pendingResumePromise = undefined;
     this.active = false;
     this.plainReviewFiles.clear();
     this.session.drift.clear();
-    this.opener.clearBaseCache();
     this.comments.host.suspend();
     this.decorations.clearAllVisible();
     if (this.treeProvider.hasLoaded) this.clearedTree = true;
     this.treeProvider.clearCache();
     this.session.store.clearCache();
-    this.session.clearPrComments();
-    this.session.repo.clearCache();
   }
 
   private resume(): void {
     this.active = true;
+    const seq = ++this.activitySeq;
+    const promise = this.finishResume(seq).finally(() => {
+      if (this.pendingResumePromise === promise) this.pendingResumePromise = undefined;
+    });
+    this.pendingResumePromise = promise;
+  }
+
+  private async finishResume(seq: number): Promise<void> {
+    await this.session.repo.syncCheckedOutBranch();
+    if (seq !== this.activitySeq || !this.active) return;
     this.restoreAmberForVisibleDiffTabs();
     this.comments.host.resume();
     this.loader.ensureCommentsLoaded();
-    void this.session.switchToActiveEditorRepo().then(() => {
-      if (this.active) this.refreshEditors();
-    });
+    if (this.treeVisible && this.clearedTree) {
+      this.clearedTree = false;
+      this.treeProvider.refresh();
+    }
+    await this.session.switchToActiveEditorRepo();
+    if (seq === this.activitySeq && this.active) this.refreshEditors();
   }
 
   private restoreAmberForVisibleDiffTabs(): void {
+    const pr = this.session.pr;
+    if (!pr) return;
     const activeTabInputs = getActiveTabInputsIfSupported();
     if (!activeTabInputs) return;
     for (const input of activeTabInputs) {
       const modified = modifiedUriOfDiffTab(input);
       if (!modified || !isFileScheme(modified)) continue;
       const filePath = this.session.fileKeyOf(modified);
-      if (filePath && this.progress.unreviewedRanges(filePath).length > 0) {
+      if (filePath && pr.files.has(filePath) && this.progress.unreviewedRanges(filePath).length > 0) {
         this.decorations.enableAmberForFile(filePath);
       }
     }
@@ -283,10 +340,12 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (this.tracksTreeVisibility) {
       this.disposables.push(
         this.treeView.onDidChangeVisibility((event) => {
+          const wasActive = this.active;
           this.treeVisible = event.visible;
           this.syncActivityState();
-          // Also refresh if the tree was cleared earlier while a diff tab kept the extension active.
-          if (this.treeVisible && this.clearedTree) {
+          // If already active (e.g. a diff tab kept the extension active), refresh immediately;
+          // otherwise finishResume refreshes after syncCheckedOutBranch() settles.
+          if (wasActive && this.treeVisible && this.clearedTree) {
             this.clearedTree = false;
             this.treeProvider.refresh();
           }

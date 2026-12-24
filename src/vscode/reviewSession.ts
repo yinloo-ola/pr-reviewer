@@ -41,6 +41,7 @@ export class ReviewSession {
   private editSeq = 0;
   private readonly lastEditedSeqByKey = new Map<string, Map<string, number>>();
   private onPrCleared: (() => void) | undefined;
+  private readonly prInvalidatedListeners: Array<() => void> = [];
   private _pr: PrContext | undefined;
   private _lookedUpBranchKey: string | undefined;
 
@@ -83,6 +84,10 @@ export class ReviewSession {
 
   setOnPrCleared(listener: () => void): void {
     this.onPrCleared = listener;
+  }
+
+  onPrInvalidated(listener: () => void): void {
+    this.prInvalidatedListeners.push(listener);
   }
 
   activateCachedPr(branchKey: string, pr: PrContext): void {
@@ -134,13 +139,15 @@ export class ReviewSession {
     this.lastKnownViewedPaths.clear();
     this.lastEditedSeqByKey.clear();
     this.onPrCleared?.();
+    for (const listener of this.prInvalidatedListeners) listener();
   }
 
   private dropIfDifferentPr(pr: PrContext): void {
     const nextKey = prReviewKey(pr);
     const activeKey = this._pr ? prReviewKey(this._pr) : undefined;
-    if (this.prCommentsKey && this.prCommentsKey !== nextKey) this.clearPrComments();
-    if (activeKey && activeKey !== nextKey) this.clearActivePrData();
+    const headChanged = Boolean(this._pr && this._pr.headSha !== pr.headSha);
+    if (this.prCommentsKey && (this.prCommentsKey !== nextKey || headChanged)) this.clearPrComments();
+    if (activeKey && (activeKey !== nextKey || headChanged)) this.clearActivePrData();
   }
 
   getLastKnownViewedPaths(reviewKey: string): ReadonlySet<string> | undefined {
