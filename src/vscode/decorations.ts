@@ -13,16 +13,18 @@ interface EditorDecorationProvider {
 // One range per block, ending past column 0 so RSCode (column-0 ends are exclusive) keeps the last line.
 // An empty line has no column past 0, so trailing empty lines get one range each.
 export function oneRangePerBlock(document: vscode.TextDocument, ranges: readonly LineRange[]): vscode.Range[] {
+  if (ranges.length === 0) return [];
+  const lineCount = document.lineCount;
   const blocks: vscode.Range[] = [];
   for (const range of ranges) {
     const start = range.startLine - 1;
     let end = range.endLine - 1;
     const trailingEmpty: vscode.Range[] = [];
-    while (end > start && lineLengthOf(document, end) === 0) {
-      trailingEmpty.unshift(wholeLinesRange(document, end, end));
+    while (end > start && lineLengthOf(document, end, lineCount) === 0) {
+      trailingEmpty.unshift(wholeLinesRange(document, end, end, lineCount));
       end--;
     }
-    blocks.push(wholeLinesRange(document, start, end), ...trailingEmpty);
+    blocks.push(wholeLinesRange(document, start, end, lineCount), ...trailingEmpty);
   }
   return blocks;
 }
@@ -210,8 +212,9 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   private labelRangesAtEndOf(document: vscode.TextDocument, unreviewed: readonly LineRange[]): vscode.Range[] {
-    if (!this.showUnreviewedLabel) return [];
-    return unreviewed.map((range) => endOfLineRange(document, range.endLine - 1));
+    if (!this.showUnreviewedLabel || unreviewed.length === 0) return [];
+    const lineCount = document.lineCount;
+    return unreviewed.map((range) => endOfLineRange(document, range.endLine - 1, lineCount));
   }
 
   private clearUnreviewed(editor: vscode.TextEditor, cache: EditorDrawState): void {

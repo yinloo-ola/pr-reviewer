@@ -18,14 +18,22 @@ export function zeroWidthRangeAt(zeroBasedLine: number): vscode.Range {
   return new vscode.Range(zeroBasedLine, 0, zeroBasedLine, 0);
 }
 
-export function lineLengthOf(document: vscode.TextDocument, lineIndex: number): number {
-  return typeof document.lineAt === 'function' && lineIndex >= 0 && lineIndex < document.lineCount
+export function lineLengthOf(
+  document: vscode.TextDocument,
+  lineIndex: number,
+  lineCount = document.lineCount
+): number {
+  return typeof document.lineAt === 'function' && lineIndex >= 0 && lineIndex < lineCount
     ? document.lineAt(lineIndex).text.length
     : 0;
 }
 
-export function endOfLineRange(document: vscode.TextDocument, lineIndex: number): vscode.Range {
-  const end = lineLengthOf(document, lineIndex);
+export function endOfLineRange(
+  document: vscode.TextDocument,
+  lineIndex: number,
+  lineCount = document.lineCount
+): vscode.Range {
+  const end = lineLengthOf(document, lineIndex, lineCount);
   return new vscode.Range(lineIndex, end, lineIndex, end);
 }
 
@@ -33,9 +41,15 @@ export function endOfLineRange(document: vscode.TextDocument, lineIndex: number)
 export function wholeLinesRange(
   document: vscode.TextDocument,
   startLineIndex: number,
-  endLineIndex: number
+  endLineIndex: number,
+  lineCount = document.lineCount
 ): vscode.Range {
-  return new vscode.Range(startLineIndex, 0, endLineIndex, Math.max(1, lineLengthOf(document, endLineIndex)));
+  return new vscode.Range(
+    startLineIndex,
+    0,
+    endLineIndex,
+    Math.max(1, lineLengthOf(document, endLineIndex, lineCount))
+  );
 }
 
 export function getAllOpenEditors(): vscode.TextEditor[] {

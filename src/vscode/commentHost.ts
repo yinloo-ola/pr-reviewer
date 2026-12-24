@@ -39,13 +39,17 @@ interface CommentsOnOneLine {
   comments: PendingComment[];
 }
 
+type PendingCommentTuple = readonly [id: string, body: string, isPosted: boolean];
+type GitHubCommentTuple = readonly [id: string, body: string, author: string, isMine: boolean, createdAt: string];
+type ShownCommentTuple = PendingCommentTuple | GitHubCommentTuple;
+
 interface TrackedThread {
   thread: vscode.CommentThread;
   reviewKey: string;
   filePath: string;
   prLine: number;
-  // What the thread shows: re-assigning comments makes VS Code redraw the thread, so it is skipped when unchanged.
-  shownComments: string;
+  // Copied scalar tuples: re-assigning comments makes VS Code redraw the thread, so skip when unchanged.
+  shownComments: readonly ShownCommentTuple[];
 }
 
 interface DesiredThread {
@@ -53,17 +57,35 @@ interface DesiredThread {
   reviewKey: string;
   filePath: string;
   prLine: number;
-  shownComments: string;
+  shownComments: readonly ShownCommentTuple[];
   canReply: boolean;
   buildComments: () => vscode.Comment[];
 }
 
-function shownCommentsOf(comments: readonly PendingComment[]): string {
-  return JSON.stringify(comments.map((comment) => [comment.id, comment.body, Boolean(comment.url)]));
+function shownCommentsOf(comments: readonly PendingComment[]): readonly PendingCommentTuple[] {
+  return comments.map((comment) => [comment.id, comment.body, Boolean(comment.url)] as const);
 }
 
-function shownThreadCommentsOf(comments: readonly PrCommentEntry[]): string {
-  return JSON.stringify(comments.map((comment) => [comment.id, comment.body, comment.author, comment.isMine, comment.createdAt]));
+function shownThreadCommentsOf(comments: readonly PrCommentEntry[]): readonly GitHubCommentTuple[] {
+  return comments.map(
+    (comment) => [comment.id, comment.body, comment.author, comment.isMine, comment.createdAt] as const
+  );
+}
+
+function shownTuplesEqual(
+  first: readonly ShownCommentTuple[],
+  second: readonly ShownCommentTuple[]
+): boolean {
+  if (first.length !== second.length) return false;
+  for (let i = 0; i < first.length; i++) {
+    const a = first[i]!;
+    const b = second[i]!;
+    if (a.length !== b.length) return false;
+    for (let j = 0; j < a.length; j++) {
+      if (a[j] !== b[j]) return false;
+    }
+  }
+  return true;
 }
 
 function threadKeyOf(reviewKey: string, comment: PendingComment): string {
@@ -290,15 +312,16 @@ export class CommentHost implements vscode.Disposable {
     const repoFileKey = this.callbacks.resolveFileKey(document);
     if (!repoFileKey) return [];
     const pr = this.callbacks.getActivePr();
+    const lineCount = document.lineCount;
     if (!pr) {
-      return [wholeLinesRange(document, 0, Math.max(0, document.lineCount - 1))];
+      return [wholeLinesRange(document, 0, Math.max(0, lineCount - 1), lineCount)];
     }
     const commentable = pr.files.get(repoFileKey)?.commentableLines;
     if (!commentable || commentable.size === 0) return [];
     // Coalesced into hunk ranges so gutter hit-testing stays O(hunks), ending past column 0 for RSCode.
     return this.callbacks.prToEditorLines
       .editorRangesOf(repoFileKey, rangesOfLines(commentable))
-      .map((range) => wholeLinesRange(document, range.startLine - 1, range.endLine - 1));
+      .map((range) => wholeLinesRange(document, range.startLine - 1, range.endLine - 1, lineCount));
   }
 
   private repositionFileThreads(reviewKey: string, filePath: string): void {
@@ -384,7 +407,7 @@ export class CommentHost implements vscode.Disposable {
     const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(spec.filePath, spec.prLine);
     const tracked = this.threadsByKey.get(threadKey);
     if (tracked && tracked.thread.uri.fsPath === uri.fsPath) {
-      if (tracked.shownComments !== spec.shownComments) {
+      if (!shownTuplesEqual(tracked.shownComments, spec.shownComments)) {
         tracked.thread.comments = spec.buildComments();
         tracked.shownComments = spec.shownComments;
       }
@@ -430,9 +453,10 @@ export class CommentHost implements vscode.Disposable {
 
     const fileComments = comments.filter((comment) => comment.filePath === fileKey);
     const fileThreads = ghThreads.filter((thread) => thread.filePath === fileKey);
+    const lineCount = fileComments.length > 0 || fileThreads.length > 0 ? editor.document.lineCount : 0;
     const badges = [
-      ...fileComments.map((comment) => this.fallbackBadge(editor.document, fileKey, comment)),
-      ...fileThreads.map((thread) => this.fallbackThreadBadge(editor.document, fileKey, thread)),
+      ...fileComments.map((comment) => this.fallbackBadge(editor.document, fileKey, comment, lineCount)),
+      ...fileThreads.map((thread) => this.fallbackThreadBadge(editor.document, fileKey, thread, lineCount)),
     ];
     editor.setDecorations(this.fallbackDecoration, badges);
     this.lastDrawnByEditorObject.set(editor, drawStateKey);
@@ -441,11 +465,12 @@ export class CommentHost implements vscode.Disposable {
   private fallbackBadge(
     document: vscode.TextDocument,
     fileKey: string,
-    comment: PendingComment
+    comment: PendingComment,
+    lineCount: number
   ): vscode.DecorationOptions {
     const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(fileKey, comment.line);
     return {
-      range: endOfLineRange(document, lineIndex),
+      range: endOfLineRange(document, lineIndex, lineCount),
       hoverMessage: fallbackHoverMessage(comment),
       renderOptions: {
         after: {
@@ -460,7 +485,8 @@ export class CommentHost implements vscode.Disposable {
   private fallbackThreadBadge(
     document: vscode.TextDocument,
     fileKey: string,
-    thread: PrReviewThread & { line: number }
+    thread: PrReviewThread & { line: number },
+    lineCount: number
   ): vscode.DecorationOptions {
     const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(fileKey, thread.line);
     const first = thread.comments[0]!;
@@ -468,7 +494,7 @@ export class CommentHost implements vscode.Disposable {
     const previewText = first.body.replace(/\s+/g, ' ').trim();
     const replySuffix = thread.comments.length > 1 ? ` (+${thread.comments.length - 1})` : '';
     return {
-      range: endOfLineRange(document, lineIndex),
+      range: endOfLineRange(document, lineIndex, lineCount),
       hoverMessage: fallbackThreadHoverMessage(thread),
       renderOptions: {
         after: {
