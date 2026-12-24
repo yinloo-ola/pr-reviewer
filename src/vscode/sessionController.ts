@@ -388,7 +388,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (typeof workspaceApi.onDidChangeTextDocument === 'function') {
       const listener = workspaceApi.onDidChangeTextDocument((event) => {
         if (!this.active || !isFileScheme(event.document.uri)) return;
-        this.session.drift.track(event.document);
+        this.session.drift.track(event.document, undefined, event.contentChanges);
       });
       this.disposables.push(listener);
     }

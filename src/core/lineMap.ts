@@ -269,3 +269,122 @@ export function mapRangeToPr(map: LineMap, range: LineRange): LineRange | undefi
   }
   return startLine ? { startLine, endLine } : undefined;
 }
+
+export interface LineContentChange {
+  readonly range: {
+    readonly start: { readonly line: number; readonly character: number };
+    readonly end: { readonly line: number; readonly character: number };
+  };
+  readonly text: string;
+}
+
+const MAX_CHANGES_PER_EVENT = 10;
+
+function countNewlines(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
+function comparePositions(
+  a: { readonly line: number; readonly character: number },
+  b: { readonly line: number; readonly character: number }
+): number {
+  return a.line - b.line || a.character - b.character;
+}
+
+function isValidPreChange(change: LineContentChange, curDocLineCount: number): boolean {
+  if (change.text.includes('\r')) return false;
+  const { start, end } = change.range;
+  if (start.line < 0 || end.line < start.line || end.line >= curDocLineCount) return false;
+  if (start.character < 0 || end.character < 0) return false;
+  if (start.line === end.line && start.character > end.character) return false;
+  return true;
+}
+
+/**
+ * Incrementally updates a 1-based LineMap from a single non-overlapping edit event.
+ * Untouched lines keep monotonic reciprocal pairs; touched lines are conservatively unpaired (0).
+ * Returns undefined when unsafe or ambiguous so callers fall back to full Myers diff.
+ */
+export function applyLineChangesToMap(
+  previous: LineMap,
+  changes: readonly LineContentChange[],
+  nextDocLineCount: number
+): LineMap | undefined {
+  const curDocLineCount = previous.toPr.length - 1;
+  if (curDocLineCount < 1 || nextDocLineCount < 1) return undefined;
+  if (changes.length === 0 || changes.length > MAX_CHANGES_PER_EVENT) return undefined;
+
+  for (const change of changes) {
+    if (!isValidPreChange(change, curDocLineCount)) return undefined;
+  }
+
+  // Validate non-overlap in pre-change coordinates after sorting descending by range.start.
+  const descending = [...changes].sort((a, b) => comparePositions(b.range.start, a.range.start));
+  for (let i = 0; i < descending.length - 1; i++) {
+    const later = descending[i]!;
+    const earlier = descending[i + 1]!;
+    if (comparePositions(earlier.range.end, later.range.start) > 0) return undefined;
+  }
+
+  // Compute net line delta and merge line spans ascending for a single linear copy pass.
+  let totalDelta = 0;
+  const spans: Array<{ startLine: number; endLine: number; delta: number }> = [];
+  for (let i = descending.length - 1; i >= 0; i--) {
+    const change = descending[i]!;
+    const removedBreaks = change.range.end.line - change.range.start.line;
+    const insertedBreaks = countNewlines(change.text);
+    const delta = insertedBreaks - removedBreaks;
+    totalDelta += delta;
+    const prev = spans.at(-1);
+    if (prev && change.range.start.line <= prev.endLine) {
+      prev.endLine = Math.max(prev.endLine, change.range.end.line);
+      prev.delta += delta;
+    } else {
+      spans.push({ startLine: change.range.start.line, endLine: change.range.end.line, delta });
+    }
+  }
+
+  if (curDocLineCount + totalDelta !== nextDocLineCount) return undefined;
+
+  const toDoc = new Int32Array(previous.toDoc.length);
+  const toPr = new Int32Array(nextDocLineCount + 1);
+  let oldLine = 1;
+  let newLine = 1;
+
+  for (const span of spans) {
+    const spanOldStart = span.startLine + 1;
+    const spanOldEnd = span.endLine + 1;
+    const newLen = spanOldEnd - spanOldStart + 1 + span.delta;
+    if (newLen < 0) return undefined;
+
+    while (oldLine < spanOldStart) {
+      const prLine = previous.toPr[oldLine]!;
+      if (prLine) {
+        toPr[newLine] = prLine;
+        toDoc[prLine] = newLine;
+      }
+      oldLine++;
+      newLine++;
+    }
+    // Touched lines stay 0 in both toPr and toDoc (no dangling reciprocal entries).
+    oldLine = spanOldEnd + 1;
+    newLine += newLen;
+  }
+
+  while (oldLine <= curDocLineCount) {
+    const prLine = previous.toPr[oldLine]!;
+    if (prLine) {
+      toPr[newLine] = prLine;
+      toDoc[prLine] = newLine;
+    }
+    oldLine++;
+    newLine++;
+  }
+
+  if (newLine !== nextDocLineCount + 1) return undefined;
+  return { toDoc, toPr };
+}

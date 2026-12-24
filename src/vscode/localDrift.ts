@@ -1,7 +1,9 @@
 import type * as vscode from 'vscode';
 import {
+  applyLineChangesToMap,
   buildLineMap,
   docLineOf,
+  type LineContentChange,
   type LineMap,
   type MappedLineRange,
   mapRangesForDisplay,
@@ -18,9 +20,15 @@ const FAILED_PR_TEXT_RETRY_MS = 30_000;
 
 interface MappedDocument {
   headSha: string;
-  text: string;
+  text: string | undefined;
   docVersion?: number;
   map: LineMap | undefined;
+}
+
+interface QueuedEditEvent {
+  changes: readonly LineContentChange[];
+  version: number;
+  lineCount: number;
 }
 
 type PrTextReads = Map<string, Promise<string | undefined>>;
@@ -36,6 +44,7 @@ function isMappableInPr(pr: PrContext, filePath: string): boolean {
 export class LocalDrift implements vscode.Disposable {
   private readonly mappedDocuments = new Map<string, MappedDocument>();
   private readonly typingPauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingEdits = new Map<string, QueuedEditEvent[] | 'fallback'>();
   private readonly inFlightSyncs = new Map<string, Promise<void>>();
   private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly failedReads = new Set<string>();
@@ -54,7 +63,11 @@ export class LocalDrift implements vscode.Disposable {
     }
   ) {}
 
-  track(doc: vscode.TextDocument, delayMs = TYPING_PAUSE_MS): void {
+  track(
+    doc: vscode.TextDocument,
+    delayMs = TYPING_PAUSE_MS,
+    contentChanges?: readonly LineContentChange[]
+  ): void {
     const pr = this.deps.getPr();
     if (!pr) return;
     if (doc.uri?.scheme && doc.uri.scheme !== 'file') return;
@@ -65,9 +78,40 @@ export class LocalDrift implements vscode.Disposable {
     if (typeof doc.version === 'number' && this.inFlightSyncs.has(this.inFlightSyncKey(filePath, pr.headSha, doc.version))) {
       return;
     }
+    this.queueEditEvent(filePath, pr.headSha, previous, doc, contentChanges);
     clearTimeout(this.typingPauseTimers.get(filePath));
     const timer = setTimeout(() => this.syncAfterTypingPause(filePath, doc), delayMs);
     this.typingPauseTimers.set(filePath, timer);
+  }
+
+  private queueEditEvent(
+    filePath: string,
+    headSha: string,
+    previous: MappedDocument | undefined,
+    doc: vscode.TextDocument,
+    contentChanges: readonly LineContentChange[] | undefined
+  ): void {
+    if (
+      !contentChanges ||
+      contentChanges.length === 0 ||
+      !previous?.map ||
+      previous.headSha !== headSha ||
+      previous.docVersion === undefined ||
+      typeof doc.version !== 'number' ||
+      typeof doc.lineCount !== 'number'
+    ) {
+      this.pendingEdits.set(filePath, 'fallback');
+      return;
+    }
+    const existing = this.pendingEdits.get(filePath);
+    if (existing === 'fallback') return;
+    const event: QueuedEditEvent = {
+      changes: contentChanges,
+      version: doc.version,
+      lineCount: doc.lineCount,
+    };
+    if (existing) existing.push(event);
+    else this.pendingEdits.set(filePath, [event]);
   }
 
   async sync(doc: vscode.TextDocument): Promise<void> {
@@ -101,6 +145,9 @@ export class LocalDrift implements vscode.Disposable {
     readText: () => string,
     docVersion: number | undefined
   ): Promise<void> {
+    clearTimeout(this.typingPauseTimers.get(filePath));
+    this.typingPauseTimers.delete(filePath);
+    this.pendingEdits.delete(filePath);
     const pr = this.deps.getPr();
     const previous = this.mappedDocuments.get(filePath);
     if (!pr || !isMappableInPr(pr, filePath)) {
@@ -111,7 +158,7 @@ export class LocalDrift implements vscode.Disposable {
       return;
     }
     const text = readText();
-    if (previous && previous.headSha === pr.headSha && previous.text === text) {
+    if (previous && previous.headSha === pr.headSha && previous.text !== undefined && previous.text === text) {
       if (docVersion !== undefined) previous.docVersion = docVersion;
       return;
     }
@@ -158,6 +205,7 @@ export class LocalDrift implements vscode.Disposable {
     this.generation++;
     for (const timer of this.typingPauseTimers.values()) clearTimeout(timer);
     this.typingPauseTimers.clear();
+    this.pendingEdits.clear();
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
     this.mappedDocuments.clear();
@@ -174,7 +222,37 @@ export class LocalDrift implements vscode.Disposable {
 
   private syncAfterTypingPause(filePath: string, doc: vscode.TextDocument): void {
     this.typingPauseTimers.delete(filePath);
+    const pending = this.pendingEdits.get(filePath);
+    this.pendingEdits.delete(filePath);
+    if (pending && pending !== 'fallback' && this.applyQueuedEdits(filePath, pending)) {
+      return;
+    }
     this.sync(doc).catch(keepPreviousMapOnFailure);
+  }
+
+  private applyQueuedEdits(filePath: string, events: readonly QueuedEditEvent[]): boolean {
+    const pr = this.deps.getPr();
+    const previous = this.mappedDocuments.get(filePath);
+    if (!pr || !previous?.map || previous.headSha !== pr.headSha || previous.docVersion === undefined) {
+      return false;
+    }
+    let map: LineMap | undefined = previous.map;
+    let expectedVersion = previous.docVersion;
+    for (const event of events) {
+      if (event.version !== expectedVersion + 1) return false;
+      map = applyLineChangesToMap(map, event.changes, event.lineCount);
+      if (!map) return false;
+      expectedVersion = event.version;
+    }
+    // Clear text to undefined so later sync/syncText calls never falsely match a stale pre-edit snapshot.
+    this.mappedDocuments.set(filePath, {
+      headSha: pr.headSha,
+      text: undefined,
+      docVersion: expectedVersion,
+      map,
+    });
+    this.deps.onChanged(filePath);
+    return true;
   }
 
   private async remap(
@@ -202,7 +280,7 @@ export class LocalDrift implements vscode.Disposable {
       this.dropMap(filePath, latest);
       return;
     }
-    if (latest && latest.headSha === pr.headSha && latest.text === text) {
+    if (latest && latest.headSha === pr.headSha && latest.text !== undefined && latest.text === text) {
       if (docVersion !== undefined && (latest.docVersion === undefined || docVersion > latest.docVersion)) {
         latest.docVersion = docVersion;
       }

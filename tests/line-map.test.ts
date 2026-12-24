@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  applyLineChangesToMap,
   buildLineMap,
   docLineOf,
   mapRangesForDisplay,
@@ -116,5 +117,78 @@ describe('lineMap: PR-head lines ↔ editor lines through local edits', () => {
       }
       expect(pairs).toBe(lcs(pr, doc));
     }
+  });
+});
+
+describe('applyLineChangesToMap', () => {
+  const baseMap = () => buildLineMap('a\nb\nc\nd\ne', 'x\na\nb\nc\nd\ne')!;
+
+  test('shifts untouched lines monotonically, keeps reciprocal pairs, and zeroes both sides for touched lines', () => {
+    const prev = baseMap();
+    // Pre-change doc lines: 1:x, 2:a(pr1), 3:b(pr2), 4:c(pr3), 5:d(pr4), 6:e(pr5).
+    // Two unsorted non-overlapping edits: insert 2 lines at line 4 col 0..1, and delete line 1 (0..1).
+    const next = applyLineChangesToMap(
+      prev,
+      [
+        { range: { start: { line: 4, character: 0 }, end: { line: 4, character: 1 } }, text: 'z1\nz2\nz3' },
+        { range: { start: { line: 1, character: 0 }, end: { line: 2, character: 0 } }, text: '' },
+      ],
+      7
+    )!;
+    expect(next).toBeDefined();
+    // 0-based lines: 0:x, 1:a(pr1), 2:b(pr2), 3:c(pr3), 4:d(pr4), 5:e(pr5).
+    // Delete span (1,0)..(2,0) touches 0-based lines 1 and 2 (pr1:'a' and pr2:'b') -> both unpaired.
+    expect(next.toDoc[1]).toBe(0);
+    expect(next.toDoc[2]).toBe(0);
+    // pr3 ('c') was old doc 4 -> shifted -1 = doc 3
+    expect(next.toDoc[3]).toBe(3);
+    expect(next.toPr[3]).toBe(3);
+    // pr4 ('d') was old doc 5 (0-based line 4) -> touched -> unpaired
+    expect(next.toDoc[4]).toBe(0);
+    // pr5 ('e') was old doc 6 -> shifted -1 + 2 = doc 7
+    expect(next.toDoc[5]).toBe(7);
+    expect(next.toPr[7]).toBe(5);
+    // Verify no dangling reciprocal entries
+    for (let d = 1; d < next.toPr.length; d++) {
+      const p = next.toPr[d]!;
+      if (p) expect(next.toDoc[p]).toBe(d);
+    }
+    for (let p = 1; p < next.toDoc.length; p++) {
+      const d = next.toDoc[p]!;
+      if (d) expect(next.toPr[d]).toBe(p);
+    }
+  });
+
+  test('returns undefined for empty, >10, overlapping, inverted, out-of-bounds, CR, or mismatched line counts', () => {
+    const prev = baseMap();
+    const ok = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: 'hi' };
+
+    expect(applyLineChangesToMap(prev, [], 6)).toBeUndefined();
+    expect(applyLineChangesToMap(prev, Array.from({ length: 11 }, () => ok), 6)).toBeUndefined();
+    expect(
+      applyLineChangesToMap(
+        prev,
+        [
+          { range: { start: { line: 1, character: 0 }, end: { line: 1, character: 3 } }, text: 'a' },
+          { range: { start: { line: 1, character: 2 }, end: { line: 1, character: 4 } }, text: 'b' },
+        ],
+        6
+      )
+    ).toBeUndefined();
+    expect(
+      applyLineChangesToMap(prev, [{ range: { start: { line: 2, character: 0 }, end: { line: 1, character: 0 } }, text: '' }], 6)
+    ).toBeUndefined();
+    expect(
+      applyLineChangesToMap(prev, [{ range: { start: { line: 1, character: 2 }, end: { line: 1, character: 1 } }, text: '' }], 6)
+    ).toBeUndefined();
+    expect(
+      applyLineChangesToMap(prev, [{ range: { start: { line: 0, character: 0 }, end: { line: 6, character: 0 } }, text: '' }], 6)
+    ).toBeUndefined();
+    expect(
+      applyLineChangesToMap(prev, [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: 'a\r\nb' }], 7)
+    ).toBeUndefined();
+    expect(
+      applyLineChangesToMap(prev, [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, text: 'a\nb' }], 6)
+    ).toBeUndefined();
   });
 });
