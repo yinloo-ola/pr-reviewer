@@ -97,6 +97,7 @@ export class FileOpener implements vscode.Disposable {
     kind: 'thread' | 'general';
   }): Promise<void> {
     if (target.kind === 'general') {
+      await this.hooks.beforeOpen?.();
       await this.openGeneralComment(target.commentId, target.url);
       return;
     }

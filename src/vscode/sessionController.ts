@@ -184,7 +184,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   }
 
   dispose(): void {
+    this.active = false;
     this.activitySeq++;
+    this.pendingResumePromise = undefined;
+    this.loader.invalidateCommentsLoad();
     this.opener.clearBaseCache();
     this.session.clearPrComments();
     this.session.repo.clearCache();
@@ -340,12 +343,12 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (this.tracksTreeVisibility) {
       this.disposables.push(
         this.treeView.onDidChangeVisibility((event) => {
-          const wasActive = this.active;
+          const resuming = Boolean(this.pendingResumePromise);
           this.treeVisible = event.visible;
           this.syncActivityState();
-          // If already active (e.g. a diff tab kept the extension active), refresh immediately;
+          // If already active with no resume branch-sync in flight, refresh immediately;
           // otherwise finishResume refreshes after syncCheckedOutBranch() settles.
-          if (wasActive && this.treeVisible && this.clearedTree) {
+          if (this.active && !resuming && !this.pendingResumePromise && this.treeVisible && this.clearedTree) {
             this.clearedTree = false;
             this.treeProvider.refresh();
           }
@@ -387,7 +390,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const workspaceApi = partialWorkspaceApi();
     if (typeof workspaceApi.onDidChangeTextDocument === 'function') {
       const listener = workspaceApi.onDidChangeTextDocument((event) => {
-        if (!this.active || !isFileScheme(event.document.uri)) return;
+        if (!this.active || this.pendingResumePromise || !isFileScheme(event.document.uri)) return;
         this.session.drift.track(event.document, undefined, event.contentChanges);
       });
       this.disposables.push(listener);
@@ -396,13 +399,13 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       vscode.window.onDidChangeActiveTextEditor((editor) => this.followActiveEditor(editor)),
       vscode.window.onDidChangeVisibleTextEditors(() => {
         this.syncActivityState();
-        if (this.active) this.refreshEditors();
+        if (this.active && !this.pendingResumePromise) this.refreshEditors();
       })
     );
   }
 
   private followActiveEditor(editor: vscode.TextEditor | undefined): void {
-    if (!this.active) return;
+    if (!this.active || this.pendingResumePromise) return;
     const uri = editor?.document.uri;
     if (!isFileScheme(uri) || !uri?.fsPath || this.session.repo.isInActiveRepo(uri.fsPath)) return;
     const previousRoot = this.session.repo.root;

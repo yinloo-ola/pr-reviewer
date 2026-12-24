@@ -112,7 +112,7 @@ export class ReviewSession {
     const activeBranchKey = this.repo.branchKey();
     if (!activeBranchKey || this._lookedUpBranchKey !== activeBranchKey) return;
     this._pr = { ...active, mergeBase };
-    void this.prCache.set(activeBranchKey, this._pr);
+    void this.prCache.set(activeBranchKey, this._pr).catch(() => undefined);
   }
 
   activateLocalMode(repo: RepoContext): void {
@@ -146,10 +146,10 @@ export class ReviewSession {
     this.fetchedUrls.clear();
   }
 
-  private clearActivePrData(): void {
+  private clearActivePrData(options?: { preserveEditSeq?: boolean }): void {
     this.clearPrComments();
     this.lastKnownViewedPaths.clear();
-    this.lastEditedSeqByKey.clear();
+    if (!options?.preserveEditSeq) this.lastEditedSeqByKey.clear();
     this.onPrCleared?.();
     for (const listener of this.prInvalidatedListeners) listener();
   }
@@ -159,7 +159,9 @@ export class ReviewSession {
     const activeKey = this._pr ? prReviewKey(this._pr) : undefined;
     const headChanged = Boolean(this._pr && this._pr.headSha !== pr.headSha);
     if (this.prCommentsKey && (this.prCommentsKey !== nextKey || headChanged)) this.clearPrComments();
-    if (activeKey && (activeKey !== nextKey || headChanged)) this.clearActivePrData();
+    if (activeKey && (activeKey !== nextKey || headChanged)) {
+      this.clearActivePrData({ preserveEditSeq: activeKey === nextKey });
+    }
   }
 
   getLastKnownViewedPaths(reviewKey: string): ReadonlySet<string> | undefined {

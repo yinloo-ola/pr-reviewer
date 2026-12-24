@@ -53,7 +53,6 @@ export class PrLoader {
   private commentsLoadSeq = 0;
   private viewedLoadSeq = 0;
   private onManualRefresh: (() => void) | undefined;
-  private skipMergeBaseCarryForward = false;
   private readonly announcedDrafts = new Set<string>();
   private readonly announcedTruncation = new Set<string>();
 
@@ -98,7 +97,11 @@ export class PrLoader {
     this.ui.refreshAll();
   }
 
-  async reload(options?: { refreshComments?: boolean; syncViewedClear?: boolean }): Promise<void> {
+  async reload(options?: {
+    refreshComments?: boolean;
+    syncViewedClear?: boolean;
+    skipMergeBaseCarryForward?: boolean;
+  }): Promise<void> {
     const pr = this.session.pr;
     const githubRepo = await this.session.repo.githubContext();
     if (!pr || !githubRepo) return;
@@ -118,6 +121,7 @@ export class PrLoader {
         skipComments: !refreshComments,
         viewedEditSeq,
         syncViewedClear: options?.syncViewedClear,
+        skipMergeBaseCarryForward: options?.skipMergeBaseCarryForward,
       }
     );
     this.ui.refreshAll();
@@ -132,14 +136,11 @@ export class PrLoader {
   async refresh(): Promise<void> {
     if (!this.session.pr) return this.lookUpAgain();
     this.onManualRefresh?.();
-    this.skipMergeBaseCarryForward = true;
     try {
-      await this.reload({ syncViewedClear: true });
+      await this.reload({ syncViewedClear: true, skipMergeBaseCarryForward: true });
     } catch (error) {
       vscode.window.showWarningMessage(`Could not refresh PR from GitHub (${errorMessage(error)}).`);
       this.ui.refreshAll();
-    } finally {
-      this.skipMergeBaseCarryForward = false;
     }
   }
 
@@ -297,6 +298,7 @@ export class PrLoader {
       skipComments?: boolean;
       viewedEditSeq?: number;
       syncViewedClear?: boolean;
+      skipMergeBaseCarryForward?: boolean;
     }
   ): Promise<void> {
     if (!pr) {
@@ -312,7 +314,7 @@ export class PrLoader {
     if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
     const livePr = this.session.pr;
     const nextPr =
-      !this.skipMergeBaseCarryForward && !pr.mergeBase && livePr?.mergeBase && sameMergeBaseTarget(livePr, pr)
+      !options?.skipMergeBaseCarryForward && !pr.mergeBase && livePr?.mergeBase && sameMergeBaseTarget(livePr, pr)
         ? { ...pr, mergeBase: livePr.mergeBase }
         : pr;
     this.session.activatePr(repo, nextPr);

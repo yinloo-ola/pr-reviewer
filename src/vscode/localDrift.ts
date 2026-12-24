@@ -106,7 +106,7 @@ export class LocalDrift implements vscode.Disposable {
     const existing = this.pendingEdits.get(filePath);
     if (existing === 'fallback') return;
     const event: QueuedEditEvent = {
-      changes: contentChanges,
+      changes: [...contentChanges],
       version: doc.version,
       lineCount: doc.lineCount,
     };

@@ -38,9 +38,19 @@ function headStampOf(repoRoot: string): string | undefined {
       ? dotGit
       : path.resolve(repoRoot, readFileSync(dotGit, 'utf8').replace(/^gitdir:/, '').trim());
     const head = statSync(path.join(gitDir, 'HEAD'));
-    return `${repoRoot}|${head.ino}|${head.mtimeMs}|${head.size}`;
+    // Inode/mtime/size is symlink-independent (e.g. /var vs /private/var on macOS); activeRoot guards repo identity.
+    return `${head.ino}|${head.mtimeMs}|${head.size}`;
   } catch {
     return undefined;
+  }
+}
+
+// Find the nearest enclosing .git/HEAD stamp without spawning git, safe to call before getRepoContext(dir).
+function nearestHeadStamp(dir: string): string | undefined {
+  for (let candidate = dir; ; candidate = path.dirname(candidate)) {
+    const stamp = headStampOf(candidate);
+    if (stamp) return stamp;
+    if (hasOwnGitEntry(candidate) || isFilesystemRoot(candidate)) return undefined;
   }
 }
 
@@ -62,15 +72,15 @@ async function lookupWithFreshBranch(repoRoot: string): Promise<RepoLookup> {
 async function lookupRepo(dir: string, knownRoot: string | undefined): Promise<RepoLookup | undefined> {
   try {
     if (knownRoot) return await lookupWithFreshBranch(knownRoot);
-    const preReadStamp = headStampOf(dir);
+    const preReadStamp = nearestHeadStamp(dir);
     const repoContext = await getRepoContext(dir).catch(() => undefined);
     if (repoContext) {
-      const stamp = preReadStamp ?? headStampOf(repoContext.repoRoot);
       return {
         repoRoot: repoContext.repoRoot,
         branch: repoContext.branch,
         repoContext,
-        headStamp: stamp,
+        // Never fall back to a post-read stamp: a checkout during getRepoContext would mask the switch.
+        headStamp: preReadStamp,
       };
     }
     return await lookupWithFreshBranch(await resolveRepoRoot(dir));
@@ -87,7 +97,8 @@ export class RepoTracker {
   // HEAD as it was when the active branch was last read from git.
   private headWhenBranchRead: string | undefined;
   private lastFreshHeadStamp: { repoRoot: string; branch: string; stamp: string } | undefined;
-  private inFlightBranchSync: { root: string; promise: Promise<boolean> } | undefined;
+  private branchSeq = 0;
+  private inFlightBranchSync: { root: string; head: string | undefined; seq: number; promise: Promise<boolean> } | undefined;
   private readonly rootByDir = new Map<string, string>();
   private readonly inFlightLookupByDir = new Map<string, Promise<RepoLookup | undefined>>();
 
@@ -123,8 +134,11 @@ export class RepoTracker {
     if (!found) return undefined;
     this.remember(dir, found.repoRoot);
     if (this.isLatestSwitch(switchId)) {
+      this.branchSeq++;
       const changed = this.updateActive(found.repoRoot, found.branch, found.repoContext);
       if (found.headStamp) this.headWhenBranchRead = found.headStamp;
+      else if (changed) this.headWhenBranchRead = undefined;
+      this.lastFreshHeadStamp = undefined;
       if (changed) this.onRepoOrBranchChanged();
     }
     return found.repoRoot;
@@ -142,14 +156,15 @@ export class RepoTracker {
     }
   }
 
-  setActive(repoRoot: string, branch: string, repoCtx?: RepoContext, headStamp?: string): void {
-    const resolvedStamp =
-      headStamp ??
-      (this.lastFreshHeadStamp?.repoRoot === repoRoot && this.lastFreshHeadStamp.branch === branch
+  setActive(repoRoot: string, branch: string, repoCtx?: RepoContext): void {
+    this.branchSeq++;
+    const freshStamp =
+      this.lastFreshHeadStamp?.repoRoot === repoRoot && this.lastFreshHeadStamp.branch === branch
         ? this.lastFreshHeadStamp.stamp
-        : undefined);
-    if (resolvedStamp) {
-      this.headWhenBranchRead = resolvedStamp;
+        : undefined;
+    this.lastFreshHeadStamp = undefined;
+    if (freshStamp) {
+      this.headWhenBranchRead = freshStamp;
     } else if (repoRoot !== this.activeRoot || branch !== this.activeBranch) {
       this.headWhenBranchRead = undefined;
     }
@@ -157,9 +172,11 @@ export class RepoTracker {
   }
 
   clearCache(): void {
+    this.branchSeq++;
     this.rootByDir.clear();
     this.cachedGithubContext = undefined;
     this.lastFreshHeadStamp = undefined;
+    this.inFlightBranchSync = undefined;
   }
 
   // Runs before every command, resume, and tree load, so git runs only when HEAD changed since the last read.
@@ -168,18 +185,27 @@ export class RepoTracker {
     if (!root) return false;
     const head = headStampOf(root);
     if (head && head === this.headWhenBranchRead) return false;
-    if (this.inFlightBranchSync?.root === root) return this.inFlightBranchSync.promise;
+    const seq = this.branchSeq;
+    if (
+      this.inFlightBranchSync &&
+      this.inFlightBranchSync.root === root &&
+      this.inFlightBranchSync.head === head &&
+      this.inFlightBranchSync.seq === seq
+    ) {
+      return this.inFlightBranchSync.promise;
+    }
     const promise = (async () => {
       const branch = await getLocalBranch(root).catch(() => undefined);
-      if (!branch || this.activeRoot !== root) return false;
+      if (!branch || this.activeRoot !== root || this.branchSeq !== seq) return false;
       this.headWhenBranchRead = head;
+      this.lastFreshHeadStamp = undefined;
       const changed = this.updateActive(root, branch);
       if (changed) this.onRepoOrBranchChanged();
       return changed;
     })().finally(() => {
       if (this.inFlightBranchSync?.promise === promise) this.inFlightBranchSync = undefined;
     });
-    this.inFlightBranchSync = { root, promise };
+    this.inFlightBranchSync = { root, head, seq, promise };
     return promise;
   }
 

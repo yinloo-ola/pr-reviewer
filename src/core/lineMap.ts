@@ -322,19 +322,18 @@ export function applyLineChangesToMap(
     if (!isValidPreChange(change, curDocLineCount)) return undefined;
   }
 
-  // Validate non-overlap in pre-change coordinates after sorting descending by range.start.
-  const descending = [...changes].sort((a, b) => comparePositions(b.range.start, a.range.start));
-  for (let i = 0; i < descending.length - 1; i++) {
-    const later = descending[i]!;
-    const earlier = descending[i + 1]!;
+  // Validate non-overlap in pre-change coordinates after sorting ascending by range.start.
+  const ascending = [...changes].sort((a, b) => comparePositions(a.range.start, b.range.start));
+  for (let i = 0; i < ascending.length - 1; i++) {
+    const earlier = ascending[i]!;
+    const later = ascending[i + 1]!;
     if (comparePositions(earlier.range.end, later.range.start) > 0) return undefined;
   }
 
-  // Compute net line delta and merge line spans ascending for a single linear copy pass.
+  // Compute net line delta and merge overlapping line spans for a single linear copy pass.
   let totalDelta = 0;
   const spans: Array<{ startLine: number; endLine: number; delta: number }> = [];
-  for (let i = descending.length - 1; i >= 0; i--) {
-    const change = descending[i]!;
+  for (const change of ascending) {
     const removedBreaks = change.range.end.line - change.range.start.line;
     const insertedBreaks = countNewlines(change.text);
     const delta = insertedBreaks - removedBreaks;
@@ -355,13 +354,8 @@ export function applyLineChangesToMap(
   let oldLine = 1;
   let newLine = 1;
 
-  for (const span of spans) {
-    const spanOldStart = span.startLine + 1;
-    const spanOldEnd = span.endLine + 1;
-    const newLen = spanOldEnd - spanOldStart + 1 + span.delta;
-    if (newLen < 0) return undefined;
-
-    while (oldLine < spanOldStart) {
+  const copyUnchangedUntil = (endExclusive: number) => {
+    while (oldLine < endExclusive) {
       const prLine = previous.toPr[oldLine]!;
       if (prLine) {
         toPr[newLine] = prLine;
@@ -370,21 +364,20 @@ export function applyLineChangesToMap(
       oldLine++;
       newLine++;
     }
+  };
+
+  for (const span of spans) {
+    const spanOldStart = span.startLine + 1;
+    const spanOldEnd = span.endLine + 1;
+    const newLen = spanOldEnd - spanOldStart + 1 + span.delta;
+    if (newLen < 0) return undefined;
+    copyUnchangedUntil(spanOldStart);
     // Touched lines stay 0 in both toPr and toDoc (no dangling reciprocal entries).
     oldLine = spanOldEnd + 1;
     newLine += newLen;
   }
 
-  while (oldLine <= curDocLineCount) {
-    const prLine = previous.toPr[oldLine]!;
-    if (prLine) {
-      toPr[newLine] = prLine;
-      toDoc[prLine] = newLine;
-    }
-    oldLine++;
-    newLine++;
-  }
-
+  copyUnchangedUntil(curDocLineCount + 1);
   if (newLine !== nextDocLineCount + 1) return undefined;
   return { toDoc, toPr };
 }

@@ -373,12 +373,15 @@ describe('Feature acceptance: editor rendering & file-switch performance', () =>
       await provider.provideTextDocumentContent(mock.state.diffCalls.at(-1)!.left);
 
       // Second open encodes mergeBaseSha, mergeBaseBase, mergeBaseHead and skips git merge-base.
+      gitMock.spawns.length = 0;
       await mock.vscodeMock.commands.executeCommand('prReview.openUnreviewed', repo.relB);
       const uriB = mock.state.diffCalls.at(-1)!.left;
       const paramsB = new URLSearchParams(uriB.query);
       expect(paramsB.get('mergeBaseSha')).toMatch(/^[0-9a-f]{7,40}$/i);
       expect(paramsB.get('mergeBaseBase')).toBeTruthy();
       expect(paramsB.get('mergeBaseHead')).toBe(repo.headSha);
+      await provider.provideTextDocumentContent(uriB);
+      expect(gitMock.spawns.some((args) => args[0] === 'merge-base')).toBe(false);
 
       // commentingRangesFor reads document.lineCount at most once per call.
       const doc: any = await mock.vscodeMock.workspace.openTextDocument(repo.fileA);
