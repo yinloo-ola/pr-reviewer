@@ -2,6 +2,7 @@
 
 ## Concurrency & Async Initialization
 - **Assign single-flight promises synchronously before any `await`.** Never set a completion flag before `await`, and never `await` pre-checks (e.g., `warmRepo`, token probes) before storing `inFlightPromise`. Otherwise concurrent callers enter before the guard exists, duplicating network calls or returning premature empty fallbacks.
+- **Capture generation guards before the first `await`, and delete single-flight map entries only by identity (`map.get(key) === pending`).** A post-`await` `generation` read silently adopts the new generation after a concurrent `clear()`, and unconditional `.finally(() => map.delete(key))` can evict a newer in-flight entry.
 - **Read-modify-write persistence must not lose or wait.** Either queue async `workspaceState.update` calls behind a promise chain, or (faster, for hot paths) make an in-memory copy the source of truth: apply each change to it synchronously, then start full-state saves in order without awaiting them. Redraw from memory; report a failed save, and let the next full save repair it.
 
 ## TreeView & Extension Host Performance (VS Code / Forks)
@@ -13,6 +14,7 @@
 ## Editor Decorations & Store Hot Paths
 - **Track per-editor render revisions and isolate unrelated UI layers.** Use a `WeakMap<TextEditor, string>` keyed by `(file, revision, overlayFlags)` to skip redundant `setDecorations` calls on tab switches, update only editors displaying the modified file, and avoid syncing comment threads during reviewed-range toggles.
 - **Avoid full-state cloning and `O(lines)` allocations on hot paths.** Provide zero-clone read accessors for decoration/tree reads, compute contiguous file summaries in `O(ranges)` via interval subtraction, and count closed-file lines via raw `Buffer` `0x0a` scans instead of `.split(/\r?\n/)`.
+- **Separate immediate idle suspension from bounded cache eviction.** Pause timers/listeners/threads/decorations on hide while keeping read-only caches warm across brief UI switches (capped by both entry count and UTF-8 bytes), suppress suspension during file-open transitions without forcing resume, and gate resume handlers until branch sync settles.
 
 ## GitHub REST & Auth Latency
 - **Filter at the API before full pagination, and cache CLI token probes.** Query filtered endpoints (`?state=open&head=owner:branch`) before falling back to full repository PR scans, parallelize `rel="last"` multi-page fetches in bounded batches, cache `gh auth token` subprocess results until `401`, and use stale-while-revalidate cached PR metadata for instant sidebar startup.
@@ -22,7 +24,7 @@
 - **Every repo/branch change goes through one function, and it drops the old branch's PR.** A background lookup that sees a new branch after a `git checkout` must not keep the previous PR attached.
 - **Re-check "still the same repo/branch" after every await before applying a fetched PR.**
 - **Resolve the repo from the active repo, never from the workspace folder.** Nested repos and submodules live inside a folder of another repo.
-- **Watch the file a tool rewrites instead of running the tool per action.** A per-command `git rev-parse` cost more than everything else in a mark; stat `.git/HEAD` (rewritten on every checkout) and run git only when it changed. Values HEAD's file does not track (the HEAD commit itself) are re-read per lookup, not cached for the session.
+- **Watch the file a tool rewrites instead of running the tool per action.** A per-command `git rev-parse` cost more than everything else in a mark; stat `.git/HEAD` (rewritten on every checkout) and run git only when it changed. Capture the stamp *before* reading the branch (walking up for subdirectories, using symlink-independent `ino|mtimeMs|size`), never after — otherwise a concurrent checkout stamps the new inode against the stale branch, and raw path prefixes break across `/var` vs `/private/var`. Values HEAD's file does not track (the HEAD commit itself) are re-read per lookup, not cached for the session.
 
 ## Moving Anchored Data to a New Version
 - **An item whose anchor cannot be mapped is flagged, never kept silently at its old coordinates.** Old line numbers in a changed file point at other code; a flag makes the next step (submit) stop and ask.
