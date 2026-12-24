@@ -1,17 +1,27 @@
 import * as vscode from 'vscode';
 import { getMergeBase, readFileAtGitRef } from '../core/gitCli';
 import type { GitHubClient } from '../core/githubClient';
-import type { PrContext } from '../core/types';
+import type { PrContext, PrMergeBase } from '../core/types';
 
 export const PR_BASE_SCHEME = 'pr-review-base';
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 interface BaseFileRequest {
   filePath: string;
   owner: string;
   repo: string;
+  pull: number;
   baseRef: string;
   baseSha: string;
   headSha: string;
+  mergeBaseSha?: string;
+  mergeBaseBase?: string;
+  mergeBaseHead?: string;
+}
+
+export interface PrBaseContentProviderOptions {
+  getActivePr?: () => PrContext | undefined;
+  onMergeBaseResolved?: (owner: string, repo: string, pull: number, mergeBase: PrMergeBase) => void;
 }
 
 // A renamed file's base content lives at its old path.
@@ -35,6 +45,17 @@ export function buildPrBaseUri(
     status: options.status ?? 'modified',
     empty: options.empty ? '1' : '0',
   });
+  const base = pr.baseSha || pr.baseRef;
+  if (
+    pr.mergeBase &&
+    HEX_SHA_RE.test(pr.mergeBase.sha) &&
+    pr.mergeBase.base === base &&
+    pr.mergeBase.head === pr.headSha
+  ) {
+    params.set('mergeBaseSha', pr.mergeBase.sha);
+    params.set('mergeBaseBase', pr.mergeBase.base);
+    params.set('mergeBaseHead', pr.mergeBase.head);
+  }
   return vscode.Uri.from({
     scheme: PR_BASE_SCHEME,
     path: `/${filePath.replace(/^\/+/, '')}`,
@@ -51,10 +72,36 @@ function parseBaseFileRequest(uri: vscode.Uri, params: URLSearchParams): BaseFil
     filePath: params.get('basePath') || uri.path.replace(/^\/+/, ''),
     owner: params.get('owner') ?? '',
     repo: params.get('repo') ?? '',
+    pull: Number(params.get('pull') ?? 0),
     baseRef: params.get('baseRef') ?? '',
     baseSha: params.get('baseSha') ?? '',
     headSha: params.get('headSha') ?? '',
+    mergeBaseSha: params.get('mergeBaseSha') ?? undefined,
+    mergeBaseBase: params.get('mergeBaseBase') ?? undefined,
+    mergeBaseHead: params.get('mergeBaseHead') ?? undefined,
   };
+}
+
+function validSuppliedMergeBase(
+  request: BaseFileRequest,
+  getActivePr?: () => PrContext | undefined
+): string | undefined {
+  if (!request.mergeBaseSha || !HEX_SHA_RE.test(request.mergeBaseSha)) return undefined;
+  const base = request.baseSha || request.baseRef;
+  if (!base || !request.headSha) return undefined;
+  if (!request.mergeBaseBase || !request.mergeBaseHead) return undefined;
+  if (request.mergeBaseBase !== base || request.mergeBaseHead !== request.headSha) return undefined;
+  const activePr = getActivePr?.();
+  if (
+    activePr &&
+    activePr.owner === request.owner &&
+    activePr.repo === request.repo &&
+    activePr.pullNumber === request.pull &&
+    ((activePr.baseSha || activePr.baseRef) !== base || activePr.headSha !== request.headSha)
+  ) {
+    return undefined;
+  }
+  return request.mergeBaseSha;
 }
 
 function cacheKeyOf(request: BaseFileRequest): string {
@@ -95,7 +142,8 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
 
   constructor(
     private readonly githubClient: Pick<GitHubClient, 'getFileContentAtRef' | 'getMergeBase'>,
-    private readonly getRepoRoot: () => string | undefined
+    private readonly getRepoRoot: () => string | undefined,
+    private readonly options?: PrBaseContentProviderOptions
   ) {}
 
   async provideTextDocumentContent(uri: vscode.Uri): Promise<string> {
@@ -161,12 +209,77 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
 
   private async readBaseSide(request: BaseFileRequest): Promise<string | undefined> {
     const repoRoot = this.getRepoRoot();
+    const supplied = validSuppliedMergeBase(request, this.options?.getActivePr);
+    if (supplied) {
+      // Phase 1: probe ONLY the supplied merge-base SHA (never falling straight through to baseSha).
+      const hit = await this.probeExactRef(repoRoot, request, supplied);
+      if (hit !== undefined) return hit;
+
+      // Phase 2: supplied SHA missed — resolve fresh base...head merge-base directly.
+      const generation = this.generation;
+      const base = request.baseSha || request.baseRef;
+      const freshMergeBase = await this.resolveFreshMergeBase(repoRoot, request, base, request.headSha);
+      if (freshMergeBase !== undefined && freshMergeBase !== supplied) {
+        if (generation === this.generation) {
+          const pairKey = `${request.owner}/${request.repo}:${base}...${request.headSha}`;
+          setLru(this.resolvedMergeBase, pairKey, freshMergeBase, MAX_CACHED_MERGE_BASES);
+          this.options?.onMergeBaseResolved?.(request.owner, request.repo, request.pull, {
+            sha: freshMergeBase,
+            base,
+            head: request.headSha,
+          });
+        }
+        const freshHit = await this.probeExactRef(repoRoot, request, freshMergeBase);
+        if (freshHit !== undefined) return freshHit;
+      }
+      // Fall through to baseSha/baseRef only after lookupMergeBase() completed.
+      return this.readFromBaseFallbacks(repoRoot, request);
+    }
+
     const mergeBase = await this.resolveMergeBase(repoRoot, request);
     if (repoRoot) {
       const localContent = await readFromLocalGit(repoRoot, mergeBase, request);
       if (localContent !== undefined) return localContent;
     }
     return this.readFromGitHub(request, mergeBase);
+  }
+
+  private async probeExactRef(
+    repoRoot: string | undefined,
+    request: BaseFileRequest,
+    ref: string
+  ): Promise<string | undefined> {
+    if (repoRoot) {
+      const local = await readFileAtGitRef(repoRoot, [ref], request.filePath);
+      if (local !== undefined) return local;
+    }
+    if (!request.owner || !request.repo) return undefined;
+    try {
+      return await this.githubClient.getFileContentAtRef(request.owner, request.repo, request.filePath, ref);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async readFromBaseFallbacks(
+    repoRoot: string | undefined,
+    request: BaseFileRequest
+  ): Promise<string | undefined> {
+    if (repoRoot) {
+      const localContent = await readFromLocalGit(repoRoot, undefined, request);
+      if (localContent !== undefined) return localContent;
+    }
+    return this.readFromGitHub(request, undefined);
+  }
+
+  private resolveFreshMergeBase(
+    repoRoot: string | undefined,
+    request: BaseFileRequest,
+    base: string,
+    head: string
+  ): Promise<string | undefined> {
+    if (!base || !head) return Promise.resolve(undefined);
+    return this.lookupMergeBase(repoRoot, request.owner, request.repo, base, head);
   }
 
   private async readFromGitHub(request: BaseFileRequest, mergeBase: string | undefined): Promise<string | undefined> {
@@ -196,6 +309,11 @@ export class PrBaseContentProvider implements vscode.TextDocumentContentProvider
         .then((sha) => {
           if (sha !== undefined && generation === this.generation) {
             setLru(this.resolvedMergeBase, pairKey, sha, MAX_CACHED_MERGE_BASES);
+            this.options?.onMergeBaseResolved?.(request.owner, request.repo, request.pull, {
+              sha,
+              base,
+              head,
+            });
           }
           return sha;
         })

@@ -24,6 +24,16 @@ interface HeadSync {
 
 const GITHUB_FILE_LIST_LIMIT = GITHUB_PR_MAX_LISTED_FILES.toLocaleString('en-US');
 
+function sameMergeBaseTarget(a: PrContext, b: PrContext): boolean {
+  return (
+    a.owner === b.owner &&
+    a.repo === b.repo &&
+    a.pullNumber === b.pullNumber &&
+    (a.baseSha || a.baseRef) === (b.baseSha || b.baseRef) &&
+    a.headSha === b.headSha
+  );
+}
+
 function commentsSignature(snapshot: PrCommentsSnapshot | undefined): string {
   if (!snapshot || (snapshot.threads.length === 0 && snapshot.generalComments.length === 0)) return '';
   return JSON.stringify({
@@ -43,6 +53,7 @@ export class PrLoader {
   private commentsLoadSeq = 0;
   private viewedLoadSeq = 0;
   private onManualRefresh: (() => void) | undefined;
+  private skipMergeBaseCarryForward = false;
   private readonly announcedDrafts = new Set<string>();
   private readonly announcedTruncation = new Set<string>();
 
@@ -121,11 +132,14 @@ export class PrLoader {
   async refresh(): Promise<void> {
     if (!this.session.pr) return this.lookUpAgain();
     this.onManualRefresh?.();
+    this.skipMergeBaseCarryForward = true;
     try {
       await this.reload({ syncViewedClear: true });
     } catch (error) {
       vscode.window.showWarningMessage(`Could not refresh PR from GitHub (${errorMessage(error)}).`);
       this.ui.refreshAll();
+    } finally {
+      this.skipMergeBaseCarryForward = false;
     }
   }
 
@@ -296,8 +310,13 @@ export class PrLoader {
     const changes = await this.changesSinceReviewedHead(reviewKey, pr);
     const headSync = await this.session.store.syncPrHead(reviewKey, pr.headSha, changes, pr.files);
     if (headSync.carriedOver && changes) this.session.movePostedComments(reviewKey, changes.files);
-    this.session.activatePr(repo, pr);
-    await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), pr);
+    const livePr = this.session.pr;
+    const nextPr =
+      !this.skipMergeBaseCarryForward && !pr.mergeBase && livePr?.mergeBase && sameMergeBaseTarget(livePr, pr)
+        ? { ...pr, mergeBase: livePr.mergeBase }
+        : pr;
+    this.session.activatePr(repo, nextPr);
+    await this.session.prCache.set(branchKeyOf(repo.repoRoot, repo.branch), nextPr);
     if (!options?.skipComments) {
       void this.loadCommentsFor(pr, { force: options?.forceComments, prefetched: commentsPromise });
     }

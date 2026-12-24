@@ -30,7 +30,13 @@ export class FileOpener implements vscode.Disposable {
       onPlainEditorFailed?: (filePath: string, wasNewlyAdded: boolean) => void;
     } = {}
   ) {
-    const base = registerContentProvider(PR_BASE_SCHEME, new PrBaseContentProvider(session.github, () => session.repo.root));
+    const base = registerContentProvider(
+      PR_BASE_SCHEME,
+      new PrBaseContentProvider(session.github, () => session.repo.root, {
+        getActivePr: () => session.pr,
+        onMergeBaseResolved: (owner, repo, pull, mergeBase) => session.recordMergeBase(owner, repo, pull, mergeBase),
+      })
+    );
     this.baseContentRegistration = base?.registration;
     this.baseProvider = base?.provider;
     const comments = registerContentProvider(

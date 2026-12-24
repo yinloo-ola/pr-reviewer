@@ -7,7 +7,7 @@ import { GitHubClient } from '../core/githubClient';
 import { PrCache } from '../core/prCache';
 import { carryOverComments, type HeadChangeFile } from '../core/reviewCarryOver';
 import { localReviewKey, prReviewKey, ReviewStore } from '../core/reviewStore';
-import type { PendingComment, PrCommentsSnapshot, PrContext } from '../core/types';
+import type { PendingComment, PrCommentsSnapshot, PrContext, PrMergeBase } from '../core/types';
 import { LocalDrift } from './localDrift';
 import { resolveActiveWorkspacePath } from './prSession';
 import { branchKeyOf, RepoTracker } from './repoTracker';
@@ -101,6 +101,18 @@ export class ReviewSession {
     this.repo.setActive(repo.repoRoot, repo.branch, repo);
     this._pr = pr;
     this._lookedUpBranchKey = branchKeyOf(repo.repoRoot, repo.branch);
+  }
+
+  recordMergeBase(owner: string, repo: string, pullNumber: number, mergeBase: PrMergeBase): void {
+    const active = this._pr;
+    if (!active) return;
+    if (active.owner !== owner || active.repo !== repo || active.pullNumber !== pullNumber) return;
+    const base = active.baseSha || active.baseRef;
+    if (mergeBase.base !== base || mergeBase.head !== active.headSha) return;
+    const activeBranchKey = this.repo.branchKey();
+    if (!activeBranchKey || this._lookedUpBranchKey !== activeBranchKey) return;
+    this._pr = { ...active, mergeBase };
+    void this.prCache.set(activeBranchKey, this._pr);
   }
 
   activateLocalMode(repo: RepoContext): void {

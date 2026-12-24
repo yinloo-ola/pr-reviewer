@@ -212,15 +212,33 @@ describe('Feature acceptance: editor rendering & file-switch performance', () =>
       gitMock.setDelay((args) => (args[0] === 'show' && args[1]?.endsWith(repo.relB) ? headBGate : undefined));
 
       const diffCallsBeforeB = mock.state.diffCalls.length;
+      let releaseDiffB!: () => void;
+      const diffBGate = new Promise<void>((r) => (releaseDiffB = r));
+      const origExecuteCommand = mock.vscodeMock.commands.executeCommand;
+      mock.vscodeMock.commands.executeCommand = (name: string, ...args: any[]) => {
+        if (name === 'vscode.diff') {
+          mock.state.diffCalls.push({ left: args[0], right: args[1], title: args[2], options: args[3] });
+          return diffBGate;
+        }
+        return origExecuteCommand(name, ...args);
+      };
+
       const openB = mock.vscodeMock.commands.executeCommand('prReview.openUnreviewed', repo.relB);
-      // Intermediate empty tab event mid-switch must NOT dispose threads.
+      // Intermediate empty tab event mid-switch (while vscode.diff is in flight) must NOT dispose threads.
+      await tick(15);
       mock.state.tabGroups.length = 0;
       for (const listener of mock.state.tabChangeListeners) listener();
-      await tick(25);
+      await tick(15);
       // vscode.diff must have been invoked BEFORE headB's git show resolved (R2).
       expect(mock.state.diffCalls.length).toBeGreaterThan(diffCallsBeforeB);
       // Comment threads must NOT have been disposed mid-switch (R1).
       expect(liveThreadsBefore.every((t: any) => !t.disposed)).toBe(true);
+      // Now new tab B is active and vscode.diff resolves.
+      mock.state.tabGroups.push({
+        activeTab: { input: { original: { scheme: 'pr-review-base', path: `/${repo.relB}` }, modified: mock.vscodeMock.Uri.file(repo.fileB) } },
+      });
+      mock.vscodeMock.commands.executeCommand = origExecuteCommand;
+      releaseDiffB();
       releaseHeadB();
       gitMock.setDelay(undefined);
       await openB;

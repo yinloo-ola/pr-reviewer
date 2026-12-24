@@ -50,12 +50,20 @@ export interface PrSummary {
   nodeId?: string;
 }
 
+export interface PrMergeBase {
+  sha: string;
+  base: string;
+  head: string;
+}
+
 export interface PrContext extends PrSummary {
   owner: string;
   repo: string;
   files: Map<string, PrFileDiff>;
   /** GitHub listed only its first 3000 files; the PR has more. */
   filesTruncated?: boolean;
+  /** Lazily resolved base...head merge-base bound to its (base, head) pair; never populated from compareHeads(). */
+  mergeBase?: PrMergeBase;
 }
 
 export type ReviewStatus = 'reviewed' | 'partial' | 'unreviewed';

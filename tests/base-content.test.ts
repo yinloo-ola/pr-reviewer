@@ -112,4 +112,74 @@ describe('b1: diff view base side', () => {
     expect(await provider.provideTextDocumentContent(secondUri)).toBe('content@recovered-mb');
     expect(mergeBaseAttempts).toBe(2);
   });
+
+  test('valid bound mergeBaseSha skips getMergeBase; invalid or mismatched URI params fall back', async () => {
+    let getMergeBaseCalls = 0;
+    const client = {
+      getMergeBase: async () => {
+        getMergeBaseCalls++;
+        return 'abcdef1234567890';
+      },
+      getFileContentAtRef: async (_o: string, _r: string, _file: string, ref: string) => `content@${ref}`,
+    } as any;
+    const provider = new PrBaseContentProvider(client, () => undefined);
+    const prWithMb: PrContext = {
+      ...pr,
+      mergeBase: { sha: '0123456789abcdef', base: pr.baseSha!, head: pr.headSha },
+    };
+    const uri = buildPrBaseUri(prWithMb, 'a.ts') as any;
+    const params = new URLSearchParams(uri.query);
+    expect(params.get('mergeBaseSha')).toBe('0123456789abcdef');
+    expect(params.get('mergeBaseBase')).toBe(pr.baseSha!);
+    expect(params.get('mergeBaseHead')).toBe(pr.headSha);
+
+    expect(await provider.provideTextDocumentContent(uri)).toBe('content@0123456789abcdef');
+    expect(getMergeBaseCalls).toBe(0);
+
+    // Invalid hex SHA falls back to getMergeBase (use a different file so base-file cache does not mask it).
+    const badShaUri = buildPrBaseUri(
+      { ...pr, mergeBase: { sha: '-not-a-sha', base: pr.baseSha!, head: pr.headSha } },
+      'b.ts'
+    ) as any;
+    badShaUri.query += '&mergeBaseSha=-not-a-sha&mergeBaseBase=' + encodeURIComponent(pr.baseSha!) + '&mergeBaseHead=' + encodeURIComponent(pr.headSha);
+    expect(await provider.provideTextDocumentContent(badShaUri)).toBe('content@abcdef1234567890');
+    expect(getMergeBaseCalls).toBe(1);
+
+    // Missing mergeBaseHead falls back to getMergeBase (use a different file).
+    const cUri = buildPrBaseUri(prWithMb, 'c.ts') as any;
+    const missingHeadUri = {
+      ...cUri,
+      query: cUri.query.replace(`&mergeBaseHead=${pr.headSha}`, ''),
+    };
+    const freshProvider = new PrBaseContentProvider(client, () => undefined);
+    expect(await freshProvider.provideTextDocumentContent(missingHeadUri)).toBe('content@abcdef1234567890');
+    expect(getMergeBaseCalls).toBe(2);
+  });
+
+  test('two-phase read retries fresh lookupMergeBase on supplied SHA miss and writes back the fresh SHA', async () => {
+    const calls: string[] = [];
+    const recorded: Array<{ sha: string; base: string; head: string }> = [];
+    const client = {
+      getMergeBase: async () => {
+        calls.push('getMergeBase');
+        return 'fedcba9876543210';
+      },
+      getFileContentAtRef: async (_o: string, _r: string, _file: string, ref: string) => {
+        calls.push(`file@${ref}`);
+        if (ref === '0123456789abcdef') throw new Error('404 gc');
+        return `content@${ref}`;
+      },
+    } as any;
+    const provider = new PrBaseContentProvider(client, () => undefined, {
+      onMergeBaseResolved: (_o, _r, _p, mb) => recorded.push(mb),
+    });
+    const prWithDeadMb: PrContext = {
+      ...pr,
+      mergeBase: { sha: '0123456789abcdef', base: pr.baseSha!, head: pr.headSha },
+    };
+    const uri = buildPrBaseUri(prWithDeadMb, 'a.ts') as any;
+    expect(await provider.provideTextDocumentContent(uri)).toBe('content@fedcba9876543210');
+    expect(calls).toEqual(['file@0123456789abcdef', 'getMergeBase', 'file@fedcba9876543210']);
+    expect(recorded).toEqual([{ sha: 'fedcba9876543210', base: pr.baseSha!, head: pr.headSha }]);
+  });
 });

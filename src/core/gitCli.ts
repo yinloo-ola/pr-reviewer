@@ -86,7 +86,7 @@ export async function getRepoContext(cwd: string, runGit: GitRunner = defaultGit
 }
 
 // Refs can come from a URI's query string: one starting with "-" would be read by git as an option.
-const isSafeRef = (ref: string) => ref !== '' && !ref.startsWith('-');
+export const isSafeRef = (ref: string) => ref !== '' && !ref.startsWith('-');
 
 export async function getMergeBase(
   repoRoot: string,
