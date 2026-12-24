@@ -36,6 +36,7 @@ function isMappableInPr(pr: PrContext, filePath: string): boolean {
 export class LocalDrift implements vscode.Disposable {
   private readonly mappedDocuments = new Map<string, MappedDocument>();
   private readonly typingPauseTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly inFlightSyncs = new Map<string, Promise<void>>();
   private readonly retryTimers = new Set<ReturnType<typeof setTimeout>>();
   private readonly failedReads = new Set<string>();
   private prTextReads: PrTextReads = new Map();
@@ -61,6 +62,9 @@ export class LocalDrift implements vscode.Disposable {
     if (!filePath) return;
     const previous = this.mappedDocuments.get(filePath);
     if (this.matchesDocumentVersion(previous, pr.headSha, doc)) return;
+    if (typeof doc.version === 'number' && this.inFlightSyncs.has(this.inFlightSyncKey(filePath, pr.headSha, doc.version))) {
+      return;
+    }
     clearTimeout(this.typingPauseTimers.get(filePath));
     const timer = setTimeout(() => this.syncAfterTypingPause(filePath, doc), delayMs);
     this.typingPauseTimers.set(filePath, timer);
@@ -88,6 +92,10 @@ export class LocalDrift implements vscode.Disposable {
     );
   }
 
+  private inFlightSyncKey(filePath: string, headSha: string, docVersion: number): string {
+    return `${filePath}\0${headSha}\0${this.generation}\0${docVersion}`;
+  }
+
   private async syncWith(
     filePath: string,
     readText: () => string,
@@ -107,7 +115,12 @@ export class LocalDrift implements vscode.Disposable {
       if (docVersion !== undefined) previous.docVersion = docVersion;
       return;
     }
-    await this.remap(pr, filePath, text, docVersion, previous);
+    const key = docVersion !== undefined ? this.inFlightSyncKey(filePath, pr.headSha, docVersion) : undefined;
+    const promise = this.remap(pr, filePath, text, docVersion).finally(() => {
+      if (key && this.inFlightSyncs.get(key) === promise) this.inFlightSyncs.delete(key);
+    });
+    if (key) this.inFlightSyncs.set(key, promise);
+    await promise;
   }
 
   retryFailedReads(): void {
@@ -148,6 +161,7 @@ export class LocalDrift implements vscode.Disposable {
     for (const timer of this.retryTimers) clearTimeout(timer);
     this.retryTimers.clear();
     this.mappedDocuments.clear();
+    this.inFlightSyncs.clear();
     this.failedReads.clear();
     this.prTextReads = new Map();
     this.prLinesCache = new Map();
@@ -167,27 +181,37 @@ export class LocalDrift implements vscode.Disposable {
     pr: PrContext,
     filePath: string,
     text: string,
-    docVersion: number | undefined,
-    previous: MappedDocument | undefined
+    docVersion: number | undefined
   ) {
     const generation = this.generation;
     const prText = await this.prText(pr, filePath);
     // Cleared (suspended) or a newer head took over meanwhile.
     if (generation !== this.generation || this.isNoLongerHead(pr.headSha)) return;
-    if (prText === undefined) {
-      // Unreadable for now: lines pass through until the retry delay lets the next sync read again.
-      this.dropMap(filePath, previous);
+    const latest = this.mappedDocuments.get(filePath);
+    // Never let an older in-flight sync overwrite or drop a map already advanced to a newer doc.version.
+    if (
+      docVersion !== undefined &&
+      latest?.headSha === pr.headSha &&
+      latest.docVersion !== undefined &&
+      docVersion < latest.docVersion
+    ) {
       return;
     }
-    const latest = this.mappedDocuments.get(filePath);
+    if (prText === undefined) {
+      // Unreadable for now: lines pass through until the retry delay lets the next sync read again.
+      this.dropMap(filePath, latest);
+      return;
+    }
     if (latest && latest.headSha === pr.headSha && latest.text === text) {
-      if (docVersion !== undefined) latest.docVersion = docVersion;
+      if (docVersion !== undefined && (latest.docVersion === undefined || docVersion > latest.docVersion)) {
+        latest.docVersion = docVersion;
+      }
       return;
     }
     const prLines = prText === text ? undefined : this.cachedPrLines(pr.headSha, filePath, prText);
     const map = buildLineMap(prText, text, undefined, prLines);
     this.mappedDocuments.set(filePath, { headSha: pr.headSha, text, docVersion, map });
-    if (map || previous?.map) this.deps.onChanged(filePath);
+    if (map || latest?.map) this.deps.onChanged(filePath);
   }
 
   private cachedPrLines(headSha: string, filePath: string, prText: string): readonly string[] {

@@ -132,7 +132,7 @@ export class FileOpener implements vscode.Disposable {
       if (baseUri) void this.baseProvider?.provideTextDocumentContent(baseUri).catch(() => undefined);
       const document = await this.openOrWarn(filePath);
       if (!document) return false;
-      await this.session.drift.sync(document);
+      void this.session.drift.sync(document).catch(() => undefined);
       const { prRange, afterShow } = prepare(document);
       const jumpRange = this.editorRangeOf(filePath, prRange);
       const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
