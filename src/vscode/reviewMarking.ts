@@ -61,6 +61,55 @@ export class ReviewMarking {
     await this.updateFiles(reviewed, clicked, selected);
   }
 
+  async setUnitReviewed(unit: import('../core/types').WalkthroughUnit, reviewed: boolean): Promise<void> {
+    await this.markUnitsReviewed([unit], reviewed);
+  }
+
+  async markUnitsReviewed(
+    units: readonly import('../core/types').WalkthroughUnit[],
+    reviewed: boolean
+  ): Promise<void> {
+    if (units.length === 0) return;
+    const reviewKey = this.session.reviewKey();
+    const byFile = new Map<string, LineRange[] | undefined>();
+    for (const unit of units) {
+      if (unit.changedRanges.length === 0) {
+        byFile.set(unit.filePath, undefined);
+        continue;
+      }
+      const existing = byFile.get(unit.filePath);
+      if (existing === undefined && byFile.has(unit.filePath)) continue;
+      byFile.set(unit.filePath, [...(existing ?? []), ...unit.changedRanges]);
+    }
+
+    const filePaths = [...byFile.keys()];
+    this.session.recordFilesEdited(filePaths);
+    const pr = this.session.pr;
+    await this.applyChange(filePaths, async () => {
+      if (reviewed) {
+        const entries = filePaths.map((filePath) => ({
+          filePath,
+          ranges: byFile.get(filePath),
+          file: pr?.files.get(filePath),
+        }));
+        await this.session.store.setFilesReviewed(reviewKey, true, entries);
+        return;
+      }
+      // Unmarking specific unit ranges: subtract only those ranges from each file.
+      for (const filePath of filePaths) {
+        const ranges = byFile.get(filePath);
+        const file = pr?.files.get(filePath);
+        if (!ranges) {
+          await this.session.store.setFilesReviewed(reviewKey, false, [{ filePath, file }]);
+          continue;
+        }
+        for (const range of ranges) {
+          await this.session.store.toggleFileRange(reviewKey, filePath, range, file);
+        }
+      }
+    });
+  }
+
   private async updateFiles(
     forcedReviewed: boolean | undefined,
     clicked?: ReviewTarget,

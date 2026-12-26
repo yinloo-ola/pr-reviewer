@@ -132,7 +132,7 @@ function subtractSortedFromOneRange(target: LineRange, removed: readonly LineRan
 }
 
 // Both inputs must be sorted and non-overlapping; linear in the number of ranges.
-function subtractSortedRanges(targets: readonly LineRange[], removed: readonly LineRange[]): LineRange[] {
+export function subtractSortedRanges(targets: readonly LineRange[], removed: readonly LineRange[]): LineRange[] {
   const remaining: LineRange[] = [];
   let firstCandidate = 0;
   for (const target of targets) {

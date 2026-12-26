@@ -24,6 +24,84 @@ export type PrFileClassification =
   | 'deletions-only'
   | 'patch-omitted';
 
+export type TriageTier = 'must' | 'review' | 'skip';
+export type TriageSource = 'rule' | 'ai';
+export type PrWalkthroughShape = 'flow' | 'refactor' | 'themes';
+
+export interface TriageRange extends LineRange {
+  tier: TriageTier;
+  reason: string;
+  source: TriageSource;
+  confidence?: number;
+}
+
+export interface AiDraftComment {
+  id: string;
+  filePath: string;
+  line: number;
+  body: string;
+  severity?: 'risk' | 'suggestion';
+}
+
+export interface WalkthroughUnit {
+  id: string;
+  filePath: string;
+  symbol: string;
+  shortLabel: string;
+  range: LineRange;
+  changedRanges: LineRange[];
+  tier: TriageTier;
+  reason: string;
+  detail?: string;
+  source: TriageSource;
+  confidence?: number;
+  isMain?: boolean;
+  related?: string[];
+  triageRanges: TriageRange[];
+  isStale?: boolean;
+}
+
+export interface PrWalkthroughGuideUnitV1 {
+  id?: string;
+  filePath: string;
+  symbol: string;
+  startLine: number;
+  endLine: number;
+  tier: TriageTier;
+  confidence?: number;
+  reason: string;
+  detail?: string;
+  isMain?: boolean;
+  related?: string[];
+  ranges?: Array<{
+    startLine: number;
+    endLine: number;
+    tier: TriageTier;
+    confidence?: number;
+    reason: string;
+  }>;
+}
+
+export interface PrWalkthroughGuideV1 {
+  schemaVersion: 1;
+  headSha: string;
+  shape?: PrWalkthroughShape;
+  summary?: string;
+  units: PrWalkthroughGuideUnitV1[];
+  draftComments?: AiDraftComment[];
+}
+
+export interface WalkthroughPlan {
+  prKey: string;
+  headSha: string;
+  source: 'rules' | 'ai';
+  shape?: PrWalkthroughShape;
+  summary?: string;
+  guideStale?: boolean;
+  units: WalkthroughUnit[];
+  draftComments: AiDraftComment[];
+}
+
 export interface PrFileDiff {
   filePath: string;
   status: 'added' | 'modified' | 'removed' | 'renamed' | string;
@@ -36,6 +114,8 @@ export interface PrFileDiff {
   blobSha?: string;
   /** Short hash of patch (when present) or non-patch identity fields, distinguishing shifted line numbers. */
   patchHash?: string;
+  /** Stage-1 deterministic triage ranges computed from file metadata and patch hunks. */
+  ruleTriage?: TriageRange[];
 }
 
 export interface PrSummary {
@@ -97,6 +177,7 @@ export interface PrReviewState {
   wholeFileReviewed: Record<string, boolean>;
   fileFingerprints?: Record<string, PrFileFingerprint>;
   pendingComments: PendingComment[];
+  dismissedAiDrafts?: string[];
 }
 
 export interface PrCommentEntry {

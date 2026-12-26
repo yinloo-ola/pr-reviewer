@@ -3,6 +3,7 @@ import * as vscode from 'vscode';
 import { isInlineThread } from '../core/githubClient';
 import type { MappedLineRange } from '../core/lineMap';
 import type {
+  AiDraftComment,
   FileReviewSummary,
   LineRange,
   PrCommentsSnapshot,
@@ -10,9 +11,115 @@ import type {
   PrGeneralComment,
   PrReviewThread,
   ReviewStatus,
+  TriageTier,
+  WalkthroughPlan,
+  WalkthroughUnit,
 } from '../core/types';
 import { truncatePreview } from './commentHost';
 import { rangesSignature } from './decorations';
+import type { UnitProgressInfo } from './walkthroughEditorUi';
+
+export type SidebarViewMode = 'walkthrough' | 'files';
+type WalkthroughGroupKey = 'must' | 'review' | 'skip' | 'done';
+
+const WALKTHROUGH_GROUP_LABELS: Record<WalkthroughGroupKey, string> = {
+  must: 'Must Review',
+  review: 'Review',
+  skip: 'Safe to Skip',
+  done: 'Reviewed',
+};
+
+const WALKTHROUGH_GROUP_ORDER: WalkthroughGroupKey[] = ['must', 'review', 'skip', 'done'];
+
+function walkthroughGroupCollapsibleState(key: WalkthroughGroupKey): vscode.TreeItemCollapsibleState {
+  if (key === 'skip' || key === 'done') return vscode.TreeItemCollapsibleState.Collapsed;
+  return vscode.TreeItemCollapsibleState.Expanded;
+}
+
+function walkthroughGroupIcon(key: WalkthroughGroupKey): vscode.ThemeIcon {
+  if (key === 'must') return new vscode.ThemeIcon('flame', new vscode.ThemeColor('prReview.mustReviewForeground'));
+  if (key === 'review') return new vscode.ThemeIcon('warning', new vscode.ThemeColor('prReview.unreviewedForeground'));
+  if (key === 'skip') return new vscode.ThemeIcon('pass', new vscode.ThemeColor('prReview.safeToSkipForeground'));
+  return new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
+}
+
+export class TriageGroupNode extends vscode.TreeItem {
+  constructor(
+    public readonly groupKey: WalkthroughGroupKey,
+    public readonly units: WalkthroughUnit[]
+  ) {
+    super(`${WALKTHROUGH_GROUP_LABELS[groupKey]} (${units.length})`, walkthroughGroupCollapsibleState(groupKey));
+    this.id = `triageGroup:${groupKey}`;
+    this.contextValue = groupKey === 'skip' ? 'triageGroupSkip' : 'triageGroup';
+    this.iconPath = walkthroughGroupIcon(groupKey);
+  }
+}
+
+function unitIcon(unit: WalkthroughUnit, progress: UnitProgressInfo): vscode.ThemeIcon {
+  if (progress.isReviewed) return new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
+  if (unit.isMain) return new vscode.ThemeIcon('star-full', new vscode.ThemeColor('prReview.mustReviewForeground'));
+  if (progress.reviewedLines > 0) {
+    return new vscode.ThemeIcon('warning', new vscode.ThemeColor('editorWarning.foreground'));
+  }
+  return new vscode.ThemeIcon('circle-outline', new vscode.ThemeColor('descriptionForeground'));
+}
+
+function unitContextValue(progress: UnitProgressInfo): string {
+  if (progress.isReviewed) return 'reviewUnitReviewed';
+  if (progress.reviewedLines > 0) return 'reviewUnitPartial';
+  return 'reviewUnitUnreviewed';
+}
+
+function unitTierLabel(tier: TriageTier): string {
+  if (tier === 'must') return 'Must Review';
+  if (tier === 'skip') return 'Safe to Skip';
+  return 'Review';
+}
+
+function formatUnitTooltip(unit: WalkthroughUnit, progress: UnitProgressInfo): vscode.MarkdownString {
+  const confNote =
+    unit.source === 'ai' && unit.confidence !== undefined
+      ? ` · AI ${Math.round(unit.confidence * 100)}%`
+      : unit.source === 'rule'
+        ? ' · Deterministic rule'
+        : '';
+  const staleNote = unit.isStale ? ' *(guide outdated for current head)*' : '';
+  const lines = [
+    `**${unit.symbol}** — ${unitTierLabel(unit.tier)}${confNote}${staleNote}`,
+    '',
+    `\`${unit.filePath}\` · ${progress.reviewedLines}/${progress.totalLines} lines reviewed`,
+    '',
+    unit.reason,
+  ];
+  if (unit.detail) lines.push('', unit.detail);
+  if (unit.related && unit.related.length > 0) lines.push('', `_Related:_ ${unit.related.join(', ')}`);
+  return new vscode.MarkdownString(lines.join('\n'));
+}
+
+export class WalkthroughUnitNode extends vscode.TreeItem {
+  constructor(
+    public readonly unit: WalkthroughUnit,
+    progress: UnitProgressInfo,
+    draftCount: number,
+    threadCount: number
+  ) {
+    super(unit.shortLabel, vscode.TreeItemCollapsibleState.None);
+    this.id = `unit:${unit.id}`;
+    this.contextValue = unitContextValue(progress);
+    this.iconPath = unitIcon(unit, progress);
+    const fileBase = path.posix.basename(unit.filePath);
+    const linePart = progress.totalLines > 0 ? ` · ${progress.reviewedLines}/${progress.totalLines}` : '';
+    const draftPart = draftCount > 0 ? ` · ✦ ${draftCount}` : '';
+    const commentPart = commentBadgeText(threadCount);
+    this.description = `${fileBase}${linePart}${draftPart}${commentPart}`;
+    this.tooltip = formatUnitTooltip(unit, progress);
+    this.command = {
+      command: 'prReview.openWalkthroughUnit',
+      title: 'Open Review Unit',
+      arguments: [unit.id],
+    };
+  }
+}
 
 const ZERO_LINE_LABELS: Record<Exclude<PrFileClassification, 'diff'>, string> = {
   removed: 'deleted',
@@ -314,7 +421,16 @@ export class FolderNode extends vscode.TreeItem {
   }
 }
 
-type TreeNode = GroupNode | GeneralCommentsGroupNode | FolderNode | FileNode | RangeNode | ReviewThreadNode | GeneralCommentNode;
+type TreeNode =
+  | GroupNode
+  | TriageGroupNode
+  | WalkthroughUnitNode
+  | GeneralCommentsGroupNode
+  | FolderNode
+  | FileNode
+  | RangeNode
+  | ReviewThreadNode
+  | GeneralCommentNode;
 
 function pathBelow(dir: string, filePath: string): string {
   return dir ? filePath.slice(dir.length + 1) : filePath;
@@ -440,10 +556,38 @@ interface TreeDriftAdapter {
   ensureFileMapped(filePath: string): Promise<void>;
 }
 
+interface TreeWalkthroughAdapter {
+  getEffectiveViewMode(): SidebarViewMode;
+  ensurePlan(): Promise<WalkthroughPlan | undefined>;
+  unitProgress(unit: WalkthroughUnit): UnitProgressInfo;
+  onWalkthroughLoaded(plan: WalkthroughPlan, reviewedUnits: number, criticalLeft: number): void;
+}
+
+function countDraftsInUnit(unit: WalkthroughUnit, drafts: readonly AiDraftComment[]): number {
+  let count = 0;
+  for (const draft of drafts) {
+    if (draft.filePath === unit.filePath && draft.line >= unit.range.startLine && draft.line <= unit.range.endLine) {
+      count++;
+    }
+  }
+  return count;
+}
+
+function countThreadsInUnit(unit: WalkthroughUnit, threads: readonly PrReviewThread[]): number {
+  let count = 0;
+  for (const thread of threads) {
+    const line = thread.line ?? thread.originalLine;
+    if (line !== undefined && line >= unit.range.startLine && line <= unit.range.endLine) count++;
+  }
+  return count;
+}
+
 export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   private readonly _onDidChangeTreeData = new vscode.EventEmitter<TreeNode | undefined | void>();
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private cachedGroups: GroupNode[] = [];
+  private cachedTriageGroups: TriageGroupNode[] = [];
+  private activeWalkthroughDrafts: readonly AiDraftComment[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
   private threadsByFile = new Map<string, PrReviewThread[]>();
   private folderThreadCounts = new Map<string, number>();
@@ -457,11 +601,12 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     private readonly getSummaries: () => Promise<FileReviewSummary[]>,
     private readonly onLoaded: (summaries: readonly FileReviewSummary[]) => void,
     private readonly drift: TreeDriftAdapter,
-    private readonly getPrComments: () => PrCommentsSnapshot | undefined = () => undefined
+    private readonly getPrComments: () => PrCommentsSnapshot | undefined = () => undefined,
+    private readonly walkthrough?: TreeWalkthroughAdapter
   ) {}
 
   get hasLoaded(): boolean {
-    return this.cachedGroups.length > 0;
+    return this.cachedGroups.length > 0 || this.cachedTriageGroups.length > 0;
   }
 
   isExpanding(filePath: string): boolean {
@@ -474,6 +619,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
 
   clearCache(): void {
     this.cachedGroups = [];
+    this.cachedTriageGroups = [];
+    this.activeWalkthroughDrafts = [];
     this.wholePrFolderProgress.clear();
     this.threadsByFile.clear();
     this.folderThreadCounts.clear();
@@ -483,6 +630,10 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   refreshForFile(updatedSummary: FileReviewSummary, { onlyIfDisplayChanged = false } = {}): void {
+    if (this.cachedTriageGroups.length > 0) {
+      if (!onlyIfDisplayChanged) this._onDidChangeTreeData.fire();
+      return;
+    }
     const isUpdatedFile = (file: FileReviewSummary) => file.filePath === updatedSummary.filePath;
     const unchangedGroup = this.cachedGroups.find(
       (group) => group.status === updatedSummary.status && group.files.some(isUpdatedFile)
@@ -518,7 +669,8 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
-    if (!element) return this.loadStatusGroups();
+    if (!element) return this.loadRootNodes();
+    if (element instanceof TriageGroupNode) return this.walkthroughChildren(element);
     if (element instanceof GroupNode) return this.childrenOf(element.status, '', element.files);
     if (element instanceof GeneralCommentsGroupNode) {
       return element.comments.map((comment) => new GeneralCommentNode(comment));
@@ -526,6 +678,16 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     if (element instanceof FolderNode) return this.childrenOf(element.status, element.folderPath, element.files);
     if (element instanceof FileNode) return this.fileChildren(element);
     return [];
+  }
+
+  private walkthroughChildren(group: TriageGroupNode): TreeNode[] {
+    if (!this.walkthrough) return [];
+    return group.units.map((unit) => {
+      const progress = this.walkthrough!.unitProgress(unit);
+      const draftCount = countDraftsInUnit(unit, this.activeWalkthroughDrafts);
+      const threadCount = countThreadsInUnit(unit, this.threadsByFile.get(unit.filePath) ?? []);
+      return new WalkthroughUnitNode(unit, progress, draftCount, threadCount);
+    });
   }
 
   private async fileChildren(node: FileNode): Promise<TreeNode[]> {
@@ -550,16 +712,62 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     }
   }
 
-  private async loadStatusGroups(): Promise<TreeNode[]> {
+  private async loadRootNodes(): Promise<TreeNode[]> {
     const summaries = await this.getSummaries();
     const prComments = this.getPrComments();
+    this.threadsByFile = groupThreadsByFile(prComments);
+    this.folderThreadCounts = countFolderThreads(this.threadsByFile);
+
+    if (this.walkthrough) {
+      const plan = await this.walkthrough.ensurePlan();
+      if (plan && plan.units.length > 0 && this.walkthrough.getEffectiveViewMode() === 'walkthrough') {
+        return this.buildWalkthroughRoot(plan, prComments);
+      }
+    }
+    return this.buildFilesRoot(summaries, prComments);
+  }
+
+  private buildWalkthroughRoot(plan: WalkthroughPlan, prComments: PrCommentsSnapshot | undefined): TreeNode[] {
+    this.cachedGroups = [];
+    this.shownFileNodes.clear();
+    this.latestSummaries.clear();
+    this.lastDisplaySigByFile.clear();
+    this.activeWalkthroughDrafts = plan.draftComments;
+
+    const buckets: Record<WalkthroughGroupKey, WalkthroughUnit[]> = {
+      must: [],
+      review: [],
+      skip: [],
+      done: [],
+    };
+    for (const unit of plan.units) {
+      const progress = this.walkthrough!.unitProgress(unit);
+      if (progress.isReviewed) buckets.done.push(unit);
+      else buckets[unit.tier].push(unit);
+    }
+
+    this.cachedTriageGroups = [];
+    for (const key of WALKTHROUGH_GROUP_ORDER) {
+      if (buckets[key].length > 0) this.cachedTriageGroups.push(new TriageGroupNode(key, buckets[key]));
+    }
+
+    const reviewedCount = buckets.done.length;
+    const criticalLeft = buckets.must.length + buckets.review.length;
+    this.walkthrough!.onWalkthroughLoaded(plan, reviewedCount, criticalLeft);
+
+    const generalComments = prComments?.generalComments ?? [];
+    if (generalComments.length === 0) return this.cachedTriageGroups;
+    return [...this.cachedTriageGroups, new GeneralCommentsGroupNode(generalComments)];
+  }
+
+  private buildFilesRoot(summaries: FileReviewSummary[], prComments: PrCommentsSnapshot | undefined): TreeNode[] {
+    this.cachedTriageGroups = [];
+    this.activeWalkthroughDrafts = [];
     this.lastDisplaySigByFile.clear();
     this.shownFileNodes.clear();
     this.latestSummaries.clear();
     this.cachedGroups = groupByStatus(summaries);
     this.wholePrFolderProgress = countFolderProgress(summaries);
-    this.threadsByFile = groupThreadsByFile(prComments);
-    this.folderThreadCounts = countFolderThreads(this.threadsByFile);
     this.onLoaded(summaries);
     const generalComments = prComments?.generalComments ?? [];
     if (generalComments.length === 0) return this.cachedGroups;

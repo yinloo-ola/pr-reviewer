@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { classifyFileRuleTriage } from './triageRules';
 import type { PrFileClassification, PrFileDiff } from './types';
 
 export interface GitHubPullFileDto {
@@ -50,13 +51,13 @@ export function parseHunks(patch?: string): DiffHunk[] {
   return hunks;
 }
 
-export function parsePatchLineSets(patch?: string): {
+function parseLineSetsFromHunks(hunks: readonly DiffHunk[]): {
   changedLines: Set<number>;
   commentableLines: Set<number>;
 } {
   const changedLines = new Set<number>();
   const commentableLines = new Set<number>();
-  for (const hunk of parseHunks(patch)) {
+  for (const hunk of hunks) {
     let rightLine = hunk.newStart;
     for (const line of hunk.body) {
       const isAddition = line.startsWith('+');
@@ -69,6 +70,13 @@ export function parsePatchLineSets(patch?: string): {
     }
   }
   return { changedLines, commentableLines };
+}
+
+export function parsePatchLineSets(patch?: string): {
+  changedLines: Set<number>;
+  commentableLines: Set<number>;
+} {
+  return parseLineSetsFromHunks(parseHunks(patch));
 }
 
 function hasChangedLines(file: GitHubPullFileDto): boolean {
@@ -93,16 +101,21 @@ function computePatchHash(file: GitHubPullFileDto, previousPath?: string): strin
 }
 
 export function classifyPrFile(file: GitHubPullFileDto): PrFileDiff {
-  const { changedLines, commentableLines } = parsePatchLineSets(file.patch);
+  const hunks = parseHunks(file.patch);
+  const { changedLines, commentableLines } = parseLineSetsFromHunks(hunks);
+  const filePath = toPosixPath(file.filename);
+  const classification = classify(file, changedLines.size);
+  const ruleTriage = classifyFileRuleTriage(filePath, classification, hunks, changedLines);
   const previousPath = file.previous_filename ? toPosixPath(file.previous_filename) : undefined;
   return {
-    filePath: toPosixPath(file.filename),
+    filePath,
     status: file.status,
-    classification: classify(file, changedLines.size),
+    classification,
     changedLines,
     commentableLines,
     ...(previousPath ? { previousPath } : {}),
     ...(file.sha ? { blobSha: file.sha } : {}),
     patchHash: computePatchHash(file, previousPath),
+    ...(ruleTriage.length > 0 ? { ruleTriage } : {}),
   };
 }

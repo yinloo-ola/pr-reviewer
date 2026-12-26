@@ -88,3 +88,53 @@ export function onDidChangeTabsIfSupported(listener: () => void): vscode.Disposa
   if (typeof tabGroups?.onDidChangeTabs !== 'function') return undefined;
   return tabGroups.onDidChangeTabs(() => listener());
 }
+
+export function registerCodeLensProviderIfSupported(
+  selector: vscode.DocumentSelector,
+  provider: vscode.CodeLensProvider
+): vscode.Disposable | undefined {
+  const languages = (vscode as Partial<typeof vscode>).languages;
+  if (typeof languages?.registerCodeLensProvider !== 'function') return undefined;
+  return languages.registerCodeLensProvider(selector, provider);
+}
+
+export function registerHoverProviderIfSupported(
+  selector: vscode.DocumentSelector,
+  provider: vscode.HoverProvider
+): vscode.Disposable | undefined {
+  const languages = (vscode as Partial<typeof vscode>).languages;
+  if (typeof languages?.registerHoverProvider !== 'function') return undefined;
+  return languages.registerHoverProvider(selector, provider);
+}
+
+export function createStatusBarItemIfSupported(
+  alignment?: vscode.StatusBarAlignment,
+  priority?: number
+): vscode.StatusBarItem | undefined {
+  const win = vscode.window as Partial<typeof vscode.window>;
+  if (typeof win.createStatusBarItem !== 'function') return undefined;
+  return win.createStatusBarItem(alignment, priority);
+}
+
+export function createFileSystemWatcherIfSupported(
+  globPattern: vscode.GlobPattern
+): vscode.FileSystemWatcher | undefined {
+  const workspaceApi = partialWorkspaceApi();
+  if (typeof workspaceApi.createFileSystemWatcher !== 'function') return undefined;
+  try {
+    return workspaceApi.createFileSystemWatcher(globPattern);
+  } catch {
+    return undefined;
+  }
+}
+
+export async function writeClipboardIfSupported(text: string): Promise<boolean> {
+  const clipboard = (vscode as Partial<typeof vscode>).env?.clipboard;
+  if (typeof clipboard?.writeText !== 'function') return false;
+  try {
+    await clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}

@@ -47,6 +47,7 @@ function copyOrCreateState(stored?: PrReviewState): PrReviewState {
     wholeFileReviewed: { ...(stored.wholeFileReviewed ?? {}) },
     fileFingerprints: { ...(stored.fileFingerprints ?? {}) },
     pendingComments: [...(stored.pendingComments ?? [])],
+    ...(stored.dismissedAiDrafts?.length ? { dismissedAiDrafts: [...stored.dismissedAiDrafts] } : {}),
   };
 }
 
@@ -58,6 +59,7 @@ function clearReviewMarks(state: PrReviewState): void {
   state.reviewedByFile = {};
   state.wholeFileReviewed = {};
   state.fileFingerprints = {};
+  delete state.dismissedAiDrafts;
 }
 
 function clearFileReviewMarks(state: PrReviewState, filePath: string): void {
@@ -421,4 +423,19 @@ export class ReviewStore {
       state.pendingComments = ids ? state.pendingComments.filter((comment) => !ids.has(comment.id)) : [];
     });
   }
+
+  getDismissedAiDrafts(key: string): ReadonlySet<string> {
+    const list = this.readAll()[key]?.dismissedAiDrafts;
+    return list && list.length > 0 ? new Set(list) : EMPTY_STRING_SET;
+  }
+
+  dismissAiDraft(key: string, draftId: string): Promise<void> {
+    return this.mutateState(key, (state) => {
+      const existing = state.dismissedAiDrafts ?? [];
+      if (existing.includes(draftId)) return;
+      state.dismissedAiDrafts = [...existing, draftId];
+    });
+  }
 }
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();

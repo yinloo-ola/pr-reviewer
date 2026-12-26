@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
-import type { LineRange } from '../core/types';
+import { intersectSortedRanges, mergeRanges, subtractSortedRanges } from '../core/rangeMath';
+import type { LineRange, TriageRange } from '../core/types';
 import { endOfLineRange, getAllOpenEditors, isDocumentClosed, lineLengthOf, wholeLinesRange } from './vscodeCompat';
 
 const UNREVIEWED_LABEL_TEXT = '  ← unreviewed';
@@ -8,6 +9,7 @@ interface EditorDecorationProvider {
   getReviewedRanges(filePath: string): readonly LineRange[];
   getUnreviewedRanges(filePath: string): readonly LineRange[];
   toEditorRanges(filePath: string, prRanges: readonly LineRange[]): readonly LineRange[];
+  getTriageRanges?(filePath: string): readonly TriageRange[];
 }
 
 // One range per block, ending past column 0 so RSCode (column-0 ends are exclusive) keeps the last line.
@@ -39,14 +41,14 @@ function createReviewedDecoration(): vscode.TextEditorDecorationType {
 }
 
 // A left-edge bar instead of inline text, which collided with GitLens blame annotations.
-function createUnreviewedLeftBarDecoration(): vscode.TextEditorDecorationType {
+function createLeftBarDecoration(bgColorId: string, fgColorId: string): vscode.TextEditorDecorationType {
   return vscode.window.createTextEditorDecorationType({
-    backgroundColor: new vscode.ThemeColor('prReview.unreviewedBackground'),
+    backgroundColor: new vscode.ThemeColor(bgColorId),
     isWholeLine: true,
-    borderColor: new vscode.ThemeColor('prReview.unreviewedForeground'),
+    borderColor: new vscode.ThemeColor(fgColorId),
     borderStyle: 'solid',
     borderWidth: '0 0 0 3px',
-    overviewRulerColor: new vscode.ThemeColor('prReview.unreviewedForeground'),
+    overviewRulerColor: new vscode.ThemeColor(fgColorId),
     overviewRulerLane: vscode.OverviewRulerLane.Right,
   });
 }
@@ -65,6 +67,8 @@ interface EditorDrawState {
   stateKey: string;
   reviewedSig?: string;
   unreviewedSig?: string;
+  mustSig?: string;
+  skipSig?: string;
   labelSig?: string;
 }
 
@@ -78,9 +82,36 @@ export function rangesSignature(ranges: readonly LineRange[]): string {
   return sig;
 }
 
+function partitionUnreviewedByTier(
+  unreviewedPr: readonly LineRange[],
+  triage: readonly TriageRange[] | undefined
+): { must: LineRange[]; review: LineRange[]; skip: LineRange[] } {
+  if (unreviewedPr.length === 0 || !triage || triage.length === 0) {
+    return { must: [], review: [...unreviewedPr], skip: [] };
+  }
+  const mustMask = mergeRanges(triage.filter((r) => r.tier === 'must'));
+  const skipMask = mergeRanges(triage.filter((r) => r.tier === 'skip'));
+  const must = intersectSortedRanges(unreviewedPr, mustMask);
+  const afterMust = must.length > 0 ? subtractSortedRanges(unreviewedPr, must) : [...unreviewedPr];
+  const skip = intersectSortedRanges(afterMust, skipMask);
+  const review = skip.length > 0 ? subtractSortedRanges(afterMust, skip) : afterMust;
+  return { must, review, skip };
+}
+
 export class DecorationManager implements vscode.Disposable {
   private readonly reviewedDecoration = createReviewedDecoration();
-  private readonly unreviewedDecoration = createUnreviewedLeftBarDecoration();
+  private readonly unreviewedDecoration = createLeftBarDecoration(
+    'prReview.unreviewedBackground',
+    'prReview.unreviewedForeground'
+  );
+  private readonly mustReviewDecoration = createLeftBarDecoration(
+    'prReview.mustReviewBackground',
+    'prReview.mustReviewForeground'
+  );
+  private readonly safeToSkipDecoration = createLeftBarDecoration(
+    'prReview.safeToSkipBackground',
+    'prReview.safeToSkipForeground'
+  );
   private readonly unreviewedLabelDecoration = createUnreviewedEndOfRangeLabel();
   private showUnreviewedLabel = false;
   private readonly filesWithAmberEnabled = new Set<string>();
@@ -141,6 +172,8 @@ export class DecorationManager implements vscode.Disposable {
       if (!cache) continue;
       if (cache.reviewedSig) editor.setDecorations(this.reviewedDecoration, []);
       if (cache.unreviewedSig) editor.setDecorations(this.unreviewedDecoration, []);
+      if (cache.mustSig) editor.setDecorations(this.mustReviewDecoration, []);
+      if (cache.skipSig) editor.setDecorations(this.safeToSkipDecoration, []);
       if (cache.labelSig) editor.setDecorations(this.unreviewedLabelDecoration, []);
       this.lastDrawnByEditorObject.delete(editor);
     }
@@ -149,6 +182,8 @@ export class DecorationManager implements vscode.Disposable {
   dispose(): void {
     this.reviewedDecoration.dispose();
     this.unreviewedDecoration.dispose();
+    this.mustReviewDecoration.dispose();
+    this.safeToSkipDecoration.dispose();
     this.unreviewedLabelDecoration.dispose();
   }
 
@@ -198,16 +233,36 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   private drawUnreviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
-    const unreviewed = this.provider.toEditorRanges(fileKey, this.provider.getUnreviewedRanges(fileKey));
-    const unreviewedSig = rangesSignature(unreviewed);
-    if (cache.unreviewedSig !== unreviewedSig) {
-      cache.unreviewedSig = unreviewedSig;
-      editor.setDecorations(this.unreviewedDecoration, oneRangePerBlock(editor.document, unreviewed));
+    const unreviewedPr = this.provider.getUnreviewedRanges(fileKey);
+    const { must: mustPr, review: reviewPr, skip: skipPr } = partitionUnreviewedByTier(
+      unreviewedPr,
+      this.provider.getTriageRanges?.(fileKey)
+    );
+    const reviewEd = this.provider.toEditorRanges(fileKey, reviewPr);
+    const mustEd = this.provider.toEditorRanges(fileKey, mustPr);
+    const skipEd = this.provider.toEditorRanges(fileKey, skipPr);
+
+    const reviewSig = rangesSignature(reviewEd);
+    if (cache.unreviewedSig !== reviewSig) {
+      cache.unreviewedSig = reviewSig;
+      editor.setDecorations(this.unreviewedDecoration, oneRangePerBlock(editor.document, reviewEd));
     }
-    const labelSig = this.showUnreviewedLabel ? unreviewedSig : '';
+    const mustSig = rangesSignature(mustEd);
+    if (cache.mustSig !== mustSig) {
+      cache.mustSig = mustSig;
+      editor.setDecorations(this.mustReviewDecoration, oneRangePerBlock(editor.document, mustEd));
+    }
+    const skipSig = rangesSignature(skipEd);
+    if (cache.skipSig !== skipSig) {
+      cache.skipSig = skipSig;
+      editor.setDecorations(this.safeToSkipDecoration, oneRangePerBlock(editor.document, skipEd));
+    }
+
+    const allUnreviewedEd = this.provider.toEditorRanges(fileKey, unreviewedPr);
+    const labelSig = this.showUnreviewedLabel ? rangesSignature(allUnreviewedEd) : '';
     if (cache.labelSig !== labelSig) {
       cache.labelSig = labelSig;
-      editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(editor.document, unreviewed));
+      editor.setDecorations(this.unreviewedLabelDecoration, this.labelRangesAtEndOf(editor.document, allUnreviewedEd));
     }
   }
 
@@ -221,6 +276,14 @@ export class DecorationManager implements vscode.Disposable {
     if (cache.unreviewedSig !== '') {
       cache.unreviewedSig = '';
       editor.setDecorations(this.unreviewedDecoration, []);
+    }
+    if (cache.mustSig !== '') {
+      cache.mustSig = '';
+      editor.setDecorations(this.mustReviewDecoration, []);
+    }
+    if (cache.skipSig !== '') {
+      cache.skipSig = '';
+      editor.setDecorations(this.safeToSkipDecoration, []);
     }
     if (cache.labelSig !== '') {
       cache.labelSig = '';

@@ -66,6 +66,11 @@ export async function resolveRepoRoot(cwd: string, runGit: GitRunner = defaultGi
   return runGit(cwd, ['rev-parse', '--show-toplevel']);
 }
 
+export async function resolveGitDir(repoRoot: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
+  const raw = await runGit(repoRoot, ['rev-parse', '--git-dir']);
+  return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+}
+
 export async function getLocalBranch(cwd: string, runGit: GitRunner = defaultGitRunner): Promise<string> {
   return runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
 }

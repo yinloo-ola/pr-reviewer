@@ -25,7 +25,13 @@ export class CommentWorkflow implements vscode.Disposable {
 
   constructor(
     private readonly session: ReviewSession,
-    private readonly loader: PrLoader
+    private readonly loader: PrLoader,
+    private readonly hooks: {
+      getAiDrafts?: () => readonly import('../core/types').AiDraftComment[];
+      getAiDraftById?: (draftId: string) => import('../core/types').AiDraftComment | undefined;
+      onAiDraftsChanged?: () => void;
+      countUnreviewedMustUnits?: () => number;
+    } = {}
   ) {
     this.host = new CommentHost({
       resolveFileKey: (documentOrUri) => session.fileKeyOf(documentOrUri),
@@ -34,6 +40,7 @@ export class CommentWorkflow implements vscode.Disposable {
       prToEditorLines: session.drift,
       getPendingComments: () => session.shownComments(),
       getPrComments: () => session.getPrComments(),
+      getAiDrafts: () => hooks.getAiDrafts?.() ?? [],
       onDeleteComment: (commentId, reviewKey) => session.store.removePendingComment(reviewKey, commentId),
     });
   }
@@ -41,6 +48,45 @@ export class CommentWorkflow implements vscode.Disposable {
   async add(reply?: vscode.CommentReply): Promise<void> {
     if (reply) await this.addReply(reply);
     else await this.addAtCursor();
+  }
+
+  async addAtLine(filePath: string, prLine: number): Promise<void> {
+    await this.loader.ensureDetected({ allowInteractiveAuth: true });
+    if (!this.isCommentable(filePath, prLine)) return;
+    const body = (await vscode.window.showInputBox({ prompt: `PR comment on ${filePath}:${prLine}` }))?.trim();
+    if (body) await this.save(filePath, prLine, body);
+  }
+
+  async acceptAiDraft(arg: unknown): Promise<void> {
+    const { aiDraftIdFromCommandArg } = await import('./commentHost');
+    const draftId = aiDraftIdFromCommandArg(arg);
+    if (!draftId) return;
+    const draft = this.hooks.getAiDraftById?.(draftId);
+    if (!draft) return;
+    const reviewKey = this.session.reviewKey();
+    const comment: PendingComment = {
+      id: randomUUID(),
+      filePath: draft.filePath,
+      line: draft.line,
+      body: draft.body,
+    };
+    await this.session.store.addPendingComment(reviewKey, comment);
+    await this.session.store.dismissAiDraft(reviewKey, draft.id);
+    this.hooks.onAiDraftsChanged?.();
+    this.host.syncAll();
+    vscode.window.showInformationMessage(
+      `Accepted AI draft on ${draft.filePath}:L${draft.line} into pending comments. Send it with Submit Review.`
+    );
+  }
+
+  async dismissAiDraft(arg: unknown): Promise<void> {
+    const { aiDraftIdFromCommandArg } = await import('./commentHost');
+    const draftId = aiDraftIdFromCommandArg(arg);
+    if (!draftId) return;
+    const reviewKey = this.session.reviewKey();
+    await this.session.store.dismissAiDraft(reviewKey, draftId);
+    this.hooks.onAiDraftsChanged?.();
+    this.host.syncAll();
   }
 
   async deleteFromThread(threadComment: unknown): Promise<void> {
@@ -197,6 +243,15 @@ export class CommentWorkflow implements vscode.Disposable {
     const pending = this.session.store.getState(reviewKey).pendingComments;
     const outsideDiff = findCommentsOutsideDiff(pr, pending);
     if (outsideDiff.length > 0) return this.resolveCommentsOutsideDiff(reviewKey, pr, outsideDiff);
+    const unreviewedMust = this.hooks.countUnreviewedMustUnits?.() ?? 0;
+    if (unreviewedMust > 0) {
+      const proceed = await vscode.window.showWarningMessage(
+        `${unreviewedMust} "Must Review" item(s) are still unreviewed in PR #${pr.pullNumber}. Continue submitting?`,
+        'Continue',
+        'Cancel'
+      );
+      if (proceed !== 'Continue') return;
+    }
     const verdict = await askVerdict(pr);
     if (!verdict) return;
     if (verdict.event === 'COMMENT' && pending.length === 0 && !verdict.summary) {

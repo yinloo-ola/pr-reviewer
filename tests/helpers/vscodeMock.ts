@@ -6,6 +6,7 @@ export interface MockOptions {
   withComments?: boolean;
   withDiffView?: boolean;
   withTreeVisibility?: boolean;
+  withWalkthroughUi?: boolean;
   initialTreeVisible?: boolean;
   appName?: string;
   initialWorkspaceState?: Record<string, unknown>;
@@ -16,12 +17,24 @@ export interface MockOptions {
 export interface MockState {
   commands: Map<string, (...args: any[]) => any>;
   contexts: Map<string, any>;
+  nextInfoButton?: string;
   nextWarningButton?: string;
   nextErrorButton?: string;
   treeProviders: Map<string, any>;
   createdTreeViews: Map<string, any>;
   configListeners: Array<(e: any) => any>;
   openedExternalUrls: string[];
+  clipboardWrites: string[];
+  codeLensProviders: any[];
+  hoverProviders: any[];
+  statusBarItems: any[];
+  fileWatchers: Array<{
+    pattern: any;
+    disposed: boolean;
+    fireCreate: () => void;
+    fireChange: () => void;
+    fireDelete: () => void;
+  }>;
   decorationsByEditor: WeakMap<any, Map<any, any[]>>;
   createdDecorationTypes: any[];
   inputBoxQueue: Array<string | undefined>;
@@ -85,6 +98,11 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     createdTreeViews: new Map(),
     configListeners: [],
     openedExternalUrls: [],
+    clipboardWrites: [],
+    codeLensProviders: [],
+    hoverProviders: [],
+    statusBarItems: [],
+    fileWatchers: [],
     decorationsByEditor: new WeakMap(),
     createdDecorationTypes: [],
     inputBoxQueue: [],
@@ -322,7 +340,9 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
       },
       showInformationMessage(msg: string) {
         state.infoMessages.push(msg);
-        return Promise.resolve(undefined);
+        const choice = state.nextInfoButton;
+        state.nextInfoButton = undefined;
+        return Promise.resolve(choice);
       },
       showWarningMessage(msg: string) {
         state.warningMessages.push(msg);
@@ -343,6 +363,15 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         state.openedExternalUrls.push(String(uri));
         return true;
       },
+      ...(options.withWalkthroughUi
+        ? {
+            clipboard: {
+              writeText: async (text: string) => {
+                state.clipboardWrites.push(text);
+              },
+            },
+          }
+        : {}),
     },
     workspace: {
       getConfiguration(section: string) {
@@ -453,6 +482,79 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         state.tabChangeListeners.push(listener);
         return { dispose: () => {} };
       },
+    };
+  }
+
+  if (options.withWalkthroughUi) {
+    vscodeMock.StatusBarAlignment = { Left: 1, Right: 2 };
+    vscodeMock.CodeLens = class CodeLens {
+      constructor(
+        public readonly range: any,
+        public readonly command?: any
+      ) {}
+    };
+    vscodeMock.Hover = class Hover {
+      constructor(public readonly contents: any) {}
+    };
+    vscodeMock.languages = {
+      registerCodeLensProvider(_selector: any, provider: any) {
+        state.codeLensProviders.push(provider);
+        return { dispose: () => {} };
+      },
+      registerHoverProvider(_selector: any, provider: any) {
+        state.hoverProviders.push(provider);
+        return { dispose: () => {} };
+      },
+    };
+    vscodeMock.window.createStatusBarItem = () => {
+      const item = {
+        text: '',
+        tooltip: '',
+        command: undefined as any,
+        visible: false,
+        disposed: false,
+        show() {
+          item.visible = true;
+        },
+        hide() {
+          item.visible = false;
+        },
+        dispose() {
+          item.visible = false;
+          item.disposed = true;
+        },
+      };
+      state.statusBarItems.push(item);
+      return item;
+    };
+    vscodeMock.workspace.createFileSystemWatcher = (pattern: any) => {
+      const onCreate: Array<() => void> = [];
+      const onChange: Array<() => void> = [];
+      const onDelete: Array<() => void> = [];
+      const watcher = {
+        pattern,
+        disposed: false,
+        onDidCreate: (fn: () => void) => {
+          onCreate.push(fn);
+          return { dispose: () => {} };
+        },
+        onDidChange: (fn: () => void) => {
+          onChange.push(fn);
+          return { dispose: () => {} };
+        },
+        onDidDelete: (fn: () => void) => {
+          onDelete.push(fn);
+          return { dispose: () => {} };
+        },
+        fireCreate: () => onCreate.forEach((fn) => fn()),
+        fireChange: () => onChange.forEach((fn) => fn()),
+        fireDelete: () => onDelete.forEach((fn) => fn()),
+        dispose: () => {
+          watcher.disposed = true;
+        },
+      };
+      state.fileWatchers.push(watcher);
+      return watcher;
     };
   }
 

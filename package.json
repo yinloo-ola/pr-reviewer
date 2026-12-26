@@ -32,6 +32,9 @@
     "onView:prReview.reviewTree",
     "onCommand:prReview.markReviewed",
     "onCommand:prReview.addComment",
+    "onCommand:prReview.addCommentAtLine",
+    "onCommand:prReview.acceptAiDraft",
+    "onCommand:prReview.dismissAiDraft",
     "onCommand:prReview.managePendingComments",
     "onCommand:prReview.submitReview",
     "onCommand:prReview.selectPr",
@@ -44,7 +47,14 @@
     "onCommand:prReview.markFileUnreviewed",
     "onCommand:prReview.deleteThreadComment",
     "onCommand:prReview.toggleDiffView",
-    "onCommand:prReview.openPrOnGitHub"
+    "onCommand:prReview.openPrOnGitHub",
+    "onCommand:prReview.toggleViewMode",
+    "onCommand:prReview.triggerAiWalkthrough",
+    "onCommand:prReview.openWalkthroughUnit",
+    "onCommand:prReview.toggleUnitReviewed",
+    "onCommand:prReview.markUnitReviewedAndNext",
+    "onCommand:prReview.markSafeToSkipReviewed",
+    "onCommand:prReview.showUnitAiNote"
   ],
   "contributes": {
     "viewsContainers": {
@@ -72,6 +82,20 @@
       {
         "command": "prReview.addComment",
         "title": "PR Review: Add Inline Comment"
+      },
+      {
+        "command": "prReview.addCommentAtLine",
+        "title": "PR Review: Add Comment at Line"
+      },
+      {
+        "command": "prReview.acceptAiDraft",
+        "title": "Accept AI Draft into Pending Comments",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prReview.dismissAiDraft",
+        "title": "Dismiss AI Draft",
+        "icon": "$(close)"
       },
       {
         "command": "prReview.managePendingComments",
@@ -134,6 +158,39 @@
         "command": "prReview.openPrOnGitHub",
         "title": "PR Review: Open Pull Request on GitHub",
         "icon": "$(link-external)"
+      },
+      {
+        "command": "prReview.toggleViewMode",
+        "title": "PR Review: Toggle Walkthrough / Files View",
+        "icon": "$(list-tree)"
+      },
+      {
+        "command": "prReview.triggerAiWalkthrough",
+        "title": "PR Review: AI Walkthrough Prompt",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "prReview.openWalkthroughUnit",
+        "title": "PR Review: Open Walkthrough Unit"
+      },
+      {
+        "command": "prReview.toggleUnitReviewed",
+        "title": "PR Review: Toggle Unit Reviewed",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prReview.markUnitReviewedAndNext",
+        "title": "PR Review: Mark Unit Reviewed & Next",
+        "icon": "$(check)"
+      },
+      {
+        "command": "prReview.markSafeToSkipReviewed",
+        "title": "PR Review: Mark Safe-to-Skip Reviewed",
+        "icon": "$(check-all)"
+      },
+      {
+        "command": "prReview.showUnitAiNote",
+        "title": "PR Review: Show Unit Triage & AI Note"
       }
     ],
     "configuration": {
@@ -148,6 +205,21 @@
           "type": "boolean",
           "default": false,
           "description": "Show \"← unreviewed\" text at the end of unreviewed ranges, in addition to the amber bar."
+        },
+        "prReview.defaultViewMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "walkthrough",
+            "files"
+          ],
+          "default": "auto",
+          "description": "Default sidebar view: auto (switches to Walkthrough when an AI guide is present), walkthrough (function & triage groups), or files."
+        },
+        "prReview.aiCommand": {
+          "type": "string",
+          "default": "",
+          "description": "Optional local CLI command run by AI Walkthrough (placeholders: {prNumber}, {baseRef}, {headSha}, {guidePath}, {repoRoot}). When empty, copies the Antigravity IDE prompt to clipboard."
         }
       }
     },
@@ -168,24 +240,34 @@
     "menus": {
       "view/title": [
         {
-          "command": "prReview.openPrOnGitHub",
+          "command": "prReview.triggerAiWalkthrough",
           "when": "view == prReview.reviewTree",
-          "group": "navigation"
+          "group": "navigation@1"
         },
         {
-          "command": "prReview.selectPr",
+          "command": "prReview.toggleViewMode",
           "when": "view == prReview.reviewTree",
-          "group": "navigation"
+          "group": "navigation@2"
         },
         {
           "command": "prReview.refreshTree",
           "when": "view == prReview.reviewTree",
-          "group": "navigation"
+          "group": "navigation@3"
         },
         {
           "command": "prReview.submitReview",
           "when": "view == prReview.reviewTree",
-          "group": "navigation"
+          "group": "navigation@4"
+        },
+        {
+          "command": "prReview.selectPr",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
+        },
+        {
+          "command": "prReview.openPrOnGitHub",
+          "when": "view == prReview.reviewTree",
+          "group": "1_actions"
         },
         {
           "command": "prReview.managePendingComments",
@@ -223,6 +305,26 @@
           "command": "prReview.markFileUnreviewed",
           "when": "view == prReview.reviewTree && viewItem == reviewFilePartial",
           "group": "1_review"
+        },
+        {
+          "command": "prReview.toggleUnitReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^reviewUnit(Unreviewed|Partial|Reviewed)$/",
+          "group": "inline"
+        },
+        {
+          "command": "prReview.toggleUnitReviewed",
+          "when": "view == prReview.reviewTree && viewItem =~ /^reviewUnit(Unreviewed|Partial|Reviewed)$/ && !prReview.inlineInContextMenu",
+          "group": "1_review"
+        },
+        {
+          "command": "prReview.markSafeToSkipReviewed",
+          "when": "view == prReview.reviewTree && viewItem == triageGroupSkip",
+          "group": "inline"
+        },
+        {
+          "command": "prReview.markSafeToSkipReviewed",
+          "when": "view == prReview.reviewTree && viewItem == triageGroupSkip && !prReview.inlineInContextMenu",
+          "group": "1_review"
         }
       ],
       "comments/comment/title": [
@@ -230,6 +332,16 @@
           "command": "prReview.deleteThreadComment",
           "when": "commentController == fork-pr-reviewer && comment == pendingComment",
           "group": "inline"
+        },
+        {
+          "command": "prReview.acceptAiDraft",
+          "when": "commentController == fork-pr-reviewer && comment == aiDraftComment",
+          "group": "inline@1"
+        },
+        {
+          "command": "prReview.dismissAiDraft",
+          "when": "commentController == fork-pr-reviewer && comment == aiDraftComment",
+          "group": "inline@2"
         }
       ],
       "comments/commentThread/context": [
@@ -275,6 +387,42 @@
           "dark": "#d29922",
           "light": "#9a6700",
           "highContrast": "#e3b341"
+        }
+      },
+      {
+        "id": "prReview.mustReviewBackground",
+        "description": "Background of unreviewed high-priority Must Review lines.",
+        "defaults": {
+          "dark": "#f8514924",
+          "light": "#cf222e1f",
+          "highContrast": "#f8514933"
+        }
+      },
+      {
+        "id": "prReview.mustReviewForeground",
+        "description": "Left bar and scrollbar marker of unreviewed Must Review lines.",
+        "defaults": {
+          "dark": "#f85149",
+          "light": "#cf222e",
+          "highContrast": "#ff7b72"
+        }
+      },
+      {
+        "id": "prReview.safeToSkipBackground",
+        "description": "Background of unreviewed Safe to Skip mechanical lines.",
+        "defaults": {
+          "dark": "#8b949e1c",
+          "light": "#6e77811a",
+          "highContrast": "#8b949e2b"
+        }
+      },
+      {
+        "id": "prReview.safeToSkipForeground",
+        "description": "Left bar and scrollbar marker of unreviewed Safe to Skip lines.",
+        "defaults": {
+          "dark": "#8b949e",
+          "light": "#6e7781",
+          "highContrast": "#b1bac4"
         }
       }
     ]
