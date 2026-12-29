@@ -106,24 +106,23 @@ export class CallLinkFinder {
     return answer;
   }
 
-  /** `undefined`: this server has no call hierarchy here. */
-  private async outgoingCalls(
+  /**
+   * The calls made by the function at `position`; `undefined` when this server has no call hierarchy
+   * there. Asked once per place, and always right after preparing: VS Code keeps only the last 10
+   * hierarchies and answers nothing for older items.
+   */
+  private outgoingCalls(
     uri: vscode.Uri,
     position: vscode.Position
   ): Promise<vscode.CallHierarchyOutgoingCall[] | typeof UNAVAILABLE | undefined> {
-    const items = await this.lookup.ask<vscode.CallHierarchyItem[]>(uri, 'vscode.prepareCallHierarchy', uri, position);
-    if (items === UNAVAILABLE) return UNAVAILABLE;
-    return items?.[0] ? this.outgoingFrom(items[0]) : undefined;
-  }
-
-  private outgoingFrom(
-    item: vscode.CallHierarchyItem
-  ): Promise<vscode.CallHierarchyOutgoingCall[] | typeof UNAVAILABLE | undefined> {
-    return this.once('vscode.provideOutgoingCalls', item.uri, item.selectionRange.start, async () => {
+    return this.once('vscode.prepareCallHierarchy', uri, position, async () => {
+      const items = await this.lookup.ask<vscode.CallHierarchyItem[]>(uri, 'vscode.prepareCallHierarchy', uri, position);
+      if (items === UNAVAILABLE) return UNAVAILABLE;
+      if (!items?.[0]) return undefined;
       const calls = await this.lookup.ask<vscode.CallHierarchyOutgoingCall[]>(
-        item.uri,
+        items[0].uri,
         'vscode.provideOutgoingCalls',
-        item
+        items[0]
       );
       if (calls === UNAVAILABLE || !calls) return calls;
       const at = (call: vscode.CallHierarchyOutgoingCall) => call.fromRanges[0]?.start;
@@ -199,7 +198,7 @@ export class CallLinkFinder {
     item: vscode.CallHierarchyItem,
     found: Found
   ): Promise<void> {
-    const calls = await this.outgoingFrom(item);
+    const calls = await this.outgoingCalls(item.uri, item.selectionRange.start);
     if (calls === UNAVAILABLE) found.complete = false;
     else for (const call of calls ?? []) await this.addThrough(caller, targetOf(call.to), `${bareName(item.name)}()`, found);
   }

@@ -303,7 +303,7 @@ describe('call links: review findings', () => {
     expect(tinted()).toEqual([0]);
   });
 
-  test('asks again about calls when a slow server renames the rows', async () => {
+  test('looks up calls once, after a slow server has named its functions', async () => {
     let ready = false;
     const view = await open(
       {
@@ -314,22 +314,19 @@ describe('call links: review findings', () => {
       (api) => {
         definitions({ near: ['near.ts', 0], late: ['late.ts', 0] })(api);
         const { vscodeMock } = api;
-        // As VS Code does without a provider, so the answers count as complete and are cached.
-        vscodeMock.commands.registerCommand('vscode.prepareCallHierarchy', async () => []);
         vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async (uri: any) => {
           if (!ready || !uri.fsPath.endsWith('late.ts')) return [];
           return [{ name: '(T).late', kind: 11, range: new vscodeMock.Range(0, 0, 2, 1), children: [] }];
         });
       }
     );
-    const nested = async (late: string) =>
-      (await view.outline()).join('\n').includes(`main()\n  near()\n  ${late}`);
-    await view.found();
-    expect(await nested('late()')).toBe(true);
-    // The server has started by the time the empty answers are asked for again.
+    expect(view.header()).toContain('finding callers…');
+    // Started before the empty answers are asked for again.
+    await tick(500);
     ready = true;
-    for (let i = 0; i < 600 && !(await nested('(T).late()')); i++) await tick(10);
-    expect(await nested('(T).late()')).toBe(true);
+    await view.found();
+    expect((await view.outline()).join('\n')).toContain('main()\n  near()\n  (T).late()');
+    expect(view.asked).toEqual(['near', 'late']);
   }, 15_000);
 
   test('asks for implementations of a method that has no body, whatever its class is called', async () => {
@@ -358,5 +355,42 @@ describe('call links: review findings', () => {
     );
     await view.found();
     expect((await view.outline()).join('\n')).toContain('flush()\n  write() [via interface]');
+  });
+
+  // VS Code keeps only the last 10 prepared call hierarchies; older items answer nothing.
+  test('passes through an unchanged function after VS Code has forgotten its hierarchy item', async () => {
+    const others = Array.from({ length: 12 }, (_, i) => `other${i}`);
+    const files = {
+      'kept.ts': fn('helper', '  leaf();'),
+      'leaf.ts': fn('leaf', '  return V;'),
+      'main.ts': fn('main', '  helper(V);'),
+      'others.ts': others.flatMap((name) => fn(name, '  return V;')),
+    };
+    const places: Record<string, Target> = {
+      helper: ['kept.ts', 0],
+      leaf: ['leaf.ts', 0],
+      main: ['main.ts', 0],
+      ...Object.fromEntries(others.map((name, i) => [name, ['others.ts', i * 3] as Target])),
+    };
+    const calls: Record<string, string[]> = { main: ['helper'], helper: ['leaf'] };
+    let prepared = 0;
+    const view = await open(files, ({ vscodeMock, at, wordAt }) => {
+      const item = (name: string, session: number) => {
+        const { uri, range } = at(places[name]!);
+        return { name, uri, range, selectionRange: range, session };
+      };
+      vscodeMock.commands.registerCommand('vscode.prepareCallHierarchy', async (uri: any, position: any) => [
+        item(await wordAt(uri, position), ++prepared),
+      ]);
+      vscodeMock.commands.registerCommand('vscode.provideOutgoingCalls', async (from: any) => {
+        // `main` is slow, so the other functions are prepared before its callee is followed.
+        if (from.name === 'main') for (let i = 0; i < 200 && prepared - from.session < 11; i++) await tick(5);
+        if (prepared - from.session >= 10 && from.name !== 'main') return [];
+        return (calls[from.name] ?? []).map((name) => ({ to: item(name, from.session), fromRanges: [] }));
+      });
+      vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async () => []);
+    });
+    await view.found();
+    expect((await view.outline()).join('\n')).toContain('main()\n  leaf() [via helper()]');
   });
 });

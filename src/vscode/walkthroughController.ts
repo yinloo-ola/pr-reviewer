@@ -375,31 +375,33 @@ export class WalkthroughController implements vscode.Disposable {
     };
     try {
       let pending = [...textByFile.keys()].filter((filePath) => !this.serverSymbols.has(fileCacheKey(pr, filePath)));
-      let links: WalkthroughPlan['links'];
-      // A server that is still starting answers nothing, so empty answers get one more go, after
-      // the rows we do have are already nested.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        if (attempt > 0) {
-          if (pending.length === 0) return;
+      // Empty answers get one more go. The calls are looked up after that, once: a second round over
+      // a busy server would replace good links.
+      for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
+        // A language with no answer at all is probably still starting; a lone quiet file is not.
+        if (attempt > 0 && pending.some((filePath) => !this.hasSymbolsFor(pr, path.extname(filePath)))) {
           await new Promise((resolve) => setTimeout(resolve, SERVER_STARTUP_RETRY_MS));
         }
         const { answered, unanswered } = await this.lookUpSymbols(pr, lookup, pending, stale);
-        if (stale() || (attempt > 0 && !answered)) return;
+        if (stale()) return;
         pending = unanswered.filter((filePath) => CODE_FILE.test(filePath));
         if (answered) {
           // Links found without these rows are out of date.
           this.serverLinks.clear();
-          republish(build(links));
+          republish(build());
         }
-        links = await this.lookUpLinks(pr, lookup, build().units, textByFile, stale);
-        if (stale()) return;
-        republish(build(links));
       }
+      const links = await this.lookUpLinks(pr, lookup, build().units, textByFile, stale);
+      if (!stale()) republish(build(links));
     } catch (error) {
       console.warn('PR Reviewer: looking up calls failed', error);
       // Never leave the header saying it is still looking.
       if (!stale()) republish(build(linkByName(build().units, textByFile)));
     }
+  }
+
+  private hasSymbolsFor(pr: PrContext, extension: string): boolean {
+    return [...this.symbolsOf(pr).keys()].some((filePath) => path.extname(filePath) === extension);
   }
 
   private async lookUpSymbols(
