@@ -228,22 +228,58 @@ export interface ServerSymbol {
 
 const FUNCTION_KINDS = new Set([5 /* method */, 8 /* constructor */, 11 /* function */, 24 /* operator */]);
 const VALUE_KINDS = new Set([6 /* property */, 7 /* field */, 12 /* variable */, 13 /* constant */]);
-const INTERFACE_KIND = 10;
+export const INTERFACE_KIND = 10;
 const CONTAINER_ONLY_KINDS = new Set([0 /* file */, 1 /* module */, 2 /* namespace */, 3 /* package */]);
-const FUNCTION_VALUE = /(?:=|:)\s*(?:async\s+)?(?:function\b|func\b|(?:<[^>]*>\s*)?\([^()]*\)\s*(?::[^=]+?)?=>|[\w$]+\s*=>)/;
+const HASH_COMMENTS = /\.(?:py|rb|php|sh)$/i;
+const SLASH_STYLE =
+  /\/\*[\s\S]*?\*\/|\/\/[^\n]*|(['"])(?:\\.|(?!\1)[^\\\n])*\1|`(?:\\.|[^`\\])*`/g;
+const HASH_STYLE = /"""[\s\S]*?"""|'''[\s\S]*?'''|(['"])(?:\\.|(?!\1)[^\\\n])*\1|#[^\n]*/g;
+// PHP has both.
+const PHP_STYLE = /\/\*[\s\S]*?\*\/|(?:\/\/|#)[^\n]*|(['"])(?:\\.|(?!\1)[^\\])*\1/g;
+
+/** The text with comments and strings blanked, so what is left keeps its line and column. */
+export function codeText(filePath: string, text: string): string {
+  const pattern = /\.php$/i.test(filePath) ? PHP_STYLE : HASH_COMMENTS.test(filePath) ? HASH_STYLE : SLASH_STYLE;
+  return text.replace(pattern, (skipped) => skipped.replace(/[^\n]/g, ' '));
+}
+
+/** The plain name in a server symbol or row label: `(A).Get`, `get()` and `get(int) : void` alike. */
+export const bareName = (label: string): string =>
+  label.replace(/(?<=[\w$>])\s*\(.*\)(?:\s*:.*)?$/, '').split(/[.)]/).pop()!;
+
+/** Whether a constant, field or property is given a function, rather than something holding one. */
+function isFunctionValue(code: string): boolean {
+  const assigned = code.match(/(?<![=<>!])=(?![=>])/) ?? code.match(/:/);
+  if (!assigned) return false;
+  let value = code.slice(assigned.index! + 1).replace(/^\s*(?:async\b\s*)?/, '');
+  if (/^(?:function|func|fn)\b/.test(value) || /^[\w$]+\s*=>/.test(value)) return true;
+  value = value.replace(/^<[\s\S]*?>\s*(?=\()/, '');
+  if (!value.startsWith('(')) return false;
+  let depth = 0;
+  let end = 0;
+  for (; end < value.length; end++) {
+    if (value[end] === '(') depth++;
+    else if (value[end] === ')' && --depth === 0) break;
+  }
+  return /^\s*(?::[^;]*?)?=>/.test(value.slice(end + 1));
+}
 
 /**
  * One row per outermost function or method, including function-valued constants; what is written
  * inside belongs to it. Classes, namespaces, structs and `describe` blocks are only containers.
  * The outermost types, constants and variables come along as `declaration`s, for lines outside functions.
  */
-export function symbolRowsOf(tree: readonly ServerSymbol[], lines: readonly string[]): ExtractedSymbol[] {
+export function symbolRowsOf(
+  tree: readonly ServerSymbol[],
+  lines: readonly string[],
+  filePath = ''
+): ExtractedSymbol[] {
   const found: Array<{ symbol: ServerSymbol; container: string | undefined }> = [];
   const declarations: ExtractedSymbol[] = [];
   const isFunction = (symbol: ServerSymbol) =>
     FUNCTION_KINDS.has(symbol.kind) ||
     (VALUE_KINDS.has(symbol.kind) &&
-      (FUNCTION_VALUE.test(lines.slice(symbol.startLine - 1, Math.min(symbol.endLine, symbol.startLine + 4)).join(' ')) ||
+      (isFunctionValue(codeText(filePath, lines.slice(symbol.startLine - 1, symbol.endLine).join('\n'))) ||
         symbol.children.some((child) => child.name.endsWith(' callback'))));
   const walk = (symbols: readonly ServerSymbol[], container: string | undefined, declared: boolean) => {
     for (const symbol of symbols) {
@@ -266,6 +302,7 @@ export function symbolRowsOf(tree: readonly ServerSymbol[], lines: readonly stri
   // Servers disagree on names (`(A).Get`, `get()`, `get(String) : void`): keep receivers, drop parameters.
   const rows = found.map(({ symbol, container }) => {
     const bare = symbol.name.replace(/(?<=[\w$>])\s*\(.*\)(?:\s*:.*)?$/, '');
+    // Two overloads keep the server's full name apart from each other.
     const short = symbol.name.endsWith(' callback') ? symbol.name : `${bare}()`;
     return {
       raw: symbol.name,
@@ -357,15 +394,19 @@ export function patternSymbols(filePath: string, text: string): ExtractedSymbol[
 const IMPORT_START =
   /^(?:import\b|from\s+[\w.]+\s+import\b|(?:pub\s+)?use\s|export\s+(?:type\s+)?[*{]|require(?:_once)?\b|include(?:_once)?\b|(?:const|let|var)\s+[\w{}\s,:$]+=\s*require\(|part\s|library\s)/;
 
+// `include = [1]` or `part.size = 2` only start with an import keyword.
+const ASSIGNS = /^[\w$]+\s*(?:[.[]|[+\-*/]?=(?![=>]))/;
+
 /** Lines of unindented import statements, bracketed blocks included. */
-function importLineNumbers(lines: readonly string[]): Set<number> {
+function importLineNumbers(filePath: string, lines: readonly string[]): Set<number> {
   const numbers = new Set<number>();
+  const codeLines = codeText(filePath, lines.join('\n')).split('\n');
   for (let i = 0; i < lines.length; i++) {
-    if (!IMPORT_START.test(lines[i]!)) continue;
+    if (!IMPORT_START.test(lines[i]!) || ASSIGNS.test(lines[i]!)) continue;
     let depth = 0;
     let end = i;
     for (; end < lines.length - 1; end++) {
-      const code = lines[end]!.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '').replace(/\/\/.*$/, '');
+      const code = codeLines[end]!;
       depth += (code.match(/[({]/g)?.length ?? 0) - (code.match(/[)}]/g)?.length ?? 0);
       if (depth <= 0) break;
     }
@@ -437,7 +478,7 @@ export function mapChangedRangesToSymbols(
     Object.assign(rows.at(-1)!, { shortLabel: symbol.shortLabel, exported: symbol.exported });
   }
 
-  const imports = claim(rangesOfLines(importLineNumbers(lines)));
+  const imports = claim(rangesOfLines(importLineNumbers(filePath, lines)));
   if (imports.length > 0) addRow('Imports', 'imports', imports, imports);
 
   const covered = mergeRanges(functionSpans);

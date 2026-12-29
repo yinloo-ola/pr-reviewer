@@ -9,13 +9,17 @@ const source = (lines: string[], version: number) => lines.join('\n').replace(/V
 const fn = (name: string, ...body: string[]) => [`export function ${name}() {`, ...body, '}'];
 
 type Target = [file: string, line: number];
+interface ServerApi {
+  vscodeMock: any;
+  asked: string[];
+  at: (target: Target) => any;
+  wordAt: (uri: any, position: any) => Promise<string>;
+}
 
-describe('call links from the language server', () => {
-  const { createTrackedTempRepo } = setupE2eHooks();
-
+function openWith(createTrackedTempRepo: ReturnType<typeof setupE2eHooks>['createTrackedTempRepo']) {
   async function open(
     files: Record<string, string[]>,
-    server: (api: { vscodeMock: any; asked: string[]; at: (target: Target) => any; wordAt: (uri: any, position: any) => Promise<string> }) => void
+    server: (api: ServerApi) => void
   ) {
     const { repoRoot, subWorkspace } = createTrackedTempRepo();
     const entries = Object.entries(files);
@@ -63,23 +67,30 @@ describe('call links from the language server', () => {
       return lines;
     };
     await tree.getChildren();
-    return { ...mock, tree, asked, header, found, outline };
+    const uriOf = (name: string) => vscodeMock.Uri.file(`${repoRoot}/${SRC}/${name}`);
+    return { ...mock, tree, asked, header, found, outline, uriOf };
   }
+  return open;
+}
 
-  const definitions =
-    (targets: Record<string, Target>) =>
-    ({ vscodeMock, asked, at, wordAt }: Parameters<Parameters<typeof open>[1]>[0]) => {
-      vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async (uri: any, position: any) => {
-        const word = await wordAt(uri, position);
-        asked.push(word);
-        return targets[word] ? [at(targets[word]!)] : [];
-      });
-    };
-
-  const TWO_GETS = {
-    'main.ts': [...fn('main', '  store.get(V);'), ...fn('get', '  return V;')],
-    'other.ts': fn('get', '  return V;'),
+const definitions =
+  (targets: Record<string, Target>) =>
+  ({ vscodeMock, asked, at, wordAt }: ServerApi) => {
+    vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async (uri: any, position: any) => {
+      const word = await wordAt(uri, position);
+      asked.push(word);
+      return targets[word] ? [at(targets[word]!)] : [];
+    });
   };
+
+const TWO_GETS = {
+  'main.ts': [...fn('main', '  store.get(V);'), ...fn('get', '  return V;')],
+  'other.ts': fn('get', '  return V;'),
+};
+
+describe('call links from the language server', () => {
+  const { createTrackedTempRepo } = setupE2eHooks();
+  const open = openWith(createTrackedTempRepo);
 
   test('lists rows flat while looking, then nests exactly the function "go to definition" names', async () => {
     let release!: () => void;
@@ -146,7 +157,7 @@ describe('call links from the language server', () => {
     ],
     'disk.ts': fn('save', '  return V;'),
   };
-  const withSymbols = (implementations: Target[]) => (api: Parameters<Parameters<typeof open>[1]>[0]) => {
+  const withSymbols = (implementations: Target[]) => (api: ServerApi) => {
     definitions({ save: ['main.ts', 1] })(api);
     const { vscodeMock, at } = api;
     vscodeMock.commands.registerCommand('vscode.executeImplementationProvider', async () => implementations.map(at));
@@ -211,4 +222,113 @@ describe('call links from the language server', () => {
     await tick(30);
     expect(view.asked).toEqual(['first']);
   });
+});
+
+describe('call links: review findings', () => {
+  const { createTrackedTempRepo } = setupE2eHooks();
+  const open = openWith(createTrackedTempRepo);
+
+  test('an operator-like name does not cost the other links', async () => {
+    const view = await open(
+      { 'main.ts': [...fn('main', '  other(V);'), ...fn('other', '  return V;'), ...fn('run', '  return V;')] },
+      (api) => {
+        definitions({ other: ['main.ts', 3] })(api);
+        const { vscodeMock } = api;
+        const at = (name: string, line: number) => ({
+          name,
+          kind: 11,
+          range: new vscodeMock.Range(line, 0, line + 2, 1),
+          children: [],
+        });
+        vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async () => [
+          at('main', 0),
+          at('other', 3),
+          at('run++', 6),
+        ]);
+      }
+    );
+    await view.found();
+    expect((await view.outline()).join('\n')).toContain('main()\n  other()');
+    expect((await view.outline()).join('\n')).not.toContain('by name');
+  });
+
+  test('follows a call from an arrow constant to a method of the same name', async () => {
+    const view = await open(
+      {
+        'main.ts': ['export const save = (x: number) => store.save(x + V);'],
+        'store.ts': fn('save', '  return V;'),
+      },
+      definitions({ save: ['store.ts', 0] })
+    );
+    await view.found();
+    expect(await view.outline()).toEqual(['save()', '  save()']);
+  });
+
+  test('asks once about an unchanged helper shared by several callers', async () => {
+    const view = await open(
+      {
+        'main.ts': [...fn('one', '  shared(V);'), ...fn('two', '  shared(V);')],
+        'kept.ts': fn('shared', '  leaf();'),
+        'leaf.ts': fn('leaf', '  return V;'),
+      },
+      definitions({ shared: ['kept.ts', 0], leaf: ['leaf.ts', 0] })
+    );
+    await view.found();
+    expect(view.asked.filter((word) => word === 'leaf')).toHaveLength(1);
+    expect((await view.outline()).join('\n')).toContain('one()\n  leaf() [shared by 2, via shared()]');
+  });
+
+  test('keeps the tint on the opened function when links arrive and another row is selected', async () => {
+    let release!: () => void;
+    const view = await open(TWO_GETS, ({ vscodeMock }) => {
+      const gate = new Promise<void>((resolve) => (release = resolve));
+      vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async () => {
+        await gate;
+        return [];
+      });
+    });
+    const [group] = await view.tree.getChildren();
+    const [main, get] = await view.tree.getChildren(group);
+    const doc = await view.vscodeMock.workspace.openTextDocument(view.uriOf('main.ts'));
+    const editor = await view.vscodeMock.window.showTextDocument(doc);
+    await view.vscodeMock.commands.executeCommand('prReview.openWalkthroughUnit', main.unit.id, true);
+    view.state.createdTreeViews.get('prReview.reviewTree').selection = [get];
+    const tint = view.state.createdDecorationTypes.find(
+      (type: any) => type.options?.backgroundColor?.id === 'prReview.focusedUnitBackground'
+    );
+    const tinted = () => view.state.decorationsByEditor.get(editor)?.get(tint)?.map((r: any) => (r.range ?? r).start.line);
+    expect(tinted()).toEqual([0]);
+    release();
+    await view.found();
+    expect(tinted()).toEqual([0]);
+  });
+
+  test('asks again about calls when a slow server renames the rows', async () => {
+    let ready = false;
+    const view = await open(
+      {
+        'main.ts': [...fn('main', '  near(V);', '  late();')],
+        'near.ts': fn('near', '  return V;'),
+        'late.ts': fn('late', '  return V;'),
+      },
+      (api) => {
+        definitions({ near: ['near.ts', 0], late: ['late.ts', 0] })(api);
+        const { vscodeMock } = api;
+        // As VS Code does without a provider, so the answers count as complete and are cached.
+        vscodeMock.commands.registerCommand('vscode.prepareCallHierarchy', async () => []);
+        vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async (uri: any) => {
+          if (!ready || !uri.fsPath.endsWith('late.ts')) return [];
+          return [{ name: '(T).late', kind: 11, range: new vscodeMock.Range(0, 0, 2, 1), children: [] }];
+        });
+      }
+    );
+    const nested = async (late: string) =>
+      (await view.outline()).join('\n').includes(`main()\n  near()\n  ${late}`);
+    await view.found();
+    expect(await nested('late()')).toBe(true);
+    // The server has started by the time the empty answers are asked for again.
+    ready = true;
+    for (let i = 0; i < 600 && !(await nested('(T).late()')); i++) await tick(10);
+    expect(await nested('(T).late()')).toBe(true);
+  }, 15_000);
 });

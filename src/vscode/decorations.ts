@@ -118,7 +118,7 @@ export class DecorationManager implements vscode.Disposable {
     backgroundColor: new vscode.ThemeColor('prReview.focusedUnitBackground'),
     isWholeLine: true,
   });
-  private focus: { filePath: string; ranges: readonly LineRange[] } | undefined;
+  private focus: { unitId: string; filePath: string; ranges: readonly LineRange[] } | undefined;
   private showUnreviewedLabel = false;
   private readonly filesWithAmberEnabled = new Set<string>();
   private readonly fileRevisions = new Map<string, number>();
@@ -142,8 +142,12 @@ export class DecorationManager implements vscode.Disposable {
     return this.focus?.filePath;
   }
 
+  get focusedUnitId(): string | undefined {
+    return this.focus?.unitId;
+  }
+
   /** Tints the lines (PR head numbers) of the walkthrough row being looked at; only one at a time. */
-  setFocus(focus: { filePath: string; ranges: readonly LineRange[] } | undefined): void {
+  setFocus(focus: { unitId: string; filePath: string; ranges: readonly LineRange[] } | undefined): void {
     for (const filePath of [this.focus?.filePath, focus?.filePath]) {
       if (filePath) this.invalidateFile(filePath);
     }

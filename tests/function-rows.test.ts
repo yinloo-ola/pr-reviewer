@@ -6,6 +6,7 @@ import {
   withTestBlocks,
   type ServerSymbol,
 } from '../src/core/symbolExtractor';
+import { nameOf } from '../src/core/callTree';
 
 const symbol = (name: string, kind: number, start: number, end: number, children: ServerSymbol[] = []): ServerSymbol => ({
   name,
@@ -82,5 +83,32 @@ describe('function rows', () => {
     expect(labels(outermostSymbols(extractSymbols('a.ts', text)))).toEqual(['outer()']);
     const python = 'class A:\n    def get(self):\n        def helper():\n            pass\n        return 1\n';
     expect(labels(outermostSymbols(extractSymbols('a.py', python)))).toEqual(['get()']);
+  });
+});
+
+describe('function rows: names and function values', () => {
+  const rowsFor = (lines: string[]) => symbolRowsOf([symbol('f', CONSTANT, 1, lines.length)], lines).map((r) => r.kind);
+
+  test('tells an arrow function from a value that only holds some', () => {
+    for (const lines of [
+      ['const f = (n = Date.now()) => {', '  return n;', '};'],
+      ['const f = <T extends Record<string, unknown>>(x: T) => x;'],
+      ['export const f = ({', '  a,', '  b,', '  c,', '  d,', '  e,', '}: Props) => {', '};'],
+      ['const f: (x: number) => void = async (x) => {};'],
+    ]) {
+      expect(rowsFor(lines)).toEqual(['function']);
+    }
+    for (const lines of [['const f = {', '  onSave: async () => 1,', '};'], ['const f = (a + b) * 2; // (x) => x']]) {
+      expect(rowsFor(lines)).toEqual(['declaration']);
+    }
+  });
+
+  test('keeps the name of an overload', () => {
+    const lines = ['a', 'b'];
+    const rows = symbolRowsOf(
+      [symbol('get(int) : void', METHOD, 1, 1), symbol('get(String) : void', METHOD, 2, 2)],
+      lines
+    );
+    expect(rows.map(nameOf)).toEqual(['get', 'get']);
   });
 });

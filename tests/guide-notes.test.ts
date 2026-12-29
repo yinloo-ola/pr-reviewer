@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { linkByName, reviewOrder } from '../src/core/callTree';
+import { buildCallTrees, linkByName } from '../src/core/callTree';
 import { classifyPrFile } from '../src/core/diff';
 import type { PrContext, PrWalkthroughGuideUnitV1 } from '../src/core/types';
 import { buildWalkthroughPlan, parseWalkthroughGuide } from '../src/core/walkthroughGuide';
@@ -113,8 +113,32 @@ describe('AI guide notes on rows built from code', () => {
 
   test('a function the guide marks Safe to Skip stays in the tree under its caller', () => {
     const { built, row, textByFile } = plan([{ startLine: 8, endLine: 8, tier: 'skip', confidence: 0.99 }]);
-    const { below } = reviewOrder(built.units, linkByName(built.units, textByFile));
+    const [group] = buildCallTrees(built.units, linkByName(built.units, textByFile));
     expect(row('log()').tier).toBe('skip');
-    expect(below.get(row('send()').id)!.map((unit) => unit.shortLabel)).toEqual(['log()']);
+    expect(group!.rows[0]!.children.map((child) => child.unit.shortLabel)).toEqual(['log()']);
+  });
+});
+
+describe('AI guide priority on code outside functions', () => {
+  test('applies to a declaration row even when it points at an unchanged line of it', () => {
+    const text = 'export const limits = {\n  low: 1,\n  high: 2,\n};\n';
+    const file = classifyPrFile({
+      filename: 'src/limits.ts',
+      status: 'modified',
+      patch: '@@ -1,4 +1,4 @@\n export const limits = {\n-  low: 0,\n+  low: 1,\n   high: 2,\n };',
+    });
+    const pr = { pullNumber: 1, owner: 'o', repo: 'r', headSha: 'h', files: new Map([['src/limits.ts', file]]) };
+    const guide = parseWalkthroughGuide(
+      JSON.stringify({
+        schemaVersion: 1,
+        headSha: 'h',
+        units: [{ filePath: 'src/limits.ts', symbol: 'high', startLine: 3, endLine: 3, tier: 'must', reason: 'stale' }],
+      })
+    )!;
+    const built = buildWalkthroughPlan(pr as unknown as PrContext, {
+      guide,
+      textByFile: new Map([['src/limits.ts', text]]),
+    });
+    expect(built.units.map((unit) => [unit.shortLabel, unit.tier, unit.notes])).toEqual([['limits', 'must', ['stale']]]);
   });
 });

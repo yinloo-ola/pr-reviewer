@@ -1,16 +1,8 @@
+import { bareName, codeText } from './symbolExtractor';
 import { isTestFilePath, tierRank } from './triageRules';
-import type { TriageTier, WalkthroughUnit } from './types';
+import type { CallLink, TriageTier, WalkthroughUnit } from './types';
 
-/** A call from one changed function to another. Links are listed in the order the calls are written. */
-export interface CallLink {
-  from: string;
-  to: string;
-  /** Found by matching a unique name, not reported by a language server. */
-  byName?: boolean;
-  /** The unchanged function the call passes through, as `route()`. */
-  via?: string;
-  viaInterface?: boolean;
-}
+export type { CallLink };
 
 export interface CallRow {
   unit: WalkthroughUnit;
@@ -117,13 +109,7 @@ export function buildCallTrees(units: readonly WalkthroughUnit[], links: readonl
   })).filter((group) => group.count > 0);
 }
 
-export const nameOf = (unit: { shortLabel: string }) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop()!;
-
-// Calls mentioned in comments and strings are not calls.
-function codeOnly(filePath: string, body: string): string {
-  const comments = /\.py$/i.test(filePath) ? /#.*$/gm : /\/\*[\s\S]*?\*\/|\/\/.*$/gm;
-  return body.replace(/(['"`])(?:\\.|(?!\1)[^\\\n])*\1/g, '""').replace(comments, '');
-}
+export const nameOf = (unit: { shortLabel: string }) => bareName(unit.shortLabel);
 
 /** Function names mapped to their row, or to nothing when several rows share the name. */
 export function uniqueNames(functions: readonly WalkthroughUnit[]): Map<string, string | undefined> {
@@ -148,12 +134,16 @@ export function linkByName(
   for (const caller of functions) {
     let lines = linesByFile.get(caller.filePath);
     if (!lines) {
-      lines = textByFile.get(caller.filePath)?.split(/\r?\n/) ?? [];
+      // Calls mentioned in comments and strings are not calls.
+      lines = codeText(caller.filePath, textByFile.get(caller.filePath) ?? '').split(/\r?\n/);
       linesByFile.set(caller.filePath, lines);
     }
-    const body = lines.slice(caller.range.startLine - 1, caller.range.endLine).join('\n');
+    // The row's own lines: a blank line joined to it can stretch `range` over unchanged code.
+    const body = (caller.spans ?? [caller.range])
+      .flatMap((span) => lines.slice(span.startLine - 1, span.endLine))
+      .join('\n');
     const called = new Set<string>();
-    for (const [, name] of codeOnly(caller.filePath, body).matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
+    for (const [, name] of body.matchAll(/(?<![\w$])([A-Za-z_$][\w$]*)\s*\(/g)) {
       const id = idByName.get(name!);
       if (id !== undefined && id !== caller.id) called.add(id);
     }
@@ -185,18 +175,15 @@ export function reachableByCaller(links: readonly CallLink[]): Map<string, Set<s
 
 /**
  * Every row once, in the order "next" visits them: down each tree where the callees are listed, then
- * the rows outside trees, group by group. `below` holds what is listed under each row.
+ * the rows outside trees, group by group.
  */
-export function reviewOrder(units: readonly WalkthroughUnit[], links: readonly CallLink[]) {
+export function reviewOrder(units: readonly WalkthroughUnit[], links: readonly CallLink[]): WalkthroughUnit[] {
   const order: WalkthroughUnit[] = [];
-  const below = new Map<string, WalkthroughUnit[]>();
-  const visit = (row: CallRow): WalkthroughUnit[] => {
-    if (!row.home) return [];
+  const visit = (row: CallRow): void => {
+    if (!row.home) return;
     order.push(row.unit);
-    const under = row.children.flatMap(visit);
-    below.set(row.unit.id, under);
-    return [row.unit, ...under];
+    row.children.forEach(visit);
   };
   for (const group of buildCallTrees(units, links)) group.rows.forEach(visit);
-  return { order, below };
+  return order;
 }

@@ -102,3 +102,17 @@ describe('changed lines outside functions', () => {
     ]);
   });
 });
+
+describe('lines that only look like imports', () => {
+  test('a bracket in a comment does not stretch an import over the code below', () => {
+    const python = 'import os  # see (note\n\nLIMIT = 3\nprint(LIMIT)\n';
+    const rows = mapChangedRangesToSymbols('a.py', python, all(python));
+    expect(rows.map((row) => row.shortLabel)).toEqual(['Imports', 'LIMIT', 'Other lines']);
+  });
+
+  test('a variable named like an import keyword is a declaration', () => {
+    const python = 'include = [1]\nlibrary = 2\n';
+    const rows = mapChangedRangesToSymbols('a.py', python, all(python));
+    expect(rows.map((row) => row.kind)).toEqual(['declaration', 'declaration']);
+  });
+});

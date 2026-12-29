@@ -406,3 +406,45 @@ describe('walkthrough view with an AI guide', () => {
     expect((await ticked()).map((row: any[]) => row[1])).toEqual([false, false]);
   });
 });
+
+describe('walkthrough view: "next" from a later tree', () => {
+  const { createTrackedTempRepo } = setupE2eHooks();
+  const FILE = 'packages/app/src/two.ts';
+  const source = (v: number) =>
+    [
+      `export function first() {\n  return ${v};\n}`,
+      `export function a() {\n  b(${v});\n}`,
+      `export function b(x: number) {\n  c(x + ${v});\n  d(x + ${v});\n}`,
+      `export function c(x: number) {\n  return x + ${v};\n}`,
+      `export function d(x: number) {\n  return x * ${v};\n}`,
+      '',
+    ].join('\n');
+
+  test('finishes the tree it is in before going back to earlier ones', async () => {
+    const { repoRoot, subWorkspace } = createTrackedTempRepo();
+    const { headSha, prFiles } = commitPr(repoRoot, { [FILE]: source(0) }, { [FILE]: source(1) });
+    mockGitHubWithPr42(headSha, { prFiles });
+    const mock = createForkVscodeMock(subWorkspace, { withTreeVisibility: true, withWalkthroughUi: true });
+    loadBundledExtension(mock.vscodeMock).activate(mock.context);
+    await mock.vscodeMock.commands.executeCommand('prReview.selectPr');
+    const tree = mock.state.treeProviders.get('prReview.reviewTree');
+    await tree.getChildren();
+    await mock.vscodeMock.commands.executeCommand('prReview.toggleViewMode');
+    const treeView = mock.state.createdTreeViews.get('prReview.reviewTree');
+    let group: any;
+    for (let i = 0; i < 100; i++) {
+      [group] = await tree.getChildren();
+      if (!String(treeView.description).includes('finding callers')) break;
+      await tick(10);
+    }
+    let current = (await tree.getChildren(group)).find((row: any) => row.label === 'a()');
+    const visited: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      await mock.vscodeMock.commands.executeCommand('prReview.markUnitReviewedAndNext', current);
+      await tick(20);
+      current = treeView.revealed.at(-1).element;
+      visited.push(current.label);
+    }
+    expect(visited).toEqual(['b()', 'c()', 'd()', 'first()']);
+  });
+});

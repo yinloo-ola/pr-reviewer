@@ -47,7 +47,7 @@ export class CodeLookup {
     const tree = await this.symbolTree(doc);
     if (typeof tree === 'string') return tree;
     await this.session.drift.sync(doc).catch(() => undefined);
-    const rows = symbolRowsOf(tree, doc.getText().split(/\r?\n/));
+    const rows = symbolRowsOf(tree, doc.getText().split(/\r?\n/), filePath);
     return rows.flatMap((row) => {
       const inPr = this.session.drift.prRangeOf(filePath, { startLine: row.startLine, endLine: row.endLine });
       return inPr ? [{ ...row, ...inPr }] : [];

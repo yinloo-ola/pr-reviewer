@@ -336,11 +336,16 @@ export class WalkthroughController implements vscode.Disposable {
       let text = this.prTexts.get(key);
       if (text === undefined) {
         text = await readFileAtGitRef(repoRoot, [pr.headSha], filePath);
-        if (text !== undefined) this.prTexts.set(key, text);
+        // A file too big to read for symbols is not kept in memory either; '' remembers that.
+        if (text !== undefined) this.prTexts.set(key, text.length <= MAX_SYMBOL_FILE_BYTES ? text : (text = ''));
       }
       // A head commit that is not fetched yet: the working copy is the next best thing.
-      text ??= await readFile(path.join(repoRoot, filePath), 'utf8').catch(() => undefined);
-      if (text !== undefined && text.length <= MAX_SYMBOL_FILE_BYTES) textByFile.set(filePath, text);
+      if (text === undefined) {
+        const file = path.join(repoRoot, filePath);
+        const size = await stat(file).then((found) => found.size, () => Infinity);
+        if (size <= MAX_SYMBOL_FILE_BYTES) text = await readFile(file, 'utf8').catch(() => undefined);
+      }
+      if (text && text.length <= MAX_SYMBOL_FILE_BYTES) textByFile.set(filePath, text);
     });
     return textByFile;
   }
@@ -381,12 +386,17 @@ export class WalkthroughController implements vscode.Disposable {
         const { answered, unanswered } = await this.lookUpSymbols(pr, lookup, pending, stale);
         if (stale() || (attempt > 0 && !answered)) return;
         pending = unanswered.filter((filePath) => CODE_FILE.test(filePath));
-        if (answered) republish(build(links));
+        if (answered) {
+          // Links found without these rows are out of date.
+          this.serverLinks.clear();
+          republish(build(links));
+        }
         links = await this.lookUpLinks(pr, lookup, build().units, textByFile, stale);
         if (stale()) return;
         republish(build(links));
       }
-    } catch {
+    } catch (error) {
+      console.warn('PR Reviewer: looking up calls failed', error);
       // Never leave the header saying it is still looking.
       if (!stale()) republish(build(linkByName(build().units, textByFile)));
     }
@@ -427,7 +437,11 @@ export class WalkthroughController implements vscode.Disposable {
       const key = fileCacheKey(pr, caller.id);
       let links = this.serverLinks.get(key);
       if (!links) {
-        const found = await finder.linksFrom(caller);
+        // One caller's lookup failing must not cost the others their links.
+        const found = await finder.linksFrom(caller).catch((error: unknown) => {
+          console.warn(`PR Reviewer: looking up calls from ${caller.shortLabel} failed`, error);
+          return { links: finder.byNameFrom(caller), complete: false };
+        });
         links = found.links;
         // Only full answers are kept, so a later load asks the server again.
         if (found.complete && links.length > 0 && !stale()) this.serverLinks.set(key, links);

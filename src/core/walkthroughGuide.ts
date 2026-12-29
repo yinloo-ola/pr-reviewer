@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { nameOf } from './callTree';
 import { toPosixPath } from './diff';
 import { intersectSortedRanges, mergeRanges, rangesOfLines, subtractSortedRanges } from './rangeMath';
 import { prReviewKey } from './reviewStore';
@@ -245,6 +246,10 @@ function withNotes(
   const related = [...new Set(entries.flatMap((entry) => entry.related ?? []))];
   return {
     ...unit,
+    // Outside functions a note counts even when it points at a line the PR left alone.
+    ...(unit.kind === 'function' || unit.kind === 'method'
+      ? {}
+      : { tier: higherPriorityTier(unit.tier, entryTier(top)) }),
     reason: ruleKept ? unit.reason : top.reason,
     notes: [...new Set(entries.map((entry) => entry.reason))],
     ...(details.length > 0 ? { detail: details.join('\n\n') } : {}),
@@ -263,15 +268,15 @@ function unitTierFromRanges(triageRanges: readonly TriageRange[], fallbackTier: 
   return best;
 }
 
-function buildFallbackUnitsForFile(
+function buildRowsForFile(
   file: PrFileDiff,
-  remainingChanged: readonly LineRange[],
+  changed: readonly LineRange[],
   textByFile: ReadonlyMap<string, string>,
   serverRows: readonly ExtractedSymbol[] | undefined,
   entries: readonly PrWalkthroughGuideUnitV1[]
 ): WalkthroughUnit[] {
   const baseName = path.posix.basename(file.filePath);
-  if (remainingChanged.length === 0) {
+  if (changed.length === 0) {
     const rule = file.ruleTriage?.[0];
     const top = entries[0];
     const tier: TriageTier = top
@@ -295,7 +300,7 @@ function buildFallbackUnitsForFile(
 
   const text = textByFile.get(file.filePath);
   if (!text) {
-    return remainingChanged.map((range) => {
+    return changed.map((range) => {
       const triageRanges = resolveUnitTriageRanges(
         [range],
         file.ruleTriage,
@@ -320,7 +325,7 @@ function buildFallbackUnitsForFile(
 
   // A server that lists no function (a types-only file) leaves the patterns in charge.
   const symbols = serverRows?.length ? withTestBlocks(file.filePath, text, serverRows) : undefined;
-  const mapped = mapChangedRangesToSymbols(file.filePath, text, remainingChanged, symbols);
+  const mapped = mapChangedRangesToSymbols(file.filePath, text, changed, symbols);
   const seenLabels = new Map<string, number>();
   return mapped.map((entry): WalkthroughUnit => {
     const repeat = seenLabels.get(entry.shortLabel) ?? 0;
@@ -362,7 +367,6 @@ export const spansOf = (unit: WalkthroughUnit): readonly LineRange[] => unit.spa
 export const coversLine = (unit: WalkthroughUnit, line: number): boolean =>
   spansOf(unit).some((span) => line >= span.startLine && line <= span.endLine);
 
-const bareName = (unit: WalkthroughUnit) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop();
 
 /** The row for the same function after the plan was rebuilt: same file, overlapping lines, same name first. */
 export function counterpartOf(
@@ -372,7 +376,7 @@ export function counterpartOf(
   const overlap = (other: WalkthroughUnit) =>
     Math.min(unit.range.endLine, other.range.endLine) - Math.max(unit.range.startLine, other.range.startLine) + 1;
   const near = units.filter((other) => other.filePath === unit.filePath && overlap(other) > 0);
-  near.sort((a, b) => Number(bareName(b) === bareName(unit)) - Number(bareName(a) === bareName(unit)) || overlap(b) - overlap(a));
+  near.sort((a, b) => Number(nameOf(b) === nameOf(unit)) - Number(nameOf(a) === nameOf(unit)) || overlap(b) - overlap(a));
   return near[0];
 }
 
@@ -391,7 +395,6 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
   const textByFile = options.textByFile ?? new Map<string, string>();
   const guide = options.guide;
   const guideStale = Boolean(guide && guide.headSha !== pr.headSha);
-  const stale = Boolean(guideStale);
   const allUnits: WalkthroughUnit[] = [];
   const seenUnitIds = new Set<string>();
   let noted = 0;
@@ -402,7 +405,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
       .filter((entry) => entry.filePath === file.filePath)
       .sort((a, b) => tierRank(entryTier(a)) - tierRank(entryTier(b)));
     const changed = rangesOfLines(file.changedLines);
-    const rows = buildFallbackUnitsForFile(
+    const rows = buildRowsForFile(
       file,
       changed,
       textByFile,
@@ -414,7 +417,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
       const here = changed.length === 0 ? entries : entries.filter((entry) => touches(entry, spansOf(row)));
       for (const entry of here) placed.add(entry);
       if (here.length > 0) noted++;
-      allUnits.push(withNotes(row, here, stale));
+      allUnits.push(withNotes(row, here, guideStale));
     }
 
     // A note on code the PR does not change gets a row of its own.
@@ -442,7 +445,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
             triageRanges: [],
           },
           [entry],
-          stale
+          guideStale
         )
       );
     }

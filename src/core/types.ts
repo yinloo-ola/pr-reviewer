@@ -98,6 +98,17 @@ export interface PrWalkthroughGuideV1 {
   draftComments?: AiDraftComment[];
 }
 
+/** A call from one changed function to another. Links are listed in the order the calls are written. */
+export interface CallLink {
+  from: string;
+  to: string;
+  /** Found by matching a unique name, not reported by a language server. */
+  byName?: boolean;
+  /** The unchanged function the call passes through, as `route()`. */
+  via?: string;
+  viaInterface?: boolean;
+}
+
 export interface WalkthroughPlan {
   prKey: string;
   headSha: string;
@@ -107,7 +118,7 @@ export interface WalkthroughPlan {
   guideStale?: boolean;
   units: WalkthroughUnit[];
   /** Calls between changed functions, for nesting them. */
-  links?: Array<{ from: string; to: string; byName?: boolean; via?: string; viaInterface?: boolean }>;
+  links?: CallLink[];
   /** Rows are listed flat until the call lookups finish. */
   findingCallers?: boolean;
   draftComments: AiDraftComment[];

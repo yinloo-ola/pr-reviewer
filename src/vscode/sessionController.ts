@@ -516,24 +516,27 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
 
   private onWalkthroughUpdated(previous: WalkthroughPlan | undefined): void {
     if (!this.active) return;
-    const activeId = this.editorUi.getActiveUnitId();
+    const unitOf = (id: string | undefined) => previous?.units.find((unit) => unit.id === id);
+    // The tinted, the current and the selected row can differ, so each is carried on its own.
+    const tinted = unitOf(this.decorations.focusedUnitId);
+    const active = unitOf(this.editorUi.getActiveUnitId());
     const selected = this.treeView.selection?.find((node) => node instanceof WalkthroughUnitNode)?.unit;
-    const before = selected ?? previous?.units.find((unit) => unit.id === activeId);
     this.decorations.refreshAllVisible(true);
     this.comments.host.syncAll();
     this.treeProvider.refresh();
-    const after = before && counterpartOf(before, this.walkthrough.getPlan()?.units ?? []);
-    if (after) this.carryCurrentRow(before, after);
+    const units = this.walkthrough.getPlan()?.units ?? [];
+    const now = (unit: WalkthroughUnit | undefined) => unit && counterpartOf(unit, units);
+    const tintedNow = now(tinted);
+    if (tintedNow) this.tint(tintedNow);
+    const activeNow = now(active);
+    if (activeNow) this.editorUi.setActiveUnitId(activeNow.id);
+    const current = now(selected) ?? tintedNow ?? activeNow;
+    if (current) this.selectRow(current.id);
     this.editorUi.refresh();
   }
 
-  /** The plan was rebuilt under the reviewer: keep the same function current, tinted and selected. */
-  private carryCurrentRow(before: WalkthroughUnit, after: WalkthroughUnit): void {
-    if (this.editorUi.getActiveUnitId() === before.id) this.editorUi.setActiveUnitId(after.id);
-    if (this.decorations.focusedFile === after.filePath) {
-      this.decorations.setFocus({ filePath: after.filePath, ranges: spansOf(after) });
-    }
-    this.selectRow(after.id);
+  private tint(unit: WalkthroughUnit): void {
+    this.decorations.setFocus({ unitId: unit.id, filePath: unit.filePath, ranges: spansOf(unit) });
   }
 
   private async toggleViewMode(): Promise<void> {
@@ -561,7 +564,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     }
     const plan = this.walkthrough.getPlan();
     if (!plan) return undefined;
-    return reviewOrder(plan.units, plan.links ?? []).order.find(
+    return reviewOrder(plan.units, plan.links ?? []).find(
       (u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed
     );
   }
@@ -574,7 +577,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const spans = spansOf(unit);
     const { startLine } = spans[0]!;
     await this.opener.openUnreviewed(unit.filePath, { startLine, endLine: startLine });
-    this.decorations.setFocus({ filePath: unit.filePath, ranges: spans });
+    this.tint(unit);
     await this.revealAtTop(unit.filePath, startLine);
     this.editorUi.refresh();
     if (!fromRow) this.selectRow(unit.id);
@@ -584,10 +587,14 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private selectRow(unitId: string): void {
     // `reveal` would reopen a collapsed sidebar.
     if (!this.treeVisible || typeof this.treeView.reveal !== 'function') return;
-    void this.treeProvider.unitNode(unitId).then((node) => {
-      if (!node || !this.treeVisible) return;
-      return this.treeView.reveal(node, { select: true, focus: false });
-    });
+    void this.treeProvider
+      .unitNode(unitId)
+      .then((node) => {
+        if (!node || !this.treeVisible) return;
+        return this.treeView.reveal(node, { select: true, focus: false });
+      })
+      // The tree can be rebuilt between finding the row and showing it.
+      .then(undefined, () => undefined);
   }
 
   private async revealAtTop(filePath: string, prLine: number): Promise<void> {
@@ -621,13 +628,13 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     await this.marking.setUnitReviewed(unit, !wasReviewed);
     if (wasReviewed) return;
 
-    // Down the tree first, then on from the top; Safe to Skip waits for the end.
-    const { order, below } = reviewOrder(plan.units, plan.links ?? []);
-    const isPending = (candidate: WalkthroughUnit) =>
-      candidate.id !== unit.id && !computeUnitProgress(this.session, candidate).isReviewed;
-    const isWork = (candidate: WalkthroughUnit) => isPending(candidate) && candidate.tier !== 'skip';
-    const remaining = order.filter(isPending);
-    const next = (below.get(unit.id) ?? []).find(isWork) ?? remaining.find(isWork) ?? remaining[0];
+    // Onwards in tree order, then round to what was passed over; Safe to Skip waits for the end.
+    const order = reviewOrder(plan.units, plan.links ?? []);
+    const at = order.findIndex((candidate) => candidate.id === unit.id);
+    const remaining = [...order.slice(at + 1), ...order.slice(0, Math.max(at, 0))].filter(
+      (candidate) => !computeUnitProgress(this.session, candidate).isReviewed
+    );
+    const next = remaining.find((candidate) => candidate.tier !== 'skip') ?? remaining[0];
     if (!next) {
       this.editorUi.setActiveUnitId(undefined);
       vscode.window.showInformationMessage('All PR units reviewed — ready to submit!');

@@ -1,12 +1,18 @@
 import * as vscode from 'vscode';
 import { isCallable, linkByName, nameOf, uniqueNames, type CallLink } from '../core/callTree';
-import { patternSymbols, symbolRowsOf, type ServerSymbol } from '../core/symbolExtractor';
+import {
+  INTERFACE_KIND,
+  bareName,
+  codeText,
+  patternSymbols,
+  symbolRowsOf,
+  type ServerSymbol,
+} from '../core/symbolExtractor';
 import type { WalkthroughUnit } from '../core/types';
-import { coversLine } from '../core/walkthroughGuide';
+import { coversLine, spansOf } from '../core/walkthroughGuide';
 import { UNAVAILABLE, type CodeLookup } from './codeLookup';
 import type { ReviewSession } from './reviewSession';
 
-const INTERFACE_KIND = 10;
 const NOT_CALLS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'func', 'function', 'fn', 'def', 'elif', 'match']);
 
 /** A place in a file that a server pointed at, in editor positions. */
@@ -37,6 +43,8 @@ export class CallLinkFinder {
   private readonly idByName: Map<string, string | undefined>;
   private readonly nameLinks: CallLink[];
   private readonly synced = new Map<string, Promise<vscode.TextDocument | undefined>>();
+  // Several callers pass through the same unchanged code; each question is asked once.
+  private readonly answers = new Map<string, Promise<unknown>>();
 
   constructor(
     private readonly session: ReviewSession,
@@ -53,59 +61,82 @@ export class CallLinkFinder {
     return this.functions;
   }
 
+  /** Unique names alone, for when asking the server failed. */
+  byNameFrom(caller: WalkthroughUnit): CallLink[] {
+    return this.nameLinks.filter((link) => link.from === caller.id);
+  }
+
   async linksFrom(caller: WalkthroughUnit): Promise<Found> {
-    const byNameOnly = () => ({ links: this.nameLinks.filter((link) => link.from === caller.id), complete: false });
     const doc = await this.documentOf(caller.filePath);
-    if (!doc) return byNameOnly();
-    const lines = doc.getText().split(/\r?\n/);
-    const range = {
-      startLine: this.session.drift.nearestEditorLineIndex(caller.filePath, caller.range.startLine),
-      endLine: this.session.drift.nearestEditorLineIndex(caller.filePath, caller.range.endLine),
-    };
-    const name = positionOfName(lines, range, nameOf(caller));
+    if (!doc) return { links: this.byNameFrom(caller), complete: false };
+    const code = codeText(caller.filePath, doc.getText()).split(/\r?\n/);
+    const editorLine = (line: number) => this.session.drift.nearestEditorLineIndex(caller.filePath, line);
+    // The row's own lines: a blank line joined to it can stretch `range` over unchanged code.
+    const ranges = spansOf(caller).map((span) => ({
+      startLine: editorLine(span.startLine),
+      endLine: editorLine(span.endLine),
+    }));
+    const found: Found = { links: [], complete: true };
+    const name = positionOfName(code, ranges, nameOf(caller));
     if (name) {
       const outgoing = await this.outgoingCalls(doc.uri, name);
-      if (outgoing !== UNAVAILABLE && outgoing !== undefined) {
-        const found: Found = { links: [], complete: true };
+      if (outgoing === UNAVAILABLE) found.complete = false;
+      else if (outgoing !== undefined) {
         for (const call of outgoing) await this.follow(caller, targetOf(call.to), bareName(call.to.name), found);
         return found;
       }
     }
 
-    const found: Found = { links: [], complete: true };
-    for (const site of callSites(lines, range, nameOf(caller))) {
-      const target = await this.definitionOf(doc.uri, site.position);
-      if (target) await this.follow(caller, target, site.name, found);
-      else this.addByName(caller, site.name, found);
+    for (const site of callSites(code, ranges, name)) {
+      const targets = await this.locations(doc.uri, 'vscode.executeDefinitionProvider', site.position, found);
+      if (targets[0]) await this.follow(caller, targets[0], site.name, found);
+      else {
+        found.complete = false;
+        this.addByName(caller, site.name, found);
+      }
     }
     return found;
   }
 
+  private once<T>(command: string, uri: vscode.Uri, position: vscode.Position, ask: () => Promise<T>): Promise<T> {
+    const key = `${command}\0${uri.fsPath}\0${position.line}:${position.character}`;
+    let answer = this.answers.get(key) as Promise<T> | undefined;
+    if (!answer) this.answers.set(key, (answer = ask()));
+    return answer;
+  }
+
+  /** `undefined`: this server has no call hierarchy here. */
   private async outgoingCalls(
     uri: vscode.Uri,
     position: vscode.Position
   ): Promise<vscode.CallHierarchyOutgoingCall[] | typeof UNAVAILABLE | undefined> {
     const items = await this.lookup.ask<vscode.CallHierarchyItem[]>(uri, 'vscode.prepareCallHierarchy', uri, position);
-    if (items === UNAVAILABLE || !items?.[0]) return undefined;
-    return this.outgoingFrom(items[0]);
+    if (items === UNAVAILABLE) return UNAVAILABLE;
+    return items?.[0] ? this.outgoingFrom(items[0]) : undefined;
   }
 
-  private async outgoingFrom(
+  private outgoingFrom(
     item: vscode.CallHierarchyItem
   ): Promise<vscode.CallHierarchyOutgoingCall[] | typeof UNAVAILABLE | undefined> {
-    const calls = await this.lookup.ask<vscode.CallHierarchyOutgoingCall[]>(item.uri, 'vscode.provideOutgoingCalls', item);
-    if (calls === UNAVAILABLE || !calls) return calls;
-    const order = (call: vscode.CallHierarchyOutgoingCall) =>
-      (call.fromRanges[0]?.start.line ?? 0) * 10_000 + (call.fromRanges[0]?.start.character ?? 0);
-    return [...calls].sort((a, b) => order(a) - order(b));
+    return this.once('vscode.provideOutgoingCalls', item.uri, item.selectionRange.start, async () => {
+      const calls = await this.lookup.ask<vscode.CallHierarchyOutgoingCall[]>(
+        item.uri,
+        'vscode.provideOutgoingCalls',
+        item
+      );
+      if (calls === UNAVAILABLE || !calls) return calls;
+      const at = (call: vscode.CallHierarchyOutgoingCall) => call.fromRanges[0]?.start;
+      return [...calls].sort(
+        (a, b) => (at(a)?.line ?? 0) - (at(b)?.line ?? 0) || (at(a)?.character ?? 0) - (at(b)?.character ?? 0)
+      );
+    });
   }
 
-  private async definitionOf(uri: vscode.Uri, position: vscode.Position): Promise<Target | undefined> {
-    return (await this.locations(uri, 'vscode.executeDefinitionProvider', position))[0];
-  }
-
-  private async locations(uri: vscode.Uri, command: string, position: vscode.Position): Promise<Target[]> {
-    const answer = await this.lookup.ask<Array<vscode.Location | vscode.LocationLink>>(uri, command, uri, position);
+  private async locations(uri: vscode.Uri, command: string, position: vscode.Position, found: Found): Promise<Target[]> {
+    const answer = await this.once(command, uri, position, () =>
+      this.lookup.ask<Array<vscode.Location | vscode.LocationLink>>(uri, command, uri, position)
+    );
+    if (answer === UNAVAILABLE) found.complete = false;
     if (answer === UNAVAILABLE || !answer) return [];
     return (Array.isArray(answer) ? answer : [answer]).map((location) =>
       'targetUri' in location
@@ -134,10 +165,16 @@ export class CallLinkFinder {
     const doc = await this.documentOf(filePath);
     if (!doc) return;
     const answer = await this.lookup.symbolTree(doc);
+    if (typeof answer === 'string') found.complete = false;
     const tree = typeof answer === 'string' ? [] : answer;
 
     if (isInterfaceMember(tree, target.position.line + 1)) {
-      const implementations = await this.locations(target.uri, 'vscode.executeImplementationProvider', target.position);
+      const implementations = await this.locations(
+        target.uri,
+        'vscode.executeImplementationProvider',
+        target.position,
+        found
+      );
       if (implementations.length === 0) return this.addByName(caller, calledName, found);
       for (const implementation of implementations) {
         const unit = await this.changedFunctionAt(implementation);
@@ -173,15 +210,16 @@ export class CallLinkFinder {
     found: Found
   ): Promise<void> {
     const lines = doc.getText().split(/\r?\n/);
-    const rows = tree.length > 0 ? symbolRowsOf(tree, lines) : patternSymbols(doc.uri.fsPath, doc.getText());
+    const rows = tree.length > 0 ? symbolRowsOf(tree, lines, doc.uri.fsPath) : patternSymbols(doc.uri.fsPath, doc.getText());
     const line = target.position.line + 1;
     const between = rows.find(
       (row) => (row.kind === 'function' || row.kind === 'method') && line >= row.startLine && line <= row.endLine
     );
     if (!between) return;
-    const range = { startLine: between.startLine - 1, endLine: between.endLine - 1 };
-    for (const site of callSites(lines, range, nameOf(between))) {
-      const next = await this.definitionOf(target.uri, site.position);
+    const code = codeText(doc.uri.fsPath, doc.getText()).split(/\r?\n/);
+    const ranges = [{ startLine: between.startLine - 1, endLine: between.endLine - 1 }];
+    for (const site of callSites(code, ranges, positionOfName(code, ranges, nameOf(between)))) {
+      const [next] = await this.locations(target.uri, 'vscode.executeDefinitionProvider', site.position, found);
       if (next) await this.addThrough(caller, next, between.shortLabel, found);
     }
   }
@@ -217,54 +255,41 @@ export class CallLinkFinder {
   }
 }
 
-const bareName = (name: string) =>
-  name.replace(/(?<=[\w$>])\s*\(.*\)(?:\s*:.*)?$/, '').split(/[.)]/).pop()!;
-
 const targetOf = (item: vscode.CallHierarchyItem): Target => ({
   uri: item.uri,
   position: item.selectionRange.start,
   item,
 });
 
-// Strings and comments are blanked, not removed, so columns stay where the server expects them.
-const codeColumns = (line: string) =>
-  line
-    .replace(/(['"`])(?:\\.|(?!\1)[^\\])*\1/g, (text) => ' '.repeat(text.length))
-    .replace(/\/\/.*$|^\s*(?:#|\/\*|\*).*$/, (text) => ' '.repeat(text.length));
+interface Lines {
+  startLine: number;
+  endLine: number;
+}
 
-function positionOfName(
-  lines: readonly string[],
-  range: { startLine: number; endLine: number },
-  name: string
-): vscode.Position | undefined {
-  const pattern = new RegExp(`(?<![\\w$])${name.replace(/\$/g, '\\$')}(?![\\w$])`);
-  for (let line = range.startLine; line <= range.endLine; line++) {
-    const match = codeColumns(lines[line] ?? '').match(pattern);
-    if (match) return new vscode.Position(line, match.index!);
+function positionOfName(code: readonly string[], ranges: readonly Lines[], name: string): vscode.Position | undefined {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(?<![\\w$])${escaped}(?![\\w$])`);
+  for (const range of ranges) {
+    for (let line = range.startLine; line <= range.endLine; line++) {
+      const match = (code[line] ?? '').match(pattern);
+      if (match) return new vscode.Position(line, match.index!);
+    }
   }
   return undefined;
 }
 
-/** Each distinct thing called in the range, such as `a.get(` and `b.get(`, at its first use. */
-function callSites(
-  lines: readonly string[],
-  range: { startLine: number; endLine: number },
-  ownName: string
-): CallSite[] {
+/** Each distinct thing called, such as `a.get(` and `b.get(`, at its first use; not the declaration itself. */
+function callSites(code: readonly string[], ranges: readonly Lines[], declaration?: vscode.Position): CallSite[] {
   const sites = new Map<string, CallSite>();
-  let declarationSeen = false;
-  for (let line = range.startLine; line <= range.endLine; line++) {
-    const code = codeColumns(lines[line] ?? '');
-    for (const match of code.matchAll(/([\w$.:>-]*?)(?<![\w$])([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\(/g)) {
-      const [, receiver, name] = match as unknown as [string, string, string];
-      if (NOT_CALLS.has(name)) continue;
-      if (name === ownName && !declarationSeen) {
-        declarationSeen = true;
-        continue;
+  for (const range of ranges) {
+    for (let line = range.startLine; line <= range.endLine; line++) {
+      for (const match of (code[line] ?? '').matchAll(/([\w$.:>-]*?)(?<![\w$])([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\(/g)) {
+        const [, receiver, name] = match as unknown as [string, string, string];
+        const column = match.index! + receiver.length;
+        if (NOT_CALLS.has(name) || (line === declaration?.line && column === declaration.character)) continue;
+        const key = `${receiver}${name}`;
+        if (!sites.has(key)) sites.set(key, { name, position: new vscode.Position(line, column) });
       }
-      const key = `${receiver}${name}`;
-      const column = match.index! + receiver.length;
-      if (!sites.has(key)) sites.set(key, { name, position: new vscode.Position(line, column) });
     }
   }
   return [...sites.values()];

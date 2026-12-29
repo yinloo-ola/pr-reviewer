@@ -150,3 +150,31 @@ describe('call trees', () => {
     }
   });
 });
+
+describe('name links read code only', () => {
+  const unit = (name: string, spans: Array<[number, number]>) =>
+    ({
+      id: name,
+      filePath: 'a.py',
+      shortLabel: `${name}()`,
+      kind: 'function',
+      range: { startLine: spans[0]![0], endLine: spans.at(-1)![1] },
+      spans: spans.map(([startLine, endLine]) => ({ startLine, endLine })),
+    }) as unknown as WalkthroughUnit;
+
+  test('skips comments, docstrings and unchanged code between a row and its blank line', () => {
+    const text = [
+      'def a():', // 1
+      '    """', // 2
+      '    call b() first', // 3
+      '    """', // 4
+      '    x = 1  # then b()', // 5
+      '    y = 7 // c()', // 6
+      'def keep():', // 7
+      '    b()', // 8
+      '', // 9
+    ].join('\n');
+    const units = [unit('a', [[1, 6], [9, 9]]), unit('b', [[20, 21]]), unit('c', [[30, 31]])];
+    expect(linkByName(units, new Map([['a.py', text]])).map((link) => link.to)).toEqual(['c']);
+  });
+});

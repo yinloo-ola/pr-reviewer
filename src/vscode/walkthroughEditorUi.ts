@@ -229,7 +229,7 @@ export class WalkthroughEditorUi implements vscode.Disposable {
       if (tracked && !computeUnitProgress(this.session, tracked).isReviewed) return tracked;
     }
     const links = this.walkthrough.getPlan()?.links ?? [];
-    return reviewOrder(units, links).order.find(
+    return reviewOrder(units, links).find(
       (u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed
     );
   }
