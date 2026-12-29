@@ -55,7 +55,7 @@ export interface MockState {
   registeredContentProviders: Map<string, any>;
   treeVisibilityListeners: Array<(e: { visible: boolean }) => any>;
   tabGroups: Array<{ activeTab?: { input: unknown } }>;
-  tabChangeListeners: Array<() => any>;
+  tabChangeListeners: Array<(e?: any) => any>;
 }
 
 export function createMemoryMemento(delayMs = 0) {
@@ -226,6 +226,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
       selection: new Selection(0, 0, 0, 0),
       selections: [new Selection(0, 0, 0, 0)],
       revealedRanges: [] as any[],
+      revealTypes: [] as any[],
       setDecorations(type: any, ranges: any[]) {
         let map = state.decorationsByEditor.get(editor);
         if (!map) {
@@ -234,8 +235,9 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         }
         map.set(type, ranges);
       },
-      revealRange(range: any) {
+      revealRange(range: any, type?: number) {
         editor.revealedRanges.push(range);
+        editor.revealTypes.push(type);
       },
     };
     return editor;
@@ -257,7 +259,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     Uri,
     TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
     OverviewRulerLane: { Left: 1, Center: 2, Right: 4, Full: 7 },
-    TextEditorRevealType: { Default: 0, InCenter: 1 },
+    TextEditorRevealType: { Default: 0, InCenter: 1, AtTop: 3 },
     ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
     commands: {
       registerCommand(name: string, fn: (...args: any[]) => any) {
@@ -478,7 +480,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
       get all() {
         return state.tabGroups;
       },
-      onDidChangeTabs(listener: () => any) {
+      onDidChangeTabs(listener: (e?: any) => any) {
         state.tabChangeListeners.push(listener);
         return { dispose: () => {} };
       },

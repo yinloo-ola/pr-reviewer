@@ -354,6 +354,15 @@
     },
     "colors": [
       {
+        "id": "prReview.focusedUnitBackground",
+        "description": "Background of the whole function or block the selected walkthrough row covers.",
+        "defaults": {
+          "dark": "#58a6ff1f",
+          "light": "#0969da17",
+          "highContrast": "#58a6ff33"
+        }
+      },
+      {
         "id": "prReview.reviewedBackground",
         "description": "Background of lines marked reviewed.",
         "defaults": {

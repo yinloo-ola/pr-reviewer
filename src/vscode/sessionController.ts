@@ -29,6 +29,7 @@ import {
   onDidChangeTabsIfSupported,
   partialWorkspaceApi,
   treeViewHasVisibilityApi,
+  zeroWidthRangeAt,
 } from './vscodeCompat';
 
 function isDiffTabWithBaseScheme(input: unknown): boolean {
@@ -116,7 +117,10 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.syncActivityState();
       },
     });
-    this.session.onPrInvalidated(() => this.opener.clearBaseCache());
+    this.session.onPrInvalidated(() => {
+      this.opener.clearBaseCache();
+      this.decorations.setFocus(undefined);
+    });
     this.loader.setOnManualRefresh(() => {
       this.opener.clearBaseCache();
       this.walkthrough.invalidate();
@@ -435,8 +439,21 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         })
       );
     }
-    const tabListener = onDidChangeTabsIfSupported(() => this.syncActivityState());
+    const tabListener = onDidChangeTabsIfSupported((closed) => {
+      this.dropFocusIfClosed(closed);
+      this.syncActivityState();
+    });
     if (tabListener) this.disposables.push(tabListener);
+  }
+
+  private dropFocusIfClosed(closedInputs: unknown[]): void {
+    const focused = this.decorations.focusedFile;
+    if (!focused) return;
+    const closedFocus = closedInputs.some((input) => {
+      const uri = modifiedUriOfDiffTab(input) ?? (input as { uri?: vscode.Uri } | undefined)?.uri;
+      return uri !== undefined && isFileScheme(uri) && this.session.fileKeyOf(uri) === focused;
+    });
+    if (closedFocus) this.decorations.setFocus(undefined);
   }
 
   private showProgressInTreeHeader(summaries: readonly FileReviewSummary[]): void {
@@ -504,6 +521,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const next: SidebarViewMode = this.effectiveViewMode() === 'walkthrough' ? 'files' : 'walkthrough';
     this.userViewMode = next;
     if (next === 'walkthrough') await this.walkthrough.ensurePlan();
+    else this.decorations.setFocus(undefined);
     this.decorations.refreshAllVisible(true);
     this.comments.host.syncAll();
     this.treeProvider.refresh();
@@ -530,9 +548,21 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const unit = plan?.units.find((u) => u.id === unitId);
     if (!unit) return;
     this.editorUi.setActiveUnitId(unit.id);
-    const focusRange = unit.changedRanges[0] ?? unit.range;
-    await this.opener.openUnreviewed(unit.filePath, focusRange);
+    const firstLine = { startLine: unit.range.startLine, endLine: unit.range.startLine };
+    await this.opener.openUnreviewed(unit.filePath, firstLine);
+    this.decorations.setFocus({ filePath: unit.filePath, ranges: [unit.range] });
+    await this.revealAtTop(unit.filePath, unit.range.startLine);
     this.editorUi.refresh();
+  }
+
+  private async revealAtTop(filePath: string, prLine: number): Promise<void> {
+    for (const editor of getAllOpenEditors()) {
+      if (!isFileScheme(editor.document.uri) || this.session.fileKeyOf(editor.document) !== filePath) continue;
+      // Unsaved lines above move the row; wait for the mapping before scrolling to it.
+      await this.session.drift.sync(editor.document).catch(() => undefined);
+      const line = this.session.drift.nearestEditorLineIndex(filePath, prLine);
+      editor.revealRange(zeroWidthRangeAt(line), vscode.TextEditorRevealType.AtTop);
+    }
   }
 
   private async toggleUnitReviewed(arg?: WalkthroughUnitNode | string): Promise<void> {
@@ -630,6 +660,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       if (event.affectsConfiguration('prReview.showUnreviewedLabel')) applyLabelSetting();
       if (event.affectsConfiguration('prReview.defaultViewMode')) {
         this.userViewMode = undefined;
+        if (this.effectiveViewMode() === 'files') this.decorations.setFocus(undefined);
         this.treeProvider.refresh();
       }
     });

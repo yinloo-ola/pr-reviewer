@@ -65,6 +65,7 @@ function createUnreviewedEndOfRangeLabel(): vscode.TextEditorDecorationType {
 
 interface EditorDrawState {
   stateKey: string;
+  focusSig?: string;
   reviewedSig?: string;
   unreviewedSig?: string;
   mustSig?: string;
@@ -113,6 +114,11 @@ export class DecorationManager implements vscode.Disposable {
     'prReview.safeToSkipForeground'
   );
   private readonly unreviewedLabelDecoration = createUnreviewedEndOfRangeLabel();
+  private readonly focusDecoration = vscode.window.createTextEditorDecorationType({
+    backgroundColor: new vscode.ThemeColor('prReview.focusedUnitBackground'),
+    isWholeLine: true,
+  });
+  private focus: { filePath: string; ranges: readonly LineRange[] } | undefined;
   private showUnreviewedLabel = false;
   private readonly filesWithAmberEnabled = new Set<string>();
   private readonly fileRevisions = new Map<string, number>();
@@ -130,6 +136,19 @@ export class DecorationManager implements vscode.Disposable {
     if (this.showUnreviewedLabel === show) return;
     this.showUnreviewedLabel = show;
     if (redraw) this.refreshAllVisible(true);
+  }
+
+  get focusedFile(): string | undefined {
+    return this.focus?.filePath;
+  }
+
+  /** Tints the lines (PR head numbers) of the walkthrough row being looked at; only one at a time. */
+  setFocus(focus: { filePath: string; ranges: readonly LineRange[] } | undefined): void {
+    for (const filePath of [this.focus?.filePath, focus?.filePath]) {
+      if (filePath) this.invalidateFile(filePath);
+    }
+    this.focus = focus;
+    this.refreshAllVisible(false);
   }
 
   enableAmberForFile(filePath: string): void {
@@ -163,6 +182,7 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   clearAllVisible(): void {
+    this.focus = undefined;
     this.filesWithAmberEnabled.clear();
     this.fileRevisions.clear();
     this.globalRevision++;
@@ -170,6 +190,7 @@ export class DecorationManager implements vscode.Disposable {
       if (isDocumentClosed(editor.document)) continue;
       const cache = this.lastDrawnByEditorObject.get(editor);
       if (!cache) continue;
+      if (cache.focusSig) editor.setDecorations(this.focusDecoration, []);
       if (cache.reviewedSig) editor.setDecorations(this.reviewedDecoration, []);
       if (cache.unreviewedSig) editor.setDecorations(this.unreviewedDecoration, []);
       if (cache.mustSig) editor.setDecorations(this.mustReviewDecoration, []);
@@ -180,6 +201,7 @@ export class DecorationManager implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.focusDecoration.dispose();
     this.reviewedDecoration.dispose();
     this.unreviewedDecoration.dispose();
     this.mustReviewDecoration.dispose();
@@ -215,6 +237,7 @@ export class DecorationManager implements vscode.Disposable {
 
     const nextCache: EditorDrawState = cache ?? { stateKey };
     nextCache.stateKey = stateKey;
+    this.drawFocus(editor, fileKey, nextCache);
     this.drawReviewed(editor, fileKey, nextCache);
     if (this.filesWithAmberEnabled.has(fileKey)) {
       this.drawUnreviewed(editor, fileKey, nextCache);
@@ -222,6 +245,15 @@ export class DecorationManager implements vscode.Disposable {
       this.clearUnreviewed(editor, nextCache);
     }
     this.lastDrawnByEditorObject.set(editor, nextCache);
+  }
+
+  private drawFocus(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {
+    const prRanges = this.focus?.filePath === fileKey ? this.focus.ranges : [];
+    const ranges = this.provider.toEditorRanges(fileKey, prRanges);
+    const sig = rangesSignature(ranges);
+    if ((cache.focusSig ?? '') === sig) return;
+    cache.focusSig = sig;
+    editor.setDecorations(this.focusDecoration, oneRangePerBlock(editor.document, ranges));
   }
 
   private drawReviewed(editor: vscode.TextEditor, fileKey: string, cache: EditorDrawState): void {

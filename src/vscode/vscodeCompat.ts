@@ -83,10 +83,12 @@ export function getActiveTabInputsIfSupported(): unknown[] | undefined {
   return tabGroups.all.map((group) => group.activeTab?.input).filter((input) => input !== undefined);
 }
 
-export function onDidChangeTabsIfSupported(listener: () => void): vscode.Disposable | undefined {
+export function onDidChangeTabsIfSupported(
+  listener: (closedInputs: unknown[]) => void
+): vscode.Disposable | undefined {
   const tabGroups = (vscode.window as Partial<typeof vscode.window>).tabGroups;
   if (typeof tabGroups?.onDidChangeTabs !== 'function') return undefined;
-  return tabGroups.onDidChangeTabs(() => listener());
+  return tabGroups.onDidChangeTabs((event) => listener(event?.closed?.map((tab) => tab.input) ?? []));
 }
 
 export function registerCodeLensProviderIfSupported(
