@@ -102,6 +102,8 @@ export interface WalkthroughPlan {
   summary?: string;
   guideStale?: boolean;
   units: WalkthroughUnit[];
+  /** Calls between changed functions, for nesting them. */
+  links?: Array<{ from: string; to: string; byName?: boolean }>;
   draftComments: AiDraftComment[];
 }
 

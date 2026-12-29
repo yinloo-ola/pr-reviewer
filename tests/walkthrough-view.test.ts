@@ -194,4 +194,59 @@ describe('walkthrough view', () => {
     expect(view.state.decorationsByEditor.get(editor)!.get(tint)!.map((r: any) => r.start.line)).toEqual([0, 2]);
     expect(editor.revealedRanges.at(-1).start.line).toBe(0);
   });
+
+  const CHAIN = 'packages/app/src/chain.ts';
+  const chain = (value: number, call: string) =>
+    [
+      'export function main() {',
+      `  ${call}(${value});`,
+      '}',
+      'export function helper(x: number) {',
+      `  deep(x + ${value});`,
+      '}',
+      'export function deep(x: number) {',
+      `  return x + ${value};`,
+      '}',
+      '',
+    ].join('\n');
+
+  test('nests rows, opens one level, and leaves a ticked row in its place', async () => {
+    const view = await loadPr({ [CHAIN]: chain(0, 'noop') }, { [CHAIN]: chain(1, 'helper') });
+    const walk = async () => {
+      const [group] = await view.tree.getChildren();
+      const [main] = await view.tree.getChildren(group);
+      const [helper] = await view.tree.getChildren(main);
+      const [deep] = await view.tree.getChildren(helper);
+      return { main, helper, deep };
+    };
+    const { main, helper, deep } = await walk();
+    const { Expanded, Collapsed, None } = view.vscodeMock.TreeItemCollapsibleState;
+    expect([main, helper, deep].map((node) => [node.label, node.collapsibleState])).toEqual([
+      ['main()', Expanded],
+      ['helper()', Collapsed],
+      ['deep()', None],
+    ]);
+    expect(helper.description).toContain('by name');
+    expect(view.tree.getParent(deep).label).toBe('helper()');
+
+    await view.vscodeMock.commands.executeCommand('prReview.toggleUnitReviewed', deep);
+    expect((await walk()).deep.iconPath.id).toBe('check');
+    expect((await view.tree.getChildren()).map((group: any) => group.label)).toEqual(['Review (3)']);
+  });
+
+  test('keeps the header and bulk action of a priority whose rows sit in another tree', async () => {
+    const entry = 'packages/app/src/entry.ts';
+    const sensitive = 'packages/app/src/auth/lock.ts';
+    const view = await loadPr(
+      { [entry]: 'export function start() {\n  noop();\n}\n', [sensitive]: 'export function lock() {\n  return 0;\n}\n' },
+      { [entry]: 'export function start() {\n  lock();\n}\n', [sensitive]: 'export function lock() {\n  return 1;\n}\n' }
+    );
+    const groups = await view.tree.getChildren();
+    expect(groups.map((group: any) => [group.label, group.description])).toEqual([
+      ['Must Review (1)', undefined],
+      ['Review (1)', 'inside other trees'],
+    ]);
+    expect(await view.tree.getChildren(groups[1])).toEqual([]);
+    expect(groups[1].units.map((unit: any) => unit.shortLabel)).toEqual(['start()']);
+  });
 });

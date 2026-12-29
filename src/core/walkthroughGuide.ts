@@ -3,11 +3,11 @@ import { toPosixPath } from './diff';
 import { intersectSortedRanges, mergeRanges, rangesOfLines, subtractSortedRanges } from './rangeMath';
 import { prReviewKey } from './reviewStore';
 import {
-  analyzeIntraPrCalls,
   mapChangedRangesToSymbols,
   withTestBlocks,
   type ExtractedSymbol,
 } from './symbolExtractor';
+import { linkByName } from './callTree';
 import { higherPriorityTier, mergeTierWithGuardrail, tierRank } from './triageRules';
 import type {
   AiDraftComment,
@@ -413,30 +413,6 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
     fallbackUnits.push(...buildFallbackUnitsForFile(file, remaining, textByFile, serverRows));
   }
 
-  if (!guide && fallbackUnits.length > 0) {
-    const callInfo = analyzeIntraPrCalls(fallbackUnits, textByFile);
-    const labelById = new Map(fallbackUnits.map((u) => [u.id, u.shortLabel]));
-    for (const unit of fallbackUnits) {
-      const info = callInfo.get(unit.id);
-      if (!info) continue;
-      const related = [...info.calledBy, ...info.calls]
-        .map((id) => labelById.get(id))
-        .filter((name): name is string => Boolean(name));
-      if (related.length > 0) unit.related = [...new Set(related)].slice(0, 6);
-      if (info.isSharedTarget) {
-        unit.isMain = true;
-        unit.tier = 'must';
-        unit.reason = `Shared target · called by ${info.calledBy.length} changed functions`;
-        unit.triageRanges = unit.triageRanges.map((r) => ({ ...r, tier: 'must', reason: unit.reason }));
-      } else if (info.isCallRoot) {
-        unit.isMain = true;
-        if (unit.tier === 'review') {
-          unit.reason = `Entry candidate · calls ${info.calls.length} changed functions`;
-        }
-      }
-    }
-  }
-
   const allUnits = [...units, ...fallbackUnits];
   // Within each tier, keep main entry/abstraction first while preserving reading order.
   allUnits.sort((a, b) => {
@@ -461,6 +437,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
     ...(guide?.summary ? { summary: guide.summary } : {}),
     ...(guideStale ? { guideStale: true } : {}),
     units: allUnits,
+    links: linkByName(allUnits, textByFile),
     draftComments,
   };
 }

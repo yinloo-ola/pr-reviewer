@@ -1,5 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { buildCallTrees, type CallGroup, type CallRow } from '../core/callTree';
 import { isInlineThread } from '../core/githubClient';
 import type { MappedLineRange } from '../core/lineMap';
 import type {
@@ -21,38 +22,36 @@ import { rangesSignature } from './decorations';
 import type { UnitProgressInfo } from './walkthroughEditorUi';
 
 export type SidebarViewMode = 'walkthrough' | 'files';
-type WalkthroughGroupKey = 'must' | 'review' | 'skip' | 'done';
-
-const WALKTHROUGH_GROUP_LABELS: Record<WalkthroughGroupKey, string> = {
+const WALKTHROUGH_GROUP_LABELS: Record<TriageTier, string> = {
   must: 'Must Review',
   review: 'Review',
   skip: 'Safe to Skip',
-  done: 'Reviewed',
 };
 
-const WALKTHROUGH_GROUP_ORDER: WalkthroughGroupKey[] = ['must', 'review', 'skip', 'done'];
-
-function walkthroughGroupCollapsibleState(key: WalkthroughGroupKey): vscode.TreeItemCollapsibleState {
-  if (key === 'skip' || key === 'done') return vscode.TreeItemCollapsibleState.Collapsed;
-  return vscode.TreeItemCollapsibleState.Expanded;
-}
-
-function walkthroughGroupIcon(key: WalkthroughGroupKey): vscode.ThemeIcon {
-  if (key === 'must') return new vscode.ThemeIcon('flame', new vscode.ThemeColor('prReview.mustReviewForeground'));
-  if (key === 'review') return new vscode.ThemeIcon('warning', new vscode.ThemeColor('prReview.unreviewedForeground'));
-  if (key === 'skip') return new vscode.ThemeIcon('pass', new vscode.ThemeColor('prReview.safeToSkipForeground'));
-  return new vscode.ThemeIcon('check', new vscode.ThemeColor('testing.iconPassed'));
+function walkthroughGroupIcon(tier: TriageTier): vscode.ThemeIcon {
+  if (tier === 'must') return new vscode.ThemeIcon('flame', new vscode.ThemeColor('prReview.mustReviewForeground'));
+  if (tier === 'review') return new vscode.ThemeIcon('warning', new vscode.ThemeColor('prReview.unreviewedForeground'));
+  return new vscode.ThemeIcon('pass', new vscode.ThemeColor('prReview.safeToSkipForeground'));
 }
 
 export class TriageGroupNode extends vscode.TreeItem {
   constructor(
-    public readonly groupKey: WalkthroughGroupKey,
+    public readonly group: CallGroup,
+    /** Every row of this priority, including those nested in other groups: what the bulk action marks. */
     public readonly units: WalkthroughUnit[]
   ) {
-    super(`${WALKTHROUGH_GROUP_LABELS[groupKey]} (${units.length})`, walkthroughGroupCollapsibleState(groupKey));
-    this.id = `triageGroup:${groupKey}`;
-    this.contextValue = groupKey === 'skip' ? 'triageGroupSkip' : 'triageGroup';
-    this.iconPath = walkthroughGroupIcon(groupKey);
+    super(
+      `${WALKTHROUGH_GROUP_LABELS[group.tier]} (${group.count})`,
+      group.rows.length === 0
+        ? vscode.TreeItemCollapsibleState.None
+        : group.tier === 'skip'
+          ? vscode.TreeItemCollapsibleState.Collapsed
+          : vscode.TreeItemCollapsibleState.Expanded
+    );
+    this.id = `triageGroup:${group.tier}`;
+    this.contextValue = group.tier === 'skip' ? 'triageGroupSkip' : 'triageGroup';
+    this.iconPath = walkthroughGroupIcon(group.tier);
+    if (group.rows.length === 0) this.description = 'inside other trees';
   }
 }
 
@@ -97,23 +96,39 @@ function formatUnitTooltip(unit: WalkthroughUnit, progress: UnitProgressInfo): v
   return new vscode.MarkdownString(lines.join('\n'));
 }
 
+// Entry points open one level; what is below them opens on demand.
+function rowState(parent: TriageGroupNode | WalkthroughUnitNode, row: CallRow): vscode.TreeItemCollapsibleState {
+  if (row.children.length === 0) return vscode.TreeItemCollapsibleState.None;
+  return parent instanceof TriageGroupNode
+    ? vscode.TreeItemCollapsibleState.Expanded
+    : vscode.TreeItemCollapsibleState.Collapsed;
+}
+
 export class WalkthroughUnitNode extends vscode.TreeItem {
+  readonly unit: WalkthroughUnit;
+
   constructor(
-    public readonly parent: TriageGroupNode,
-    public readonly unit: WalkthroughUnit,
+    public readonly parent: TriageGroupNode | WalkthroughUnitNode,
+    public readonly row: CallRow,
     progress: UnitProgressInfo,
     draftCount: number,
     threadCount: number
   ) {
-    super(unit.shortLabel, vscode.TreeItemCollapsibleState.None);
-    this.id = `unit:${unit.id}`;
+    const { unit } = row;
+    super(unit.shortLabel, rowState(parent, row));
+    this.unit = unit;
+    // One function can be in several places, so the id is the path to it. The host remembers open
+    // rows by id, so a row that gains callees needs a new one.
+    const above = parent instanceof TriageGroupNode ? 'unit:' : `${parent.id}>`;
+    this.id = `${above}${unit.id}${row.children.length > 0 ? '+' : ''}`;
     this.contextValue = unitContextValue(progress);
     this.iconPath = unitIcon(unit, progress);
     const fileBase = path.posix.basename(unit.filePath);
     const linePart = progress.totalLines > 0 ? ` · ${progress.reviewedLines}/${progress.totalLines}` : '';
     const draftPart = draftCount > 0 ? ` · ✦ ${draftCount}` : '';
     const commentPart = commentBadgeText(threadCount);
-    this.description = `${fileBase}${linePart}${draftPart}${commentPart}`;
+    const notePart = row.notes.map((note) => ` · ${note}`).join('');
+    this.description = `${fileBase}${linePart}${notePart}${draftPart}${commentPart}`;
     this.tooltip = formatUnitTooltip(unit, progress);
     this.command = {
       command: 'prReview.openWalkthroughUnit',
@@ -598,7 +613,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   // Selecting a row (`reveal`) needs the very objects the host was given, so walkthrough nodes are
   // kept until the next full redraw.
   private rootLoad: Promise<TreeNode[]> | undefined;
-  private readonly unitNodes = new Map<TriageGroupNode, WalkthroughUnitNode[]>();
+  private readonly unitNodes = new Map<TriageGroupNode | WalkthroughUnitNode, WalkthroughUnitNode[]>();
   private activeWalkthroughDrafts: readonly AiDraftComment[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
   private threadsByFile = new Map<string, PrReviewThread[]>();
@@ -639,12 +654,16 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     return element instanceof WalkthroughUnitNode ? element.parent : undefined;
   }
 
-  /** The row showing a unit, for `TreeView.reveal`. */
+  /** The row where a unit's callees are listed, for `TreeView.reveal`. */
   async unitNode(unitId: string): Promise<WalkthroughUnitNode | undefined> {
-    for (const group of await this.getChildren()) {
-      if (!(group instanceof TriageGroupNode)) continue;
-      const node = this.walkthroughChildren(group).find((row) => row.unit.id === unitId);
-      if (node) return node;
+    const pending = (await this.getChildren()).filter((node) => node instanceof TriageGroupNode) as Array<
+      TriageGroupNode | WalkthroughUnitNode
+    >;
+    for (let next = pending.shift(); next; next = pending.shift()) {
+      const children = this.walkthroughChildren(next);
+      const found = children.find((child) => child.unit.id === unitId && child.row.home);
+      if (found) return found;
+      pending.push(...children);
     }
     return undefined;
   }
@@ -703,7 +722,9 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
 
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
     if (!element) return this.loadRoot();
-    if (element instanceof TriageGroupNode) return this.walkthroughChildren(element);
+    if (element instanceof TriageGroupNode || element instanceof WalkthroughUnitNode) {
+      return this.walkthroughChildren(element);
+    }
     if (element instanceof GroupNode) return this.childrenOf(element.status, '', element.files);
     if (element instanceof GeneralCommentsGroupNode) {
       return element.comments.map((comment) => new GeneralCommentNode(comment));
@@ -727,17 +748,19 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     return load;
   }
 
-  private walkthroughChildren(group: TriageGroupNode): WalkthroughUnitNode[] {
+  private walkthroughChildren(parent: TriageGroupNode | WalkthroughUnitNode): WalkthroughUnitNode[] {
     if (!this.walkthrough) return [];
-    const shown = this.unitNodes.get(group);
+    const shown = this.unitNodes.get(parent);
     if (shown) return shown;
-    const nodes = group.units.map((unit) => {
+    const rows = parent instanceof TriageGroupNode ? parent.group.rows : parent.row.children;
+    const nodes = rows.map((row) => {
+      const { unit } = row;
       const progress = this.walkthrough!.unitProgress(unit);
       const draftCount = countDraftsInUnit(unit, this.activeWalkthroughDrafts);
       const threadCount = countThreadsInUnit(unit, this.threadsByFile.get(unit.filePath) ?? []);
-      return new WalkthroughUnitNode(group, unit, progress, draftCount, threadCount);
+      return new WalkthroughUnitNode(parent, row, progress, draftCount, threadCount);
     });
-    this.unitNodes.set(group, nodes);
+    this.unitNodes.set(parent, nodes);
     return nodes;
   }
 
@@ -785,25 +808,12 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this.lastDisplaySigByFile.clear();
     this.activeWalkthroughDrafts = plan.draftComments;
 
-    const buckets: Record<WalkthroughGroupKey, WalkthroughUnit[]> = {
-      must: [],
-      review: [],
-      skip: [],
-      done: [],
-    };
-    for (const unit of plan.units) {
-      const progress = this.walkthrough!.unitProgress(unit);
-      if (progress.isReviewed) buckets.done.push(unit);
-      else buckets[unit.tier].push(unit);
-    }
-
-    this.cachedTriageGroups = [];
-    for (const key of WALKTHROUGH_GROUP_ORDER) {
-      if (buckets[key].length > 0) this.cachedTriageGroups.push(new TriageGroupNode(key, buckets[key]));
-    }
-
-    const reviewedCount = buckets.done.length;
-    const criticalLeft = buckets.must.length + buckets.review.length;
+    this.cachedTriageGroups = buildCallTrees(plan.units, plan.links ?? []).map(
+      (group) => new TriageGroupNode(group, plan.units.filter((unit) => unit.tier === group.tier))
+    );
+    const left = plan.units.filter((unit) => !this.walkthrough!.unitProgress(unit).isReviewed);
+    const reviewedCount = plan.units.length - left.length;
+    const criticalLeft = left.filter((unit) => unit.tier !== 'skip').length;
     this.walkthrough!.onWalkthroughLoaded(plan, reviewedCount, criticalLeft);
 
     const generalComments = prComments?.generalComments ?? [];

@@ -73,15 +73,17 @@ describe('E2E: Walkthrough view, 3-tier triage, AI guide watcher, drafts, and pr
     await vscodeMock.commands.executeCommand('prReview.markUnitReviewedAndNext', mustUnit);
     expect(state.diffCalls.at(-1)?.title).toContain('index.ts');
 
-    const [reviewGroup] = await tree.getChildren();
+    const reviewGroup = (await tree.getChildren())[1];
     expect(String(reviewGroup.label)).toBe('Review (1)');
     const [reviewUnit] = await tree.getChildren(reviewGroup);
     state.nextInfoButton = 'Mark Safe to Skip Reviewed';
     await vscodeMock.commands.executeCommand('prReview.markUnitReviewedAndNext', reviewUnit);
 
-    // Accepting the safe-to-skip prompt marks bun.lock reviewed too!
+    // Accepting the safe-to-skip prompt marks bun.lock reviewed too; ticked rows stay in their groups.
     const finalGroups = await tree.getChildren();
-    expect(finalGroups.map((g: any) => String(g.label))).toEqual(['Reviewed (3)']);
+    expect(finalGroups.map((g: any) => String(g.label))).toEqual(['Must Review (1)', 'Review (1)', 'Safe to Skip (1)']);
+    const finalRows = (await Promise.all(finalGroups.map((group: any) => tree.getChildren(group)))).flat();
+    expect(finalRows.map((row: any) => row.iconPath.id)).toEqual(['check', 'check', 'check']);
     expect(workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile['bun.lock']).toBeDefined();
   });
 

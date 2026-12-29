@@ -57,7 +57,12 @@ export function mergeTierWithGuardrail(
 }
 
 export function isTestFilePath(filePath: string): boolean {
-  return /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(filePath) || /\.(?:test|spec)\.[^/]+$/i.test(filePath);
+  return (
+    /(?:^|\/)(?:tests?|__tests__|specs?)\//i.test(filePath) ||
+    /\.(?:test|spec)\.[^/]+$/i.test(filePath) ||
+    /_test\.(?:go|dart)$/.test(filePath) ||
+    /Test\.php$/.test(filePath)
+  );
 }
 
 function fileLevelRule(
