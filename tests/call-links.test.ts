@@ -331,4 +331,32 @@ describe('call links: review findings', () => {
     for (let i = 0; i < 600 && !(await nested('(T).late()')); i++) await tick(10);
     expect(await nested('(T).late()')).toBe(true);
   }, 15_000);
+
+  test('asks for implementations of a method that has no body, whatever its class is called', async () => {
+    const view = await open(
+      {
+        'main.ts': ['export abstract class Sink {', '  abstract write(x: number): void;', '}', ...fn('flush', '  sink.write(V);')],
+        'file.ts': fn('write', '  return V;'),
+      },
+      (api) => {
+        definitions({ write: ['main.ts', 1] })(api);
+        const { vscodeMock, at } = api;
+        const symbolAt = (name: string, kind: number, start: number, end: number, children: unknown[] = []) => ({
+          name,
+          kind,
+          range: new vscodeMock.Range(start, 0, end, 1),
+          children,
+        });
+        vscodeMock.commands.registerCommand('vscode.executeImplementationProvider', async () => [at(['file.ts', 0])]);
+        // Dart reports an abstract class as an ordinary class (kind 4), not an interface.
+        vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async (uri: any) =>
+          uri.fsPath.endsWith('main.ts')
+            ? [symbolAt('Sink', 4, 0, 2, [symbolAt('write', 5, 1, 1)]), symbolAt('flush', 11, 3, 5)]
+            : [symbolAt('write', 11, 0, 2)]
+        );
+      }
+    );
+    await view.found();
+    expect((await view.outline()).join('\n')).toContain('flush()\n  write() [via interface]');
+  });
 });

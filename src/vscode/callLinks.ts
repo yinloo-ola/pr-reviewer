@@ -13,6 +13,7 @@ import { coversLine, spansOf } from '../core/walkthroughGuide';
 import { UNAVAILABLE, type CodeLookup } from './codeLookup';
 import type { ReviewSession } from './reviewSession';
 
+const METHOD_KINDS = new Set([5 /* method */, 11 /* function */]);
 const NOT_CALLS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'func', 'function', 'fn', 'def', 'elif', 'match']);
 
 /** A place in a file that a server pointed at, in editor positions. */
@@ -168,7 +169,8 @@ export class CallLinkFinder {
     if (typeof answer === 'string') found.complete = false;
     const tree = typeof answer === 'string' ? [] : answer;
 
-    if (isInterfaceMember(tree, target.position.line + 1)) {
+    const line = target.position.line + 1;
+    if (isInterfaceMember(tree, line) || hasNoBody(tree, doc, line)) {
       const implementations = await this.locations(
         target.uri,
         'vscode.executeImplementationProvider',
@@ -293,6 +295,20 @@ function callSites(code: readonly string[], ranges: readonly Lines[], declaratio
     }
   }
   return [...sites.values()];
+}
+
+// An abstract method: Dart and others report its class as a plain class, not an interface.
+function hasNoBody(tree: readonly ServerSymbol[], doc: vscode.TextDocument, line: number): boolean {
+  for (const symbol of tree) {
+    if (line < symbol.startLine || line > symbol.endLine) continue;
+    if (hasNoBody(symbol.children, doc, line)) return true;
+    if (!METHOD_KINDS.has(symbol.kind)) continue;
+    const lines = doc.getText().split(/\r?\n/).slice(symbol.startLine - 1, symbol.endLine);
+    const code = codeText(doc.uri.fsPath, lines.join('\n'));
+    // Python marks a body with a colon, and always has one.
+    return !/\.py$/i.test(doc.uri.fsPath) && !/\{|=>/.test(code) && /;\s*$/.test(code);
+  }
+  return false;
 }
 
 function isInterfaceMember(tree: readonly ServerSymbol[], line: number): boolean {
