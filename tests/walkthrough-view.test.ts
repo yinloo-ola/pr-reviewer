@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { mockGitHubWithPr42, setupE2eHooks, tick } from './helpers/e2eHarness';
 import { commitPr } from './helpers/prRepo';
@@ -362,5 +363,46 @@ describe('walkthrough view', () => {
     view.treeView.setVisible(false);
     await view.run('prReview.openWalkthroughUnit', beta);
     expect(view.treeView.revealed).toHaveLength(1);
+  });
+});
+
+describe('walkthrough view with an AI guide', () => {
+  const { createTrackedTempRepo } = setupE2eHooks();
+  const FILE = 'packages/app/src/total.ts';
+  const source = (value: number) =>
+    `export function total() {\n  return ${value};\n}\n\n\n\n\n\nexport function untouched() {\n  return 0;\n}\n`;
+
+  test('ticks a note on unchanged code by itself, without ticking the rest of the file', async () => {
+    const { repoRoot, subWorkspace } = createTrackedTempRepo();
+    const { headSha, prFiles } = commitPr(repoRoot, { [FILE]: source(0) }, { [FILE]: source(1) });
+    mockGitHubWithPr42(headSha, { prFiles });
+    mkdirSync(path.join(repoRoot, '.git/pr-reviewer'), { recursive: true });
+    writeFileSync(
+      path.join(repoRoot, '.git/pr-reviewer/pr-42-guide.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        headSha,
+        units: [{ filePath: FILE, symbol: 'untouched()', startLine: 9, endLine: 11, tier: 'review', reason: 'Now stale' }],
+      })
+    );
+    const mock = createForkVscodeMock(subWorkspace, { withTreeVisibility: true, withWalkthroughUi: true });
+    loadBundledExtension(mock.vscodeMock).activate(mock.context);
+    await mock.vscodeMock.commands.executeCommand('prReview.selectPr');
+    const tree = mock.state.treeProviders.get('prReview.reviewTree');
+    const rows = async () => {
+      const [group] = await tree.getChildren();
+      return tree.getChildren(group);
+    };
+    const ticked = async () => (await rows()).map((row: any) => [row.label, row.iconPath.id === 'check']);
+    const noteRow = async () => (await rows()).find((row: any) => row.label === 'untouched()');
+
+    expect((await noteRow()).tooltip.value).toContain('Now stale');
+    await mock.vscodeMock.commands.executeCommand('prReview.toggleUnitReviewed', await noteRow());
+    expect((await ticked()).sort()).toEqual([
+      ['total()', false],
+      ['untouched()', true],
+    ]);
+    await mock.vscodeMock.commands.executeCommand('prReview.toggleUnitReviewed', await noteRow());
+    expect((await ticked()).map((row: any[]) => row[1])).toEqual([false, false]);
   });
 });

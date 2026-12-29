@@ -51,6 +51,10 @@ export interface WalkthroughUnit {
   range: LineRange;
   /** The lines the row covers, when they are not one block; see `spansOf`. */
   spans?: LineRange[];
+  /** What the AI guide says about this row, most serious first. */
+  notes?: string[];
+  /** For a row that only holds a guide note on unchanged code: the lines a tick records. */
+  noteLines?: LineRange;
   kind?: 'function' | 'method' | 'type' | 'test' | 'declaration' | 'imports' | 'other';
   changedRanges: LineRange[];
   tier: TriageTier;

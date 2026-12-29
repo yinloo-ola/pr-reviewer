@@ -191,48 +191,69 @@ function buildSingleTriageRange(
   };
 }
 
+const entryTier = (entry: { tier: TriageTier; confidence?: number }) => mergeTierWithGuardrail(undefined, entry.tier, entry.confidence);
+
+/** Each entry's priority goes on its own lines, the most serious first; other lines keep the rules'. */
 function resolveUnitTriageRanges(
   changedRanges: readonly LineRange[],
   ruleTriage: readonly TriageRange[] | undefined,
-  aiUnit?: PrWalkthroughGuideUnitV1
+  entries: readonly PrWalkthroughGuideUnitV1[] = []
 ): TriageRange[] {
+  const claims = entries
+    .flatMap((entry) => {
+      const sub = (entry.ranges ?? []).map((range) => ({
+        span: { startLine: range.startLine, endLine: range.endLine },
+        tier: range.tier,
+        confidence: range.confidence ?? entry.confidence,
+        reason: range.reason || entry.reason,
+      }));
+      const rest = subtractSortedRanges(
+        [{ startLine: entry.startLine, endLine: entry.endLine }],
+        mergeRanges(sub.map((claim) => claim.span))
+      ).map((span) => ({ span, tier: entry.tier, confidence: entry.confidence, reason: entry.reason }));
+      return [...sub, ...rest];
+    })
+    .sort((a, b) => tierRank(entryTier(a)) - tierRank(entryTier(b)));
+
   const result: TriageRange[] = [];
-  for (const changed of changedRanges) {
-    const aiSubRanges = (aiUnit?.ranges ?? [])
-      .map((sub) => {
-        const startLine = Math.max(sub.startLine, changed.startLine);
-        const endLine = Math.min(sub.endLine, changed.endLine);
-        return startLine <= endLine ? { sub, span: { startLine, endLine } } : undefined;
-      })
-      .filter((entry): entry is NonNullable<typeof entry> => entry !== undefined);
-
-    if (aiSubRanges.length === 0) {
-      result.push(
-        buildSingleTriageRange(changed, ruleTriage, aiUnit?.tier, aiUnit?.confidence, aiUnit?.reason)
-      );
-      continue;
+  let open = [...changedRanges];
+  for (const claim of claims) {
+    const hit = intersectSortedRanges(open, [claim.span]);
+    for (const span of hit) {
+      result.push(buildSingleTriageRange(span, ruleTriage, claim.tier, claim.confidence, claim.reason));
     }
-
-    for (const { sub, span } of aiSubRanges) {
-      result.push(
-        buildSingleTriageRange(
-          span,
-          ruleTriage,
-          sub.tier,
-          sub.confidence ?? aiUnit?.confidence,
-          sub.reason || aiUnit?.reason
-        )
-      );
-    }
-
-    const covered = mergeRanges(aiSubRanges.map((entry) => entry.span));
-    for (const remainder of subtractSortedRanges([changed], covered)) {
-      result.push(
-        buildSingleTriageRange(remainder, ruleTriage, aiUnit?.tier, aiUnit?.confidence, aiUnit?.reason)
-      );
-    }
+    open = subtractSortedRanges(open, mergeRanges(hit));
   }
+  for (const span of open) result.push(buildSingleTriageRange(span, ruleTriage, undefined, undefined, undefined));
   return result.sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+}
+
+const touches = (entry: PrWalkthroughGuideUnitV1, spans: readonly LineRange[]) =>
+  intersectSortedRanges(spans, [{ startLine: entry.startLine, endLine: entry.endLine }]).length > 0;
+
+/** Shows the entries on a row; `entries` are most serious first. */
+function withNotes(
+  unit: WalkthroughUnit,
+  entries: readonly PrWalkthroughGuideUnitV1[],
+  stale: boolean
+): WalkthroughUnit {
+  const top = entries[0];
+  if (!top) return unit;
+  // A deterministic Must review that the guide ranked lower keeps its own reason.
+  const ruleKept = unit.tier === 'must' && entryTier(top) !== 'must';
+  const details = [...new Set(entries.flatMap((entry) => entry.detail ?? []))];
+  const related = [...new Set(entries.flatMap((entry) => entry.related ?? []))];
+  return {
+    ...unit,
+    reason: ruleKept ? unit.reason : top.reason,
+    notes: [...new Set(entries.map((entry) => entry.reason))],
+    ...(details.length > 0 ? { detail: details.join('\n\n') } : {}),
+    source: ruleKept ? 'rule' : 'ai',
+    ...(top.confidence !== undefined ? { confidence: top.confidence } : {}),
+    ...(entries.some((entry) => entry.isMain) ? { isMain: true } : {}),
+    ...(related.length > 0 ? { related } : {}),
+    ...(stale ? { isStale: true } : {}),
+  };
 }
 
 function unitTierFromRanges(triageRanges: readonly TriageRange[], fallbackTier: TriageTier): TriageTier {
@@ -246,12 +267,16 @@ function buildFallbackUnitsForFile(
   file: PrFileDiff,
   remainingChanged: readonly LineRange[],
   textByFile: ReadonlyMap<string, string>,
-  serverRows: readonly ExtractedSymbol[] | undefined
+  serverRows: readonly ExtractedSymbol[] | undefined,
+  entries: readonly PrWalkthroughGuideUnitV1[]
 ): WalkthroughUnit[] {
   const baseName = path.posix.basename(file.filePath);
   if (remainingChanged.length === 0) {
     const rule = file.ruleTriage?.[0];
-    const tier: TriageTier = rule?.tier ?? (file.classification === 'renamed' || file.classification === 'binary' ? 'skip' : 'review');
+    const top = entries[0];
+    const tier: TriageTier = top
+      ? mergeTierWithGuardrail(rule?.tier, top.tier, top.confidence)
+      : (rule?.tier ?? (file.classification === 'renamed' || file.classification === 'binary' ? 'skip' : 'review'));
     return [
       {
         id: `rule:${file.filePath}:whole`,
@@ -271,7 +296,11 @@ function buildFallbackUnitsForFile(
   const text = textByFile.get(file.filePath);
   if (!text) {
     return remainingChanged.map((range) => {
-      const triageRanges = resolveUnitTriageRanges([range], file.ruleTriage);
+      const triageRanges = resolveUnitTriageRanges(
+        [range],
+        file.ruleTriage,
+        entries.filter((entry) => touches(entry, [range]))
+      );
       const primary = triageRanges[0];
       const span = range.startLine === range.endLine ? `L${range.startLine}` : `L${range.startLine}–${range.endLine}`;
       return {
@@ -281,7 +310,7 @@ function buildFallbackUnitsForFile(
         shortLabel: `${baseName} (${span})`,
         range,
         changedRanges: [range],
-        tier: primary?.tier ?? 'review',
+        tier: unitTierFromRanges(triageRanges, 'review'),
         reason: primary?.reason ?? 'Changed lines',
         source: 'rule',
         triageRanges,
@@ -296,10 +325,16 @@ function buildFallbackUnitsForFile(
   return mapped.map((entry): WalkthroughUnit => {
     const repeat = seenLabels.get(entry.shortLabel) ?? 0;
     seenLabels.set(entry.shortLabel, repeat + 1);
-    let triageRanges = resolveUnitTriageRanges(entry.changedRanges, file.ruleTriage);
+    let triageRanges = resolveUnitTriageRanges(
+      entry.changedRanges,
+      file.ruleTriage,
+      entries.filter((guided) => touches(guided, entry.spans))
+    );
     const isImports = entry.kind === 'imports';
-    if (isImports && !triageRanges.some((range) => range.tier === 'must')) {
-      triageRanges = triageRanges.map((range) => ({ ...range, tier: 'skip', reason: 'Import-only change' }));
+    if (isImports) {
+      triageRanges = triageRanges.map((range) =>
+        range.source === 'rule' && range.tier !== 'must' ? { ...range, tier: 'skip', reason: 'Import-only change' } : range
+      );
     }
     const tier = unitTierFromRanges(triageRanges, isImports ? 'skip' : 'review');
     const primary = triageRanges.find((r) => r.tier === tier) ?? triageRanges[0];
@@ -356,65 +391,63 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
   const textByFile = options.textByFile ?? new Map<string, string>();
   const guide = options.guide;
   const guideStale = Boolean(guide && guide.headSha !== pr.headSha);
-  const units: WalkthroughUnit[] = [];
-  const coveredSpansByFile = new Map<string, LineRange[]>();
+  const stale = Boolean(guideStale);
+  const allUnits: WalkthroughUnit[] = [];
   const seenUnitIds = new Set<string>();
+  let noted = 0;
 
-  if (guide) {
-    for (const aiUnit of guide.units) {
-      const prFile = pr.files.get(aiUnit.filePath);
-      if (!prFile) continue;
-      const allChanged = rangesOfLines(prFile.changedLines);
-      const unitSpan: LineRange = { startLine: aiUnit.startLine, endLine: aiUnit.endLine };
-      const overlap = intersectSortedRanges(allChanged, [unitSpan]);
-      if (allChanged.length > 0 && overlap.length === 0) continue;
+  // The rows always come from the code; guide entries are attached to the rows they touch.
+  for (const file of pr.files.values()) {
+    const entries = (guide?.units ?? [])
+      .filter((entry) => entry.filePath === file.filePath)
+      .sort((a, b) => tierRank(entryTier(a)) - tierRank(entryTier(b)));
+    const changed = rangesOfLines(file.changedLines);
+    const rows = buildFallbackUnitsForFile(
+      file,
+      changed,
+      textByFile,
+      options.symbolsByFile?.get(file.filePath),
+      entries
+    );
+    const placed = new Set<PrWalkthroughGuideUnitV1>();
+    for (const row of rows) {
+      const here = changed.length === 0 ? entries : entries.filter((entry) => touches(entry, spansOf(row)));
+      for (const entry of here) placed.add(entry);
+      if (here.length > 0) noted++;
+      allUnits.push(withNotes(row, here, stale));
+    }
 
-      const triageRanges = resolveUnitTriageRanges(overlap, prFile.ruleTriage, aiUnit);
-      const bestRule = highestRuleTier(overlappingRuleTriage(prFile.ruleTriage, unitSpan));
-      const fallbackTier = mergeTierWithGuardrail(bestRule?.tier, aiUnit.tier, aiUnit.confidence);
-      const tier = unitTierFromRanges(triageRanges, fallbackTier);
-      const ruleOverrode = bestRule?.tier === 'must' && aiUnit.tier !== 'must';
-      const baseId = aiUnit.id ?? `ai:${aiUnit.filePath}:${aiUnit.startLine}-${aiUnit.endLine}`;
-      const id = seenUnitIds.has(baseId) ? `${baseId}#${units.length}` : baseId;
+    // A note on code the PR does not change gets a row of its own.
+    for (const entry of entries) {
+      if (placed.has(entry)) continue;
+      const span: LineRange = { startLine: entry.startLine, endLine: entry.endLine };
+      const rule = highestRuleTier(overlappingRuleTriage(file.ruleTriage, span));
+      const baseId = entry.id ?? `ai:${entry.filePath}:${entry.startLine}-${entry.endLine}`;
+      const id = seenUnitIds.has(baseId) ? `${baseId}#${allUnits.length}` : baseId;
       seenUnitIds.add(id);
-
-      units.push({
-        id,
-        filePath: aiUnit.filePath,
-        symbol: aiUnit.symbol,
-        shortLabel: shortLabelOf(aiUnit.symbol),
-        range: unitSpan,
-        changedRanges: overlap,
-        tier,
-        reason: ruleOverrode ? bestRule.reason : aiUnit.reason,
-        ...(aiUnit.detail ? { detail: aiUnit.detail } : {}),
-        source: ruleOverrode ? 'rule' : 'ai',
-        ...(aiUnit.confidence !== undefined ? { confidence: aiUnit.confidence } : {}),
-        ...(aiUnit.isMain ? { isMain: true } : {}),
-        ...(aiUnit.related ? { related: aiUnit.related } : {}),
-        triageRanges,
-        ...(guideStale ? { isStale: true } : {}),
-      });
-
-      const spans = coveredSpansByFile.get(aiUnit.filePath) ?? [];
-      spans.push(unitSpan);
-      coveredSpansByFile.set(aiUnit.filePath, spans);
+      noted++;
+      allUnits.push(
+        withNotes(
+          {
+            id,
+            filePath: entry.filePath,
+            symbol: entry.symbol,
+            shortLabel: shortLabelOf(entry.symbol),
+            range: span,
+            changedRanges: [],
+            noteLines: span,
+            tier: mergeTierWithGuardrail(rule?.tier, entry.tier, entry.confidence),
+            reason: rule?.reason ?? entry.reason,
+            source: 'rule',
+            triageRanges: [],
+          },
+          [entry],
+          stale
+        )
+      );
     }
   }
 
-  // Always cover every PR file / changed range not included in the AI guide.
-  const fallbackUnits: WalkthroughUnit[] = [];
-  for (const file of pr.files.values()) {
-    const allChanged = rangesOfLines(file.changedLines);
-    const covered = coveredSpansByFile.get(file.filePath) ?? [];
-    if (allChanged.length === 0 && covered.length > 0) continue;
-    const remaining = subtractSortedRanges(allChanged, mergeRanges(covered));
-    if (allChanged.length > 0 && remaining.length === 0) continue;
-    const serverRows = options.symbolsByFile?.get(file.filePath);
-    fallbackUnits.push(...buildFallbackUnitsForFile(file, remaining, textByFile, serverRows));
-  }
-
-  const allUnits = [...units, ...fallbackUnits];
   // Within each tier, keep main entry/abstraction first while preserving reading order.
   allUnits.sort((a, b) => {
     const tierDiff = tierRank(a.tier) - tierRank(b.tier);
@@ -433,7 +466,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
   return {
     prKey,
     headSha: pr.headSha,
-    source: guide && units.length > 0 ? 'ai' : 'rules',
+    source: noted > 0 ? 'ai' : 'rules',
     ...(guide?.shape ? { shape: guide.shape } : {}),
     ...(guide?.summary ? { summary: guide.summary } : {}),
     ...(guideStale ? { guideStale: true } : {}),

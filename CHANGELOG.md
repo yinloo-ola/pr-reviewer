@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Walkthrough view: changed functions are nested under the changed functions that call them, inside the Must Review, Review and Safe to Skip groups. Clicking a row tints everything it covers. Function names come from your editor's language servers, and ticked rows stay in place.
+- Walkthrough view: changed functions are nested under the changed functions that call them, inside the Must Review, Review and Safe to Skip groups. Clicking a row tints everything it covers. Function names come from your editor's language servers, and ticked rows stay in place. Selection, "n/m below" counts and "Mark reviewed & next" follow the call tree, and an AI guide now adds its notes and priority to these rows instead of replacing them.
 - Review comments on the base side (removed or old lines) now show inline on the left pane of the diff. Clicking one in the sidebar jumps there, not to the same line number of the PR file.
 
 ## 0.1.0

@@ -105,8 +105,9 @@ describe('Walkthrough guide parsing, calibration, and fallback merging', () => {
 
     expect(plan.source).toBe('ai');
     expect(plan.guideStale).toBeUndefined();
-    expect(plan.units.find((u) => u.id === 'u-token')?.tier).toBe('must');
-    expect(plan.units.find((u) => u.id === 'u-helper')?.tier).toBe('review');
+    const rowOf = (filePath: string) => plan.units.find((u) => u.filePath === filePath);
+    expect(rowOf('src/vscode/tokenResolver.ts')?.tier).toBe('must');
+    expect(rowOf('src/core/helper.ts')?.tier).toBe('review');
     // Uncovered bun.lock is still represented via fallback rules as Safe to Skip.
     const lockUnit = plan.units.find((u) => u.filePath === 'bun.lock');
     expect(lockUnit?.tier).toBe('skip');

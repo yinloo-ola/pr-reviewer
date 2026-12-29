@@ -73,13 +73,14 @@ export class ReviewMarking {
     const reviewKey = this.session.reviewKey();
     const byFile = new Map<string, LineRange[] | undefined>();
     for (const unit of units) {
-      if (unit.changedRanges.length === 0) {
+      const marked = unit.noteLines ? [unit.noteLines] : unit.changedRanges;
+      if (marked.length === 0) {
         byFile.set(unit.filePath, undefined);
         continue;
       }
       const existing = byFile.get(unit.filePath);
       if (existing === undefined && byFile.has(unit.filePath)) continue;
-      byFile.set(unit.filePath, [...(existing ?? []), ...unit.changedRanges]);
+      byFile.set(unit.filePath, [...(existing ?? []), ...marked]);
     }
 
     const filePaths = [...byFile.keys()];

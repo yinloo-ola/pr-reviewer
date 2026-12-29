@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { reviewOrder } from '../core/callTree';
-import { intersectSortedRanges } from '../core/rangeMath';
+import { intersectSortedRanges, rangesOfLines, subtractSortedRanges } from '../core/rangeMath';
 import { coversLine, spansOf } from '../core/walkthroughGuide';
 import type { TriageTier, WalkthroughUnit } from '../core/types';
 import { truncatePreview } from './commentHost';
@@ -30,7 +30,15 @@ export function computeUnitProgress(session: ReviewSession, unit: WalkthroughUni
   const reviewKey = session.reviewKey();
   const state = session.store.getStateView(reviewKey);
   if (unit.changedRanges.length === 0) {
-    const done = Boolean(state.wholeFileReviewed[unit.filePath]);
+    let done = Boolean(state.wholeFileReviewed[unit.filePath]);
+    // A note on unchanged code is done when it is ticked, or along with every change in its file.
+    if (!done && unit.noteLines) {
+      const marked = state.reviewedByFile[unit.filePath] ?? [];
+      const changed = session.pr?.files.get(unit.filePath)?.changedLines ?? new Set<number>();
+      done =
+        subtractSortedRanges([unit.noteLines], marked).length === 0 ||
+        (changed.size > 0 && subtractSortedRanges(rangesOfLines(changed), marked).length === 0);
+    }
     return { totalLines: 0, reviewedLines: 0, isReviewed: done };
   }
   const reviewed = state.reviewedByFile[unit.filePath] ?? [];
@@ -160,7 +168,11 @@ export class WalkthroughEditorUi implements vscode.Disposable {
               ? ' · Deterministic rule'
               : ''
         }`;
-    const body = triage?.reason ?? 'Changed in this pull request.';
+    const notes = this.walkthrough
+      .getUnitsForFile(filePath)
+      .filter((unit) => coversLine(unit, prLine))
+      .flatMap((unit) => unit.notes ?? []);
+    const body = [...new Set([triage?.reason ?? 'Changed in this pull request.', ...notes])].join('\n\n');
     return new vscode.Hover(new vscode.MarkdownString(`${heading}\n\n${body}`));
   }
 

@@ -91,6 +91,7 @@ function formatUnitTooltip(unit: WalkthroughUnit, progress: UnitProgressInfo): v
     '',
     unit.reason,
   ];
+  for (const note of unit.notes ?? []) if (note !== unit.reason) lines.push('', note);
   if (unit.detail) lines.push('', unit.detail);
   if (unit.related && unit.related.length > 0) lines.push('', `_Related:_ ${unit.related.join(', ')}`);
   return new vscode.MarkdownString(lines.join('\n'));

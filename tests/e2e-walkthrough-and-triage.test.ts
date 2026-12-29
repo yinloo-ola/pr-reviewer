@@ -161,7 +161,7 @@ describe('E2E: Walkthrough view, 3-tier triage, AI guide watcher, drafts, and pr
     const fileFull = path.join(repoRoot, PR_FILE);
     const doc = await vscodeMock.workspace.openTextDocument(fileFull);
     const editor = await vscodeMock.window.showTextDocument(doc);
-    await vscodeMock.commands.executeCommand('prReview.openWalkthroughUnit', 'u-greet');
+    await vscodeMock.commands.executeCommand('prReview.openWalkthroughUnit', unitNode.unit.id);
     await tick(10);
 
     const mustType = state.createdDecorationTypes.find((t: any) => t.options?.overviewRulerColor?.id === 'prReview.mustReviewForeground');
