@@ -294,12 +294,15 @@ function buildFallbackUnitsForFile(
   const symbols = serverRows?.length ? withTestBlocks(file.filePath, text, serverRows) : undefined;
   const mapped = mapChangedRangesToSymbols(file.filePath, text, remainingChanged, symbols);
   const seenLabels = new Map<string, number>();
-  return mapped.map((entry) => {
+  return mapped.map((entry): WalkthroughUnit => {
     const repeat = seenLabels.get(entry.shortLabel) ?? 0;
     seenLabels.set(entry.shortLabel, repeat + 1);
-    const triageRanges = resolveUnitTriageRanges(entry.changedRanges, file.ruleTriage);
-    const fallbackTier: TriageTier = entry.kind === 'imports' ? 'skip' : 'review';
-    const tier = unitTierFromRanges(triageRanges, fallbackTier);
+    let triageRanges = resolveUnitTriageRanges(entry.changedRanges, file.ruleTriage);
+    const isImports = entry.kind === 'imports';
+    if (isImports && !triageRanges.some((range) => range.tier === 'must')) {
+      triageRanges = triageRanges.map((range) => ({ ...range, tier: 'skip', reason: 'Import-only change' }));
+    }
+    const tier = unitTierFromRanges(triageRanges, isImports ? 'skip' : 'review');
     const primary = triageRanges.find((r) => r.tier === tier) ?? triageRanges[0];
     return {
       // Named, not numbered, so a row stays selected when better symbols move its lines.
@@ -308,21 +311,22 @@ function buildFallbackUnitsForFile(
       symbol: entry.symbol,
       shortLabel: entry.shortLabel,
       range: entry.range,
+      spans: entry.spans,
+      kind: entry.kind,
       changedRanges: entry.changedRanges,
       tier,
-      reason: primary?.reason ?? (entry.kind === 'imports' ? 'Import-only change' : 'Updated symbol'),
+      reason: primary?.reason ?? (isImports ? 'Import-only change' : 'Updated symbol'),
       source: 'rule',
       triageRanges,
     };
   });
 }
 
-function uncoveredChangedRanges(allChanged: readonly LineRange[], coveredSpans: readonly LineRange[]): LineRange[] {
-  if (coveredSpans.length === 0) return [...allChanged];
-  return allChanged.filter(
-    (range) => !coveredSpans.some((span) => range.startLine >= span.startLine && range.endLine <= span.endLine)
-  );
-}
+
+export const spansOf = (unit: WalkthroughUnit): readonly LineRange[] => unit.spans ?? [unit.range];
+
+export const coversLine = (unit: WalkthroughUnit, line: number): boolean =>
+  spansOf(unit).some((span) => line >= span.startLine && line <= span.endLine);
 
 const bareName = (unit: WalkthroughUnit) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop();
 
@@ -403,7 +407,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
     const allChanged = rangesOfLines(file.changedLines);
     const covered = coveredSpansByFile.get(file.filePath) ?? [];
     if (allChanged.length === 0 && covered.length > 0) continue;
-    const remaining = uncoveredChangedRanges(allChanged, covered);
+    const remaining = subtractSortedRanges(allChanged, mergeRanges(covered));
     if (allChanged.length > 0 && remaining.length === 0) continue;
     const serverRows = options.symbolsByFile?.get(file.filePath);
     fallbackUnits.push(...buildFallbackUnitsForFile(file, remaining, textByFile, serverRows));

@@ -128,7 +128,7 @@ describe('walkthrough view', () => {
       const pending = new Promise((resolve) => (answer = resolve));
       vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', () => pending);
     });
-    expect(await view.labels()).toEqual(['Top-level (L4)']);
+    expect(await view.labels()).toEqual(['Greeter']);
     const treeView = view.state.createdTreeViews.get('prReview.reviewTree');
     treeView.selection = [(await view.rows())[0]];
 
@@ -176,5 +176,22 @@ describe('walkthrough view', () => {
     const labels = await view.labels();
     expect(labels).toHaveLength(65);
     expect(labels.filter((label) => label.startsWith('work'))).toHaveLength(65);
+  });
+
+  test('tints each range of a row that covers several, with the first at the top', async () => {
+    const file = 'packages/app/src/uses.ts';
+    const text = (name: string) => `import a from '${name}';\nimport same from 'same';\nimport c from '${name}2';\n`;
+    const view = await loadPr({ [file]: text('old') }, { [file]: text('new') });
+    const doc = await view.vscodeMock.workspace.openTextDocument(path.join(view.repoRoot, file));
+    const editor = await view.vscodeMock.window.showTextDocument(doc);
+    const [imports] = await view.rows();
+    expect(imports.label).toBe('Imports');
+    await view.vscodeMock.commands.executeCommand(imports.command.command, ...imports.command.arguments);
+    await tick(20);
+    const tint = view.state.createdDecorationTypes.find(
+      (type: any) => type.options?.backgroundColor?.id === 'prReview.focusedUnitBackground'
+    );
+    expect(view.state.decorationsByEditor.get(editor)!.get(tint)!.map((r: any) => r.start.line)).toEqual([0, 2]);
+    expect(editor.revealedRanges.at(-1).start.line).toBe(0);
   });
 });

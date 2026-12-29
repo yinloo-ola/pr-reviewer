@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { functionRowsOf, type ExtractedSymbol, type ServerSymbol } from '../core/symbolExtractor';
+import { symbolRowsOf, type ExtractedSymbol, type ServerSymbol } from '../core/symbolExtractor';
 import type { ReviewSession } from './reviewSession';
 
 export const LOOKUP_TIMEOUT_MS = 5_000;
@@ -16,7 +16,7 @@ export class CodeLookup {
 
   constructor(private readonly session: ReviewSession) {}
 
-  /** Function rows of a file, in PR head line numbers. */
+  /** Functions and declarations of a file, in PR head line numbers. */
   async functionRows(filePath: string): Promise<SymbolAnswer> {
     const language = path.extname(filePath);
     const doc = await this.session.openFile(filePath).catch(() => undefined);
@@ -29,7 +29,7 @@ export class CodeLookup {
     if (answer === 'unavailable') return 'unavailable';
     if (!answer || answer.length === 0) return 'empty';
     await this.session.drift.sync(doc).catch(() => undefined);
-    const rows = functionRowsOf(answer.map(toServerSymbol), doc.getText().split(/\r?\n/));
+    const rows = symbolRowsOf(answer.map(toServerSymbol), doc.getText().split(/\r?\n/));
     return rows.flatMap((row) => {
       const inPr = this.session.drift.prRangeOf(filePath, { startLine: row.startLine, endLine: row.endLine });
       return inPr ? [{ ...row, ...inPr }] : [];

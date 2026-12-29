@@ -1,4 +1,4 @@
-import { intersectSortedRanges } from './rangeMath';
+import { intersectSortedRanges, mergeRanges, rangesOfLines, subtractSortedRanges } from './rangeMath';
 import { isTestFilePath } from './triageRules';
 import type { LineRange } from './types';
 
@@ -7,7 +7,7 @@ export interface ExtractedSymbol {
   shortLabel: string;
   startLine: number;
   endLine: number;
-  kind: 'function' | 'method' | 'type' | 'test';
+  kind: 'function' | 'method' | 'type' | 'test' | 'declaration';
   exported: boolean;
 }
 
@@ -15,8 +15,10 @@ export interface MappedSymbolUnit {
   symbol: string;
   shortLabel: string;
   range: LineRange;
+  /** The lines the row covers; no line belongs to two rows. */
+  spans: LineRange[];
   changedRanges: LineRange[];
-  kind: ExtractedSymbol['kind'] | 'imports' | 'top-level';
+  kind: ExtractedSymbol['kind'] | 'imports' | 'other';
   exported: boolean;
 }
 
@@ -227,28 +229,39 @@ export interface ServerSymbol {
 const FUNCTION_KINDS = new Set([5 /* method */, 8 /* constructor */, 11 /* function */, 24 /* operator */]);
 const VALUE_KINDS = new Set([6 /* property */, 7 /* field */, 12 /* variable */, 13 /* constant */]);
 const INTERFACE_KIND = 10;
+const CONTAINER_ONLY_KINDS = new Set([0 /* file */, 1 /* module */, 2 /* namespace */, 3 /* package */]);
 const FUNCTION_VALUE = /(?:=|:)\s*(?:async\s+)?(?:function\b|func\b|(?:<[^>]*>\s*)?\([^()]*\)\s*(?::[^=]+?)?=>|[\w$]+\s*=>)/;
 
 /**
  * One row per outermost function or method, including function-valued constants; what is written
  * inside belongs to it. Classes, namespaces, structs and `describe` blocks are only containers.
+ * The outermost types, constants and variables come along as `declaration`s, for lines outside functions.
  */
-export function functionRowsOf(tree: readonly ServerSymbol[], lines: readonly string[]): ExtractedSymbol[] {
+export function symbolRowsOf(tree: readonly ServerSymbol[], lines: readonly string[]): ExtractedSymbol[] {
   const found: Array<{ symbol: ServerSymbol; container: string | undefined }> = [];
+  const declarations: ExtractedSymbol[] = [];
   const isFunction = (symbol: ServerSymbol) =>
     FUNCTION_KINDS.has(symbol.kind) ||
     (VALUE_KINDS.has(symbol.kind) &&
       (FUNCTION_VALUE.test(lines.slice(symbol.startLine - 1, Math.min(symbol.endLine, symbol.startLine + 4)).join(' ')) ||
         symbol.children.some((child) => child.name.endsWith(' callback'))));
-  const walk = (symbols: readonly ServerSymbol[], container: string | undefined) => {
+  const walk = (symbols: readonly ServerSymbol[], container: string | undefined, declared: boolean) => {
     for (const symbol of symbols) {
-      if (symbol.kind === INTERFACE_KIND) continue;
       const isDescribe = /^describe\b.* callback$/.test(symbol.name);
-      if (!isDescribe && isFunction(symbol)) found.push({ symbol, container: symbol.container ?? container });
-      else walk(symbol.children, symbol.name);
+      if (!isDescribe && isFunction(symbol)) {
+        found.push({ symbol, container: symbol.container ?? container });
+        continue;
+      }
+      const declares = !isDescribe && !CONTAINER_ONLY_KINDS.has(symbol.kind);
+      if (declares && !declared) {
+        const { name, startLine, endLine } = symbol;
+        declarations.push({ name, shortLabel: name, startLine, endLine, kind: 'declaration', exported: false });
+      }
+      // Interface members have no body, so they are part of the interface.
+      if (symbol.kind !== INTERFACE_KIND) walk(symbol.children, symbol.name, declared || declares);
     }
   };
-  walk(tree, undefined);
+  walk(tree, undefined, false);
 
   // Servers disagree on names (`(A).Get`, `get()`, `get(String) : void`): keep receivers, drop parameters.
   const rows = found.map(({ symbol, container }) => {
@@ -266,14 +279,15 @@ export function functionRowsOf(tree: readonly ServerSymbol[], lines: readonly st
   });
   const countOf = (label: string) => rows.filter((row) => row.shortLabel === label).length;
   const repeated = new Set(rows.map((row) => row.shortLabel).filter((label) => countOf(label) > 1));
-  return outermostSymbols(
-    rows.map(({ raw, ...row }) => {
-      if (!repeated.has(row.shortLabel)) return row;
-      const sameQualified = rows.filter((other) => other.name === row.name).length > 1;
-      return { ...row, shortLabel: sameQualified ? raw : row.name };
-    })
-  );
+  const functions = rows.map(({ raw, ...row }) => {
+    if (!repeated.has(row.shortLabel)) return row;
+    const sameQualified = rows.filter((other) => other.name === row.name).length > 1;
+    return { ...row, shortLabel: sameQualified ? raw : row.name };
+  });
+  return outermostSymbols([...functions, ...declarations]);
 }
+
+const isDeclaration = (symbol: ExtractedSymbol) => symbol.kind === 'type' || symbol.kind === 'declaration';
 
 function strictlyContains(outer: ExtractedSymbol, inner: ExtractedSymbol): boolean {
   if (outer.startLine > inner.startLine || outer.endLine < inner.endLine) return false;
@@ -286,7 +300,7 @@ export function outermostSymbols(symbols: readonly ExtractedSymbol[]): Extracted
   const kept = symbols.filter(
     (symbol) => symbol.kind === 'test' || !tests.some((test) => strictlyContains(symbol, test))
   );
-  return kept.filter((symbol) => !kept.some((other) => other.kind !== 'type' && strictlyContains(other, symbol)));
+  return kept.filter((symbol) => !kept.some((other) => !isDeclaration(other) && strictlyContains(other, symbol)));
 }
 
 /** Language servers do not list `test(…)` blocks consistently, so test files keep the pattern ones. */
@@ -296,75 +310,170 @@ export function withTestBlocks(
   serverRows: readonly ExtractedSymbol[]
 ): ExtractedSymbol[] {
   if (!isTestFilePath(filePath)) return [...serverRows];
-  const tests = outermostSymbols(extractSymbols(filePath, text)).filter((symbol) => symbol.kind === 'test');
+  const tests = patternSymbols(filePath, text).filter((symbol) => symbol.kind === 'test');
   const outsideTests = serverRows.filter(
     (row) => !tests.some((test) => row.startLine <= test.endLine && row.endLine >= test.startLine)
   );
   return [...outsideTests, ...tests];
 }
 
-function isImportsSlice(lines: readonly string[], range: LineRange): boolean {
-  let sawImport = false;
-  for (let lineNo = range.startLine; lineNo <= range.endLine; lineNo++) {
-    const trimmed = (lines[lineNo - 1] ?? '').trim();
-    if (!trimmed) continue;
-    if (/^(?:import\b|export\s+(?:type\s+)?(?:\*|\{)|from\s+['"]|}\s*from\s+['"])/.test(trimmed)) {
-      sawImport = true;
-      continue;
+const DECLARATION_LINE =
+  /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:(?:public|private|protected|final|abstract|sealed|static)\s+)*(?:const\s+enum|const|let|var|type|interface|class|enum|struct|trait|static|record|mixin|typedef)\s+([A-Za-z_$][\w$]*)/;
+const DECLARATION_GROUP = /^(const|var|type)\s*\($/;
+const PYTHON_ASSIGNMENT = /^([A-Za-z_]\w*)\s*(?::[^=]+)?=(?!=)/;
+
+// Unindented declarations: each runs over the indented and closing-bracket lines that follow it.
+function patternDeclarations(filePath: string, lines: readonly string[]): ExtractedSymbol[] {
+  const python = /\.py$/i.test(filePath);
+  const found: ExtractedSymbol[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const group = line.match(DECLARATION_GROUP)?.[1];
+    const name = python
+      ? line.match(PYTHON_ASSIGNMENT)?.[1]
+      : (line.match(DECLARATION_LINE)?.[1] ?? (group ? `${group} (…)` : undefined));
+    if (!name) continue;
+    let end = i;
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j]!.trim() === '') continue;
+      if (!/^[\s{)\]}]/.test(lines[j]!)) break;
+      end = j;
     }
-    return false;
+    found.push({ name, shortLabel: name, startLine: i + 1, endLine: end + 1, kind: 'declaration', exported: false });
   }
-  return sawImport;
+  return found;
 }
 
-function formatLineSpan(range: LineRange): string {
-  return range.startLine === range.endLine ? `L${range.startLine}` : `L${range.startLine}–${range.endLine}`;
+/** What the built-in patterns find, for files no language server answers. */
+export function patternSymbols(filePath: string, text: string): ExtractedSymbol[] {
+  const symbols = extractSymbols(filePath, text);
+  const startLines = new Set(symbols.map((symbol) => symbol.startLine));
+  const declarations = patternDeclarations(filePath, text.split(/\r?\n/)).filter(
+    (declaration) => !startLines.has(declaration.startLine)
+  );
+  return outermostSymbols([...symbols, ...declarations]);
 }
 
+const IMPORT_START =
+  /^(?:import\b|from\s+[\w.]+\s+import\b|(?:pub\s+)?use\s|export\s+(?:type\s+)?[*{]|require(?:_once)?\b|include(?:_once)?\b|(?:const|let|var)\s+[\w{}\s,:$]+=\s*require\(|part\s|library\s)/;
+
+/** Lines of unindented import statements, bracketed blocks included. */
+function importLineNumbers(lines: readonly string[]): Set<number> {
+  const numbers = new Set<number>();
+  for (let i = 0; i < lines.length; i++) {
+    if (!IMPORT_START.test(lines[i]!)) continue;
+    let depth = 0;
+    let end = i;
+    for (; end < lines.length - 1; end++) {
+      const code = lines[end]!.replace(/(['"`])(?:\\.|(?!\1).)*\1/g, '').replace(/\/\/.*$/, '');
+      depth += (code.match(/[({]/g)?.length ?? 0) - (code.match(/[)}]/g)?.length ?? 0);
+      if (depth <= 0) break;
+    }
+    // `export {` and `export *` are imports only when they name a source.
+    if (!lines[i]!.startsWith('export') || /\bfrom\b/.test(lines.slice(i, end + 1).join(' '))) {
+      for (let line = i; line <= end; line++) numbers.add(line + 1);
+    }
+    i = end;
+  }
+  return numbers;
+}
+
+const COMMENT_OR_ANNOTATION = /^\s*(?:\/\/|\/\*|\*|#|@)/;
+
+// A changed doc comment or decorator belongs to what it documents.
+function documentedStart(lines: readonly string[], startLine: number, changed: readonly LineRange[]): number {
+  let first = startLine;
+  while (first > 1 && COMMENT_OR_ANNOTATION.test(lines[first - 2]!)) first--;
+  return changed.some((range) => range.startLine < startLine && range.endLine >= first) ? first : startLine;
+}
+
+const hullOf = (spans: readonly LineRange[]): LineRange => ({
+  startLine: spans[0]!.startLine,
+  endLine: spans.at(-1)!.endLine,
+});
+
+/**
+ * Puts every changed line in exactly one row: functions and tests first, then one row for imports,
+ * then declarations by name, then whatever is left. Blank leftovers join a neighbouring row.
+ */
 export function mapChangedRangesToSymbols(
   filePath: string,
   text: string,
   changedRanges: readonly LineRange[],
-  symbols: readonly ExtractedSymbol[] = outermostSymbols(extractSymbols(filePath, text))
+  symbols: readonly ExtractedSymbol[] = patternSymbols(filePath, text)
 ): MappedSymbolUnit[] {
   if (changedRanges.length === 0) return [];
-  const textLines = text.split(/\r?\n/);
-  const units: MappedSymbolUnit[] = [];
-  const coveredRanges: LineRange[] = [];
-
-  for (const sym of symbols) {
-    const symRange: LineRange = { startLine: sym.startLine, endLine: sym.endLine };
-    const overlap = intersectSortedRanges(changedRanges, [symRange]);
-    if (overlap.length === 0) continue;
-    units.push({
-      symbol: sym.name,
-      shortLabel: sym.shortLabel,
-      range: symRange,
-      changedRanges: overlap,
-      kind: sym.kind,
-      exported: sym.exported,
-    });
-    coveredRanges.push(symRange);
-  }
-
-  for (const range of changedRanges) {
-    const alreadyCovered = coveredRanges.some(
-      (cov) => range.startLine >= cov.startLine && range.endLine <= cov.endLine
-    );
-    if (alreadyCovered) continue;
-    const isImports = isImportsSlice(textLines, range);
-    const span = formatLineSpan(range);
-    units.push({
-      symbol: isImports ? `Imports (${span})` : `Top-level (${span})`,
-      shortLabel: isImports ? `Imports (${span})` : `Top-level (${span})`,
-      range,
-      changedRanges: [range],
-      kind: isImports ? 'imports' : 'top-level',
+  const lines = text.split(/\r?\n/);
+  const rows: MappedSymbolUnit[] = [];
+  let unclaimed = mergeRanges(changedRanges);
+  const claim = (spans: readonly LineRange[]) => {
+    const own = intersectSortedRanges(unclaimed, spans);
+    unclaimed = subtractSortedRanges(unclaimed, own);
+    return own;
+  };
+  const addRow = (label: string, kind: MappedSymbolUnit['kind'], spans: LineRange[], own: LineRange[]) =>
+    rows.push({
+      symbol: label,
+      shortLabel: label,
+      range: hullOf(spans),
+      spans,
+      changedRanges: own,
+      kind,
       exported: false,
     });
+  const byStart = [...symbols].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+  const spanOf = (symbol: ExtractedSymbol) => ({
+    startLine: documentedStart(lines, symbol.startLine, unclaimed),
+    endLine: symbol.endLine,
+  });
+
+  const functionSpans: LineRange[] = [];
+  for (const symbol of byStart.filter((candidate) => !isDeclaration(candidate))) {
+    const span = spanOf(symbol);
+    functionSpans.push(span);
+    const own = claim([span]);
+    if (own.length === 0) continue;
+    addRow(symbol.name, symbol.kind, [span], own);
+    Object.assign(rows.at(-1)!, { shortLabel: symbol.shortLabel, exported: symbol.exported });
   }
 
-  return units.sort((a, b) => a.range.startLine - b.range.startLine || a.range.endLine - b.range.endLine);
+  const imports = claim(rangesOfLines(importLineNumbers(lines)));
+  if (imports.length > 0) addRow('Imports', 'imports', imports, imports);
+
+  const covered = mergeRanges(functionSpans);
+  for (const symbol of byStart.filter(isDeclaration)) {
+    const spans = subtractSortedRanges([spanOf(symbol)], covered);
+    const own = claim(spans);
+    if (own.length === 0) continue;
+    addRow(symbol.name, symbol.kind, spans, own);
+    rows.at(-1)!.shortLabel = symbol.shortLabel;
+  }
+
+  const blank = new Set<number>();
+  const other = new Set<number>();
+  for (const range of unclaimed) {
+    for (let line = range.startLine; line <= range.endLine; line++) {
+      ((lines[line - 1] ?? '').trim() === '' ? blank : other).add(line);
+    }
+  }
+  if (other.size > 0) {
+    const ranges = [...rangesOfLines(other)];
+    addRow('Other lines', 'other', ranges, ranges);
+  }
+  rows.sort((a, b) => a.range.startLine - b.range.startLine || a.range.endLine - b.range.endLine);
+
+  const blankRanges = [...rangesOfLines(blank)];
+  if (rows.length === 0 && blankRanges.length > 0) addRow('Blank lines', 'other', blankRanges, blankRanges);
+  else {
+    for (const range of blankRanges) {
+      const before = rows.filter((row) => row.range.startLine < range.startLine).at(-1);
+      const target = before ?? rows[0]!;
+      target.spans = mergeRanges([...target.spans, range]);
+      target.changedRanges = mergeRanges([...target.changedRanges, range]);
+      target.range = hullOf(target.spans);
+    }
+  }
+  return rows;
 }
 
 export interface IntraPrCallInfo {

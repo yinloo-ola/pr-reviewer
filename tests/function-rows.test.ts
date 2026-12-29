@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   extractSymbols,
-  functionRowsOf,
+  symbolRowsOf,
   outermostSymbols,
   withTestBlocks,
   type ServerSymbol,
@@ -19,7 +19,8 @@ const CLASS = 4;
 const FUNCTION = 11;
 const VARIABLE = 12;
 const CONSTANT = 13;
-const labels = (rows: Array<{ shortLabel: string }>) => rows.map((row) => row.shortLabel);
+const labels = (rows: Array<{ shortLabel: string; kind: string }>) =>
+  rows.filter((row) => row.kind !== 'declaration' && row.kind !== 'type').map((row) => row.shortLabel);
 
 describe('function rows', () => {
   test('one row per outermost function; locals and inline callbacks stay inside', () => {
@@ -32,7 +33,7 @@ describe('function rows', () => {
       '  const inner = () => 1;',
       '}',
     ];
-    const rows = functionRowsOf(
+    const rows = symbolRowsOf(
       [
         symbol('limit', CONSTANT, 1, 1),
         symbol('run', VARIABLE, 2, 4, [symbol('local', CONSTANT, 3, 3), symbol('map() callback', FUNCTION, 3, 3)]),
@@ -44,9 +45,9 @@ describe('function rows', () => {
   });
 
   test('receivers, signatures and repeated method names stay readable and distinct', () => {
-    const go = functionRowsOf([symbol('(A).Get', METHOD, 1, 1), symbol('(*B).Get', METHOD, 2, 2)], []);
+    const go = symbolRowsOf([symbol('(A).Get', METHOD, 1, 1), symbol('(*B).Get', METHOD, 2, 2)], []);
     expect(labels(go)).toEqual(['(A).Get()', '(*B).Get()']);
-    const java = functionRowsOf(
+    const java = symbolRowsOf(
       [
         symbol('A', CLASS, 1, 3, [symbol('get(String) : void', METHOD, 2, 2)]),
         symbol('B', CLASS, 4, 6, [symbol('get()', METHOD, 5, 5)]),
@@ -66,7 +67,7 @@ describe('function rows', () => {
       'function helper() {',
       '}',
     ].join('\n');
-    const server = functionRowsOf(
+    const server = symbolRowsOf(
       [
         symbol("describe('math') callback", FUNCTION, 1, 5, [symbol("test('adds') callback", FUNCTION, 2, 4)]),
         symbol('helper', FUNCTION, 6, 7),
@@ -80,6 +81,6 @@ describe('function rows', () => {
     const text = 'export function outer() {\n  const inner = () => {\n    return 1;\n  };\n}\n';
     expect(labels(outermostSymbols(extractSymbols('a.ts', text)))).toEqual(['outer()']);
     const python = 'class A:\n    def get(self):\n        def helper():\n            pass\n        return 1\n';
-    expect(labels(outermostSymbols(extractSymbols('a.py', python)))).toEqual(['A', 'get()']);
+    expect(labels(outermostSymbols(extractSymbols('a.py', python)))).toEqual(['get()']);
   });
 });

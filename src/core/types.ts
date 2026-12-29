@@ -49,6 +49,9 @@ export interface WalkthroughUnit {
   symbol: string;
   shortLabel: string;
   range: LineRange;
+  /** The lines the row covers, when they are not one block; see `spansOf`. */
+  spans?: LineRange[];
+  kind?: 'function' | 'method' | 'type' | 'test' | 'declaration' | 'imports' | 'other';
   changedRanges: LineRange[];
   tier: TriageTier;
   reason: string;

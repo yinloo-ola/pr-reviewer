@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { intersectSortedRanges } from '../core/rangeMath';
+import { coversLine, spansOf } from '../core/walkthroughGuide';
 import type { TriageTier, WalkthroughUnit } from '../core/types';
 import { truncatePreview } from './commentHost';
 import type { ReviewSession } from './reviewSession';
@@ -109,7 +110,7 @@ export class WalkthroughEditorUi implements vscode.Disposable {
 
     const lenses: vscode.CodeLens[] = [];
     for (const unit of units) {
-      const lineIndex = this.session.drift.nearestEditorLineIndex(filePath, unit.range.startLine);
+      const lineIndex = this.session.drift.nearestEditorLineIndex(filePath, spansOf(unit)[0]!.startLine);
       const lensRange = zeroWidthRangeAt(Math.max(0, Math.min(lineIndex, Math.max(0, document.lineCount - 1))));
       const progress = computeUnitProgress(this.session, unit);
       lenses.push(
@@ -206,9 +207,7 @@ export class WalkthroughEditorUi implements vscode.Disposable {
       if (filePath) {
         const line = activeEditor.selection.active.line + 1;
         const prLine = this.session.drift.prRangeOf(filePath, { startLine: line, endLine: line })?.startLine ?? line;
-        const containing = units.find(
-          (unit) => unit.filePath === filePath && prLine >= unit.range.startLine && prLine <= unit.range.endLine
-        );
+        const containing = units.find((unit) => unit.filePath === filePath && coversLine(unit, prLine));
         if (containing) return containing;
       }
     }

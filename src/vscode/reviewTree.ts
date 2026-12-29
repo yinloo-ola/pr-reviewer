@@ -15,6 +15,7 @@ import type {
   WalkthroughPlan,
   WalkthroughUnit,
 } from '../core/types';
+import { coversLine } from '../core/walkthroughGuide';
 import { truncatePreview } from './commentHost';
 import { rangesSignature } from './decorations';
 import type { UnitProgressInfo } from './walkthroughEditorUi';
@@ -573,7 +574,7 @@ interface TreeWalkthroughAdapter {
 function countDraftsInUnit(unit: WalkthroughUnit, drafts: readonly AiDraftComment[]): number {
   let count = 0;
   for (const draft of drafts) {
-    if (draft.filePath === unit.filePath && draft.line >= unit.range.startLine && draft.line <= unit.range.endLine) {
+    if (draft.filePath === unit.filePath && coversLine(unit, draft.line)) {
       count++;
     }
   }
@@ -584,7 +585,7 @@ function countThreadsInUnit(unit: WalkthroughUnit, threads: readonly PrReviewThr
   let count = 0;
   for (const thread of threads) {
     const line = thread.line ?? thread.originalLine;
-    if (line !== undefined && line >= unit.range.startLine && line <= unit.range.endLine) count++;
+    if (line !== undefined && coversLine(unit, line)) count++;
   }
   return count;
 }

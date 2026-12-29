@@ -20,7 +20,7 @@ import {
   type PrCommentOpenTarget,
   type SidebarViewMode,
 } from './reviewTree';
-import { counterpartOf } from '../core/walkthroughGuide';
+import { counterpartOf, spansOf } from '../core/walkthroughGuide';
 import { WalkthroughController } from './walkthroughController';
 import { computeUnitProgress, WalkthroughEditorUi } from './walkthroughEditorUi';
 import {
@@ -528,7 +528,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private carryCurrentRow(before: WalkthroughUnit, after: WalkthroughUnit): void {
     if (this.editorUi.getActiveUnitId() === before.id) this.editorUi.setActiveUnitId(after.id);
     if (this.decorations.focusedFile === after.filePath) {
-      this.decorations.setFocus({ filePath: after.filePath, ranges: [after.range] });
+      this.decorations.setFocus({ filePath: after.filePath, ranges: spansOf(after) });
     }
     // `reveal` would reopen a collapsed sidebar.
     if (!this.treeVisible || typeof this.treeView.reveal !== 'function') return;
@@ -569,10 +569,11 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const unit = plan?.units.find((u) => u.id === unitId);
     if (!unit) return;
     this.editorUi.setActiveUnitId(unit.id);
-    const firstLine = { startLine: unit.range.startLine, endLine: unit.range.startLine };
-    await this.opener.openUnreviewed(unit.filePath, firstLine);
-    this.decorations.setFocus({ filePath: unit.filePath, ranges: [unit.range] });
-    await this.revealAtTop(unit.filePath, unit.range.startLine);
+    const spans = spansOf(unit);
+    const { startLine } = spans[0]!;
+    await this.opener.openUnreviewed(unit.filePath, { startLine, endLine: startLine });
+    this.decorations.setFocus({ filePath: unit.filePath, ranges: spans });
+    await this.revealAtTop(unit.filePath, startLine);
     this.editorUi.refresh();
   }
 

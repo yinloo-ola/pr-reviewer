@@ -38,7 +38,7 @@ describe('Zero-LSP symbol extractor and intra-PR call graph', () => {
       { startLine: 9, endLine: 9 },
     ]);
     expect(mapped.map((m) => ({ symbol: m.symbol, kind: m.kind }))).toEqual([
-      { symbol: 'Imports (L1)', kind: 'imports' },
+      { symbol: 'Imports', kind: 'imports' },
       { symbol: 'Client.requestJson()', kind: 'method' },
     ]);
   });
