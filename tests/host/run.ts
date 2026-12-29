@@ -20,15 +20,42 @@ git('remote', 'add', 'origin', 'https://github.com/acme/widget.git');
 mkdirSync(path.join(repo, 'src'));
 const file = 'src/greet.ts';
 writeFileSync(path.join(repo, file), 'export const a = 1;\n');
+// A method with a parameter list over several lines: only the language server finds it.
+const shapes = 'src/shapes.ts';
+const shapesText = (factor: number) =>
+  [
+    ...Array.from({ length: 80 }, (_, i) => `export const filler${i} = ${i};`),
+    'export class Square {',
+    '  area(',
+    '    width: number',
+    '  ) {',
+    `    return width * ${factor};`,
+    '  }',
+    '}',
+    ...Array.from({ length: 80 }, (_, i) => `export const after${i} = ${i};`),
+    '',
+  ].join('\n');
+writeFileSync(path.join(repo, shapes), shapesText(1));
 git('add', '.');
 git('commit', '-qm', 'base');
 const baseSha = git('rev-parse', 'HEAD');
 git('checkout', '-qb', 'feat/add-greeting');
 writeFileSync(path.join(repo, file), 'export const a = 2;\nexport const b = 3;\n');
+writeFileSync(path.join(repo, shapes), shapesText(2));
 git('commit', '-qam', 'change');
 const diff = git('diff', 'main', '--', file);
 const githubStylePatch = diff.slice(diff.indexOf('@@'));
-const fixture = { repo, file, baseSha, headSha: git('rev-parse', 'HEAD'), patch: githubStylePatch };
+const shapesDiff = git('diff', 'main', '--', shapes);
+const fixture = {
+  repo,
+  file,
+  baseSha,
+  headSha: git('rev-parse', 'HEAD'),
+  patch: githubStylePatch,
+  shapes,
+  shapesPatch: shapesDiff.slice(shapesDiff.indexOf('@@')),
+  shapesMethodLine: 81,
+};
 const fixturePath = path.join(repo, '.git', 'pr-fixture.json');
 writeFileSync(fixturePath, JSON.stringify(fixture));
 

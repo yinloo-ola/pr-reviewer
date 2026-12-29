@@ -3,7 +3,16 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 
-type Fixture = { repo: string; file: string; baseSha: string; headSha: string; patch: string };
+type Fixture = {
+  repo: string;
+  file: string;
+  baseSha: string;
+  headSha: string;
+  patch: string;
+  shapes: string;
+  shapesPatch: string;
+  shapesMethodLine: number;
+};
 
 async function waitFor(check: () => boolean, what: string): Promise<void> {
   for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 50));
@@ -22,6 +31,7 @@ function stubGitHubFetch(fixture: Fixture): any[] {
   const prFiles = [
     { filename: fixture.file, status: 'modified', patch: fixture.patch },
     { filename: 'removed.ts', status: 'removed' },
+    { filename: fixture.shapes, status: 'modified', patch: fixture.shapesPatch },
   ];
   const compare = { status: 'ahead', merge_base_commit: { sha: fixture.baseSha }, files: [] };
   const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
@@ -260,6 +270,25 @@ async function clickingABaseSideCommentRevealsTheBaseLine(fixture: Fixture): Pro
   assert.equal(baseEditor.selection.active.line, 1);
 }
 
+async function clickingAWalkthroughRowOpensTheServerFoundMethodAtTheTop(fixture: Fixture): Promise<void> {
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  // The row is clicked in a visible sidebar; a hidden one with no editors suspends the extension.
+  await vscode.commands.executeCommand('prReview.reviewTree.focus');
+  await vscode.commands.executeCommand('prReview.toggleViewMode');
+  const shownAtTop = () =>
+    vscode.window.visibleTextEditors.some(
+      (editor) =>
+        editor.document.uri.scheme === 'file' &&
+        editor.document.uri.fsPath.endsWith('shapes.ts') &&
+        editor.visibleRanges[0]?.start.line === fixture.shapesMethodLine
+    );
+  for (let i = 0; i < 60 && !shownAtTop(); i++) {
+    await vscode.commands.executeCommand('prReview.openWalkthroughUnit', `sym:${fixture.shapes}:area()`);
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  assert.ok(shownAtTop(), 'the method the language server found is not at the top of the PR-side editor');
+}
+
 export async function run(): Promise<void> {
   const fixture: Fixture = JSON.parse(readFileSync(process.env.PR_FIXTURE!, 'utf8'));
   assert.equal(typeof globalThis.fetch, 'function', `the extension host (Node ${process.version}) has no global fetch`);
@@ -272,4 +301,5 @@ export async function run(): Promise<void> {
   await clickingAGeneralCommentOpensInsideTheIde();
   await clickingThreadCommentsWorksInHost(fixture);
   await clickingABaseSideCommentRevealsTheBaseLine(fixture);
+  await clickingAWalkthroughRowOpensTheServerFoundMethodAtTheTop(fixture);
 }

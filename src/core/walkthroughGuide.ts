@@ -2,7 +2,12 @@ import * as path from 'node:path';
 import { toPosixPath } from './diff';
 import { intersectSortedRanges, mergeRanges, rangesOfLines, subtractSortedRanges } from './rangeMath';
 import { prReviewKey } from './reviewStore';
-import { analyzeIntraPrCalls, mapChangedRangesToSymbols } from './symbolExtractor';
+import {
+  analyzeIntraPrCalls,
+  mapChangedRangesToSymbols,
+  withTestBlocks,
+  type ExtractedSymbol,
+} from './symbolExtractor';
 import { higherPriorityTier, mergeTierWithGuardrail, tierRank } from './triageRules';
 import type {
   AiDraftComment,
@@ -241,7 +246,8 @@ function unitTierFromRanges(triageRanges: readonly TriageRange[], fallbackTier: 
 function buildFallbackUnitsForFile(
   file: PrFileDiff,
   remainingChanged: readonly LineRange[],
-  textByFile: ReadonlyMap<string, string>
+  textByFile: ReadonlyMap<string, string>,
+  serverRows: readonly ExtractedSymbol[] | undefined
 ): WalkthroughUnit[] {
   const baseName = path.posix.basename(file.filePath);
   if (remainingChanged.length === 0) {
@@ -284,14 +290,20 @@ function buildFallbackUnitsForFile(
     });
   }
 
-  const mapped = mapChangedRangesToSymbols(file.filePath, text, remainingChanged);
+  // A server that lists no function (a types-only file) leaves the patterns in charge.
+  const symbols = serverRows?.length ? withTestBlocks(file.filePath, text, serverRows) : undefined;
+  const mapped = mapChangedRangesToSymbols(file.filePath, text, remainingChanged, symbols);
+  const seenLabels = new Map<string, number>();
   return mapped.map((entry) => {
+    const repeat = seenLabels.get(entry.shortLabel) ?? 0;
+    seenLabels.set(entry.shortLabel, repeat + 1);
     const triageRanges = resolveUnitTriageRanges(entry.changedRanges, file.ruleTriage);
     const fallbackTier: TriageTier = entry.kind === 'imports' ? 'skip' : 'review';
     const tier = unitTierFromRanges(triageRanges, fallbackTier);
     const primary = triageRanges.find((r) => r.tier === tier) ?? triageRanges[0];
     return {
-      id: `sym:${file.filePath}:${entry.range.startLine}-${entry.range.endLine}`,
+      // Named, not numbered, so a row stays selected when better symbols move its lines.
+      id: `sym:${file.filePath}:${entry.shortLabel}${repeat > 0 ? `#${repeat}` : ''}`,
       filePath: file.filePath,
       symbol: entry.symbol,
       shortLabel: entry.shortLabel,
@@ -312,9 +324,25 @@ function uncoveredChangedRanges(allChanged: readonly LineRange[], coveredSpans: 
   );
 }
 
+const bareName = (unit: WalkthroughUnit) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop();
+
+/** The row for the same function after the plan was rebuilt: same file, overlapping lines, same name first. */
+export function counterpartOf(
+  unit: WalkthroughUnit,
+  units: readonly WalkthroughUnit[]
+): WalkthroughUnit | undefined {
+  const overlap = (other: WalkthroughUnit) =>
+    Math.min(unit.range.endLine, other.range.endLine) - Math.max(unit.range.startLine, other.range.startLine) + 1;
+  const near = units.filter((other) => other.filePath === unit.filePath && overlap(other) > 0);
+  near.sort((a, b) => Number(bareName(b) === bareName(unit)) - Number(bareName(a) === bareName(unit)) || overlap(b) - overlap(a));
+  return near[0];
+}
+
 export interface BuildWalkthroughOptions {
   guide?: PrWalkthroughGuideV1;
   textByFile?: ReadonlyMap<string, string>;
+  /** Function rows from language servers; files without an entry use the built-in patterns. */
+  symbolsByFile?: ReadonlyMap<string, readonly ExtractedSymbol[]>;
   dismissedDraftIds?: ReadonlySet<string>;
 }
 
@@ -377,7 +405,8 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
     if (allChanged.length === 0 && covered.length > 0) continue;
     const remaining = uncoveredChangedRanges(allChanged, covered);
     if (allChanged.length > 0 && remaining.length === 0) continue;
-    fallbackUnits.push(...buildFallbackUnitsForFile(file, remaining, textByFile));
+    const serverRows = options.symbolsByFile?.get(file.filePath);
+    fallbackUnits.push(...buildFallbackUnitsForFile(file, remaining, textByFile, serverRows));
   }
 
   if (!guide && fallbackUnits.length > 0) {

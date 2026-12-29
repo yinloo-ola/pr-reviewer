@@ -20,6 +20,7 @@ import {
   type PrCommentOpenTarget,
   type SidebarViewMode,
 } from './reviewTree';
+import { counterpartOf } from '../core/walkthroughGuide';
 import { WalkthroughController } from './walkthroughController';
 import { computeUnitProgress, WalkthroughEditorUi } from './walkthroughEditorUi';
 import {
@@ -72,7 +73,9 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     this.loader = new PrLoader(this.session, this);
     // Tree loads run unprompted at startup; only user commands may ask for a token.
     this.progress = new ReviewProgress(this.session, () => this.loader.ensureDetected({ allowInteractiveAuth: false }));
-    this.walkthrough = new WalkthroughController(this.session, this.loader, () => this.onWalkthroughUpdated());
+    this.walkthrough = new WalkthroughController(this.session, this.loader, (previous) =>
+      this.onWalkthroughUpdated(previous)
+    );
     this.editorUi = new WalkthroughEditorUi(this.session, this.walkthrough);
     this.decorations = this.createDecorations();
     this.comments = new CommentWorkflow(this.session, this.loader, {
@@ -508,12 +511,30 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     return plan;
   }
 
-  private onWalkthroughUpdated(): void {
+  private onWalkthroughUpdated(previous: WalkthroughPlan | undefined): void {
     if (!this.active) return;
+    const activeId = this.editorUi.getActiveUnitId();
+    const selected = this.treeView.selection?.find((node) => node instanceof WalkthroughUnitNode)?.unit;
+    const before = selected ?? previous?.units.find((unit) => unit.id === activeId);
     this.decorations.refreshAllVisible(true);
     this.comments.host.syncAll();
     this.treeProvider.refresh();
+    const after = before && counterpartOf(before, this.walkthrough.getPlan()?.units ?? []);
+    if (after) this.carryCurrentRow(before, after);
     this.editorUi.refresh();
+  }
+
+  /** The plan was rebuilt under the reviewer: keep the same function current, tinted and selected. */
+  private carryCurrentRow(before: WalkthroughUnit, after: WalkthroughUnit): void {
+    if (this.editorUi.getActiveUnitId() === before.id) this.editorUi.setActiveUnitId(after.id);
+    if (this.decorations.focusedFile === after.filePath) {
+      this.decorations.setFocus({ filePath: after.filePath, ranges: [after.range] });
+    }
+    // `reveal` would reopen a collapsed sidebar.
+    if (!this.treeVisible || typeof this.treeView.reveal !== 'function') return;
+    void this.treeProvider.unitNode(after.id).then((node) => {
+      if (node && this.treeVisible) return this.treeView.reveal(node, { select: true, focus: false });
+    });
   }
 
   private async toggleViewMode(): Promise<void> {

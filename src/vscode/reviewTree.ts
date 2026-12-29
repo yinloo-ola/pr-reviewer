@@ -98,6 +98,7 @@ function formatUnitTooltip(unit: WalkthroughUnit, progress: UnitProgressInfo): v
 
 export class WalkthroughUnitNode extends vscode.TreeItem {
   constructor(
+    public readonly parent: TriageGroupNode,
     public readonly unit: WalkthroughUnit,
     progress: UnitProgressInfo,
     draftCount: number,
@@ -593,6 +594,10 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   readonly onDidChangeTreeData = this._onDidChangeTreeData.event;
   private cachedGroups: GroupNode[] = [];
   private cachedTriageGroups: TriageGroupNode[] = [];
+  // Selecting a row (`reveal`) needs the very objects the host was given, so walkthrough nodes are
+  // kept until the next full redraw.
+  private rootLoad: Promise<TreeNode[]> | undefined;
+  private readonly unitNodes = new Map<TriageGroupNode, WalkthroughUnitNode[]>();
   private activeWalkthroughDrafts: readonly AiDraftComment[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
   private threadsByFile = new Map<string, PrReviewThread[]>();
@@ -620,10 +625,31 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   refresh(): void {
+    this.forgetWalkthroughNodes();
     this._onDidChangeTreeData.fire();
   }
 
+  private forgetWalkthroughNodes(): void {
+    this.rootLoad = undefined;
+    this.unitNodes.clear();
+  }
+
+  getParent(element: TreeNode): TreeNode | undefined {
+    return element instanceof WalkthroughUnitNode ? element.parent : undefined;
+  }
+
+  /** The row showing a unit, for `TreeView.reveal`. */
+  async unitNode(unitId: string): Promise<WalkthroughUnitNode | undefined> {
+    for (const group of await this.getChildren()) {
+      if (!(group instanceof TriageGroupNode)) continue;
+      const node = this.walkthroughChildren(group).find((row) => row.unit.id === unitId);
+      if (node) return node;
+    }
+    return undefined;
+  }
+
   clearCache(): void {
+    this.forgetWalkthroughNodes();
     this.cachedGroups = [];
     this.cachedTriageGroups = [];
     this.activeWalkthroughDrafts = [];
@@ -637,7 +663,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
 
   refreshForFile(updatedSummary: FileReviewSummary, { onlyIfDisplayChanged = false } = {}): void {
     if (this.cachedTriageGroups.length > 0) {
-      if (!onlyIfDisplayChanged) this._onDidChangeTreeData.fire();
+      if (!onlyIfDisplayChanged) this.refresh();
       return;
     }
     const isUpdatedFile = (file: FileReviewSummary) => file.filePath === updatedSummary.filePath;
@@ -675,7 +701,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   }
 
   async getChildren(element?: TreeNode): Promise<TreeNode[]> {
-    if (!element) return this.loadRootNodes();
+    if (!element) return this.loadRoot();
     if (element instanceof TriageGroupNode) return this.walkthroughChildren(element);
     if (element instanceof GroupNode) return this.childrenOf(element.status, '', element.files);
     if (element instanceof GeneralCommentsGroupNode) {
@@ -686,14 +712,32 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     return [];
   }
 
-  private walkthroughChildren(group: TriageGroupNode): TreeNode[] {
+  private loadRoot(): Promise<TreeNode[]> {
+    if (this.rootLoad) return this.rootLoad;
+    const load = this.loadRootNodes().then((nodes) => {
+      // The Files view updates rows in place and must be rebuilt on every request.
+      if (this.rootLoad === load && this.cachedTriageGroups.length === 0) this.rootLoad = undefined;
+      return nodes;
+    });
+    this.rootLoad = load;
+    load.catch(() => {
+      if (this.rootLoad === load) this.rootLoad = undefined;
+    });
+    return load;
+  }
+
+  private walkthroughChildren(group: TriageGroupNode): WalkthroughUnitNode[] {
     if (!this.walkthrough) return [];
-    return group.units.map((unit) => {
+    const shown = this.unitNodes.get(group);
+    if (shown) return shown;
+    const nodes = group.units.map((unit) => {
       const progress = this.walkthrough!.unitProgress(unit);
       const draftCount = countDraftsInUnit(unit, this.activeWalkthroughDrafts);
       const threadCount = countThreadsInUnit(unit, this.threadsByFile.get(unit.filePath) ?? []);
-      return new WalkthroughUnitNode(unit, progress, draftCount, threadCount);
+      return new WalkthroughUnitNode(group, unit, progress, draftCount, threadCount);
     });
+    this.unitNodes.set(group, nodes);
+    return nodes;
   }
 
   private async fileChildren(node: FileNode): Promise<TreeNode[]> {

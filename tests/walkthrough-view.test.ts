@@ -87,4 +87,94 @@ describe('walkthrough view', () => {
     await view.vscodeMock.commands.executeCommand('prReview.toggleViewMode');
     expect(view.tint()).toEqual([]);
   });
+
+  async function loadPr(base: Record<string, string>, head: Record<string, string>, prepare?: (mock: any, repoRoot: string) => void) {
+    const { repoRoot, subWorkspace } = createTrackedTempRepo();
+    const { headSha, prFiles } = commitPr(repoRoot, base, head);
+    mockGitHubWithPr42(headSha, { prFiles });
+    const mock = createForkVscodeMock(subWorkspace, { withTreeVisibility: true, withWalkthroughUi: true });
+    prepare?.(mock, repoRoot);
+    loadBundledExtension(mock.vscodeMock).activate(mock.context);
+    await mock.vscodeMock.commands.executeCommand('prReview.selectPr');
+    const tree = mock.state.treeProviders.get('prReview.reviewTree');
+    await tree.getChildren();
+    await mock.vscodeMock.commands.executeCommand('prReview.toggleViewMode');
+    const rows = async () => {
+      const found: any[] = [];
+      for (const group of await tree.getChildren()) found.push(...(await tree.getChildren(group)));
+      return found;
+    };
+    const labels = async () => (await rows()).map((row) => String(row.label));
+    return { ...mock, repoRoot, tree, rows, labels };
+  }
+
+  const PHP = 'packages/app/src/Greeter.php';
+  const php = (word: string) =>
+    `<?php\nclass Greeter {\n    public function hello() {\n        return '${word}';\n    }\n}\n`;
+  const symbol = (vscodeMock: any, name: string, kind: number, start: number, end: number, children: any[] = []) => ({
+    name,
+    kind,
+    range: new vscodeMock.Range(start, 0, end, 1),
+    selectionRange: new vscodeMock.Range(start, 0, start, 1),
+    children,
+  });
+  const phpSymbols = (vscodeMock: any) => [
+    symbol(vscodeMock, 'Greeter', 4, 1, 5, [symbol(vscodeMock, 'hello', 5, 2, 4)]),
+  ];
+
+  test('shows line rows while symbols are pending, then server rows with the selected row kept', async () => {
+    let answer!: (symbols: unknown) => void;
+    const view = await loadPr({ [PHP]: php('hi') }, { [PHP]: php('yo') }, ({ vscodeMock }) => {
+      const pending = new Promise((resolve) => (answer = resolve));
+      vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', () => pending);
+    });
+    expect(await view.labels()).toEqual(['Top-level (L4)']);
+    const treeView = view.state.createdTreeViews.get('prReview.reviewTree');
+    treeView.selection = [(await view.rows())[0]];
+
+    answer(phpSymbols(view.vscodeMock));
+    await tick(50);
+    expect(await view.labels()).toEqual(['hello()']);
+    const revealed = treeView.revealed.at(-1);
+    expect(revealed.element).toBe((await view.rows())[0]);
+    expect(revealed.options).toEqual({ select: true, focus: false });
+    expect(view.tree.getParent(revealed.element)).toBe((await view.tree.getChildren())[0]);
+  });
+
+  test('ticking a server row marks exactly its PR lines, with unsaved lines typed above', async () => {
+    const view = await loadPr({ [PHP]: php('hi') }, { [PHP]: php('yo') }, ({ vscodeMock, state }, repoRoot) => {
+      const fullPath = path.join(repoRoot, PHP);
+      const text = '// typed\n// typed\n' + php('yo');
+      const doc = {
+        uri: vscodeMock.Uri.file(fullPath),
+        getText: () => text,
+        lineCount: text.split('\n').length,
+        lineAt: (line: number) => ({ text: text.split('\n')[line] ?? '' }),
+      };
+      state.openDocuments.set(fullPath, doc);
+      vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async () => [
+        symbol(vscodeMock, 'hello', 5, 4, 6),
+      ]);
+    });
+    await tick(100);
+    const [row] = await view.rows();
+    expect(row.unit.range).toEqual({ startLine: 3, endLine: 5 });
+    await view.vscodeMock.commands.executeCommand('prReview.toggleUnitReviewed', row);
+    const stored = view.workspaceStore.get('prReview.state.v1')['acme/widget#42'].reviewedByFile[PHP];
+    expect(stored).toEqual([{ startLine: 4, endLine: 4 }]);
+  });
+
+  test('has function rows for every file of a large PR', async () => {
+    const files = (value: number) =>
+      Object.fromEntries(
+        Array.from({ length: 65 }, (_, i) => [
+          `packages/app/src/many/f${i}.ts`,
+          `export function work${i}() {\n  return ${value};\n}\n`,
+        ])
+      );
+    const view = await loadPr(files(0), files(1));
+    const labels = await view.labels();
+    expect(labels).toHaveLength(65);
+    expect(labels.filter((label) => label.startsWith('work'))).toHaveLength(65);
+  });
 });

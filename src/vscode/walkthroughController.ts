@@ -4,8 +4,9 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
-import { resolveGitDir } from '../core/gitCli';
+import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
+import type { ExtractedSymbol } from '../core/symbolExtractor';
 import type {
   AiDraftComment,
   PrContext,
@@ -19,6 +20,7 @@ import {
   buildWalkthroughPlan,
   parseWalkthroughGuide,
 } from '../core/walkthroughGuide';
+import { CodeLookup } from './codeLookup';
 import type { PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
 import {
@@ -28,10 +30,22 @@ import {
 } from './vscodeCompat';
 
 const execAsync = promisify(exec);
-const MAX_SYMBOL_READ_FILES = 60;
+const CONCURRENT_FILE_READS = 8;
+const CONCURRENT_LOOKUPS = 4;
+const SERVER_STARTUP_RETRY_MS = 3_000;
 const MAX_SYMBOL_FILE_BYTES = 256 * 1024;
 const AI_COMMAND_TIMEOUT_MS = 180_000;
 const GUIDE_SUBDIR = 'pr-reviewer';
+
+const fileCacheKey = (pr: PrContext, filePath: string) => `${pr.headSha}\0${filePath}`;
+
+async function forEachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) await work(items[next++]!);
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
 
 export function guideFilePathFor(gitDir: string, pullNumber: number): string {
   return path.join(gitDir, GUIDE_SUBDIR, `pr-${pullNumber}-guide.json`);
@@ -56,6 +70,8 @@ export class WalkthroughController implements vscode.Disposable {
   private guideMtimeMs: number | undefined;
   private cachedGuide: PrWalkthroughGuideV1 | undefined;
   private generation = 0;
+  private readonly prTexts = new Map<string, string>();
+  private readonly serverSymbols = new Map<string, ExtractedSymbol[]>();
   private inFlight: Promise<WalkthroughPlan | undefined> | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private watchedPath: string | undefined;
@@ -68,7 +84,7 @@ export class WalkthroughController implements vscode.Disposable {
   constructor(
     private readonly session: ReviewSession,
     private readonly loader: PrLoader,
-    private readonly onPlanUpdated: () => void
+    private readonly onPlanUpdated: (previous: WalkthroughPlan | undefined) => void
   ) {
     this.session.onPrInvalidated(() => this.invalidate());
   }
@@ -186,6 +202,8 @@ export class WalkthroughController implements vscode.Disposable {
   }
 
   invalidate(): void {
+    this.prTexts.clear();
+    this.serverSymbols.clear();
     this.generation++;
     this.inFlight = undefined;
     this.clearPlan();
@@ -257,17 +275,19 @@ export class WalkthroughController implements vscode.Disposable {
     if (gen !== this.generation || !this.active) return undefined;
     if (onlyIfGuidePresent && !guide) return undefined;
 
-    const textByFile = await this.readChangedFilesForSymbols(pr, guide);
+    const textByFile = await this.readPrTexts(pr);
     if (gen !== this.generation || !this.active) return undefined;
 
-    const dismissedDraftIds = this.session.store.getDismissedAiDrafts(key);
-    const plan = buildWalkthroughPlan(pr, { guide, textByFile, dismissedDraftIds });
-    if (gen !== this.generation || !this.active) return undefined;
-
-    this.plan = plan;
-    this.planKey = key;
-    this.planHeadSha = pr.headSha;
-    this.indexPlan(plan);
+    const build = () =>
+      buildWalkthroughPlan(pr, {
+        guide,
+        textByFile,
+        symbolsByFile: this.symbolsOf(pr),
+        dismissedDraftIds: this.session.store.getDismissedAiDrafts(key),
+      });
+    const plan = build();
+    this.publish(pr, plan);
+    void this.refineWithServerSymbols(pr, gen, [...textByFile.keys()], build);
     return plan;
   }
 
@@ -298,36 +318,75 @@ export class WalkthroughController implements vscode.Disposable {
     }
   }
 
-  private async readChangedFilesForSymbols(
-    pr: PrContext,
-    guide: PrWalkthroughGuideV1 | undefined
-  ): Promise<Map<string, string>> {
+  /** Changed files as they are at the PR head, so symbol lines are PR line numbers. */
+  private async readPrTexts(pr: PrContext): Promise<Map<string, string>> {
     const textByFile = new Map<string, string>();
     const repoRoot = this.session.rootOrWorkspace();
-    const coveredByGuide = new Set(guide?.units.map((u) => u.filePath) ?? []);
-    let readCount = 0;
-
-    for (const file of pr.files.values()) {
-      if (file.changedLines.size === 0 || coveredByGuide.has(file.filePath)) continue;
-      if (readCount >= MAX_SYMBOL_READ_FILES) break;
-      const openDoc = this.session.openDocumentFor(file.filePath);
-      if (openDoc) {
-        textByFile.set(file.filePath, openDoc.getText());
-        readCount++;
-        continue;
+    if (!repoRoot) return textByFile;
+    const files = [...pr.files.values()].filter((file) => file.changedLines.size > 0);
+    await forEachLimited(files, CONCURRENT_FILE_READS, async ({ filePath }) => {
+      const key = fileCacheKey(pr, filePath);
+      let text = this.prTexts.get(key);
+      if (text === undefined) {
+        text = await readFileAtGitRef(repoRoot, [pr.headSha], filePath);
+        if (text !== undefined) this.prTexts.set(key, text);
       }
-      if (!repoRoot) continue;
-      const fullPath = path.join(repoRoot, file.filePath);
-      try {
-        const fileStat = await stat(fullPath);
-        if (fileStat.size > MAX_SYMBOL_FILE_BYTES) continue;
-        textByFile.set(file.filePath, await readFile(fullPath, 'utf8'));
-        readCount++;
-      } catch {
-        // Missing or unreadable file falls back to raw range units.
-      }
-    }
+      // A head commit that is not fetched yet: the working copy is the next best thing.
+      text ??= await readFile(path.join(repoRoot, filePath), 'utf8').catch(() => undefined);
+      if (text !== undefined && text.length <= MAX_SYMBOL_FILE_BYTES) textByFile.set(filePath, text);
+    });
     return textByFile;
+  }
+
+  private symbolsOf(pr: PrContext): Map<string, readonly ExtractedSymbol[]> {
+    const symbols = new Map<string, readonly ExtractedSymbol[]>();
+    for (const filePath of pr.files.keys()) {
+      const rows = this.serverSymbols.get(fileCacheKey(pr, filePath));
+      if (rows) symbols.set(filePath, rows);
+    }
+    return symbols;
+  }
+
+  /** Asks the language servers after the first plan is shown, then publishes the better rows. */
+  private async refineWithServerSymbols(
+    pr: PrContext,
+    gen: number,
+    files: readonly string[],
+    build: () => WalkthroughPlan
+  ): Promise<void> {
+    const stale = () => gen !== this.generation || !this.active;
+    const lookup = new CodeLookup(this.session);
+    let pending = files.filter((filePath) => !this.serverSymbols.has(fileCacheKey(pr, filePath)));
+    // A server that is still starting answers nothing, so empty answers are asked once more.
+    for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
+      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SERVER_STARTUP_RETRY_MS));
+      const unanswered: string[] = [];
+      let answered = false;
+      await forEachLimited(pending, CONCURRENT_LOOKUPS, async (filePath) => {
+        if (stale()) return;
+        const rows = await lookup.functionRows(filePath);
+        if (stale()) return;
+        if (rows === 'empty') unanswered.push(filePath);
+        else if (rows !== 'unavailable') {
+          this.serverSymbols.set(fileCacheKey(pr, filePath), rows);
+          answered = true;
+        }
+      });
+      if (stale()) return;
+      if (answered) {
+        const previous = this.plan;
+        this.publish(pr, build());
+        this.onPlanUpdated(previous);
+      }
+      pending = unanswered;
+    }
+  }
+
+  private publish(pr: PrContext, plan: WalkthroughPlan): void {
+    this.plan = plan;
+    this.planKey = prReviewKey(pr);
+    this.planHeadSha = pr.headSha;
+    this.indexPlan(plan);
   }
 
   private ensureWatcher(guidePath: string): void {
@@ -339,7 +398,7 @@ export class WalkthroughController implements vscode.Disposable {
       if (!this.active) return;
       this.guideMtimeMs = undefined;
       void this.ensurePlan({ forceReload: true }).then(() => {
-        if (this.active) this.onPlanUpdated();
+        if (this.active) this.onPlanUpdated(undefined);
       });
     };
     watcher.onDidCreate(onGuideChanged);
@@ -378,7 +437,7 @@ export class WalkthroughController implements vscode.Disposable {
       await execAsync(cmd, { cwd: repoRoot, timeout: AI_COMMAND_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
       this.guideMtimeMs = undefined;
       await this.ensurePlan({ forceReload: true });
-      this.onPlanUpdated();
+      this.onPlanUpdated(undefined);
     };
     try {
       if (typeof vscode.window.withProgress === 'function') {

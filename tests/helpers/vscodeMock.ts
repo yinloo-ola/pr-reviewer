@@ -304,6 +304,11 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
             state.treeVisibilityListeners.push(listener);
             return { dispose: () => {} };
           };
+          view.selection = [];
+          view.revealed = [];
+          view.reveal = async (element: any, revealOptions: any) => {
+            view.revealed.push({ element, options: revealOptions });
+          };
           view.setVisible = (visible: boolean) => {
             view.visible = visible;
             for (const listener of state.treeVisibilityListeners) listener({ visible });

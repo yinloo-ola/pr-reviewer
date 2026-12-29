@@ -214,6 +214,95 @@ export function extractSymbols(filePath: string, text: string): ExtractedSymbol[
   return symbols;
 }
 
+/** A symbol as a language server reports it. `kind` is a `vscode.SymbolKind` value. */
+export interface ServerSymbol {
+  name: string;
+  kind: number;
+  container?: string;
+  startLine: number;
+  endLine: number;
+  children: ServerSymbol[];
+}
+
+const FUNCTION_KINDS = new Set([5 /* method */, 8 /* constructor */, 11 /* function */, 24 /* operator */]);
+const VALUE_KINDS = new Set([6 /* property */, 7 /* field */, 12 /* variable */, 13 /* constant */]);
+const INTERFACE_KIND = 10;
+const FUNCTION_VALUE = /(?:=|:)\s*(?:async\s+)?(?:function\b|func\b|(?:<[^>]*>\s*)?\([^()]*\)\s*(?::[^=]+?)?=>|[\w$]+\s*=>)/;
+
+/**
+ * One row per outermost function or method, including function-valued constants; what is written
+ * inside belongs to it. Classes, namespaces, structs and `describe` blocks are only containers.
+ */
+export function functionRowsOf(tree: readonly ServerSymbol[], lines: readonly string[]): ExtractedSymbol[] {
+  const found: Array<{ symbol: ServerSymbol; container: string | undefined }> = [];
+  const isFunction = (symbol: ServerSymbol) =>
+    FUNCTION_KINDS.has(symbol.kind) ||
+    (VALUE_KINDS.has(symbol.kind) &&
+      (FUNCTION_VALUE.test(lines.slice(symbol.startLine - 1, Math.min(symbol.endLine, symbol.startLine + 4)).join(' ')) ||
+        symbol.children.some((child) => child.name.endsWith(' callback'))));
+  const walk = (symbols: readonly ServerSymbol[], container: string | undefined) => {
+    for (const symbol of symbols) {
+      if (symbol.kind === INTERFACE_KIND) continue;
+      const isDescribe = /^describe\b.* callback$/.test(symbol.name);
+      if (!isDescribe && isFunction(symbol)) found.push({ symbol, container: symbol.container ?? container });
+      else walk(symbol.children, symbol.name);
+    }
+  };
+  walk(tree, undefined);
+
+  // Servers disagree on names (`(A).Get`, `get()`, `get(String) : void`): keep receivers, drop parameters.
+  const rows = found.map(({ symbol, container }) => {
+    const bare = symbol.name.replace(/(?<=[\w$>])\s*\(.*\)(?:\s*:.*)?$/, '');
+    const short = symbol.name.endsWith(' callback') ? symbol.name : `${bare}()`;
+    return {
+      raw: symbol.name,
+      name: container ? `${container}.${short}` : short,
+      shortLabel: short,
+      startLine: symbol.startLine,
+      endLine: symbol.endLine,
+      kind: container ? ('method' as const) : ('function' as const),
+      exported: false,
+    };
+  });
+  const countOf = (label: string) => rows.filter((row) => row.shortLabel === label).length;
+  const repeated = new Set(rows.map((row) => row.shortLabel).filter((label) => countOf(label) > 1));
+  return outermostSymbols(
+    rows.map(({ raw, ...row }) => {
+      if (!repeated.has(row.shortLabel)) return row;
+      const sameQualified = rows.filter((other) => other.name === row.name).length > 1;
+      return { ...row, shortLabel: sameQualified ? raw : row.name };
+    })
+  );
+}
+
+function strictlyContains(outer: ExtractedSymbol, inner: ExtractedSymbol): boolean {
+  if (outer.startLine > inner.startLine || outer.endLine < inner.endLine) return false;
+  return outer.startLine < inner.startLine || outer.endLine > inner.endLine;
+}
+
+/** Drops symbols written inside a function. A function holding test blocks is a container instead. */
+export function outermostSymbols(symbols: readonly ExtractedSymbol[]): ExtractedSymbol[] {
+  const tests = symbols.filter((symbol) => symbol.kind === 'test');
+  const kept = symbols.filter(
+    (symbol) => symbol.kind === 'test' || !tests.some((test) => strictlyContains(symbol, test))
+  );
+  return kept.filter((symbol) => !kept.some((other) => other.kind !== 'type' && strictlyContains(other, symbol)));
+}
+
+/** Language servers do not list `test(…)` blocks consistently, so test files keep the pattern ones. */
+export function withTestBlocks(
+  filePath: string,
+  text: string,
+  serverRows: readonly ExtractedSymbol[]
+): ExtractedSymbol[] {
+  if (!isTestFilePath(filePath)) return [...serverRows];
+  const tests = outermostSymbols(extractSymbols(filePath, text)).filter((symbol) => symbol.kind === 'test');
+  const outsideTests = serverRows.filter(
+    (row) => !tests.some((test) => row.startLine <= test.endLine && row.endLine >= test.startLine)
+  );
+  return [...outsideTests, ...tests];
+}
+
 function isImportsSlice(lines: readonly string[], range: LineRange): boolean {
   let sawImport = false;
   for (let lineNo = range.startLine; lineNo <= range.endLine; lineNo++) {
@@ -235,10 +324,10 @@ function formatLineSpan(range: LineRange): string {
 export function mapChangedRangesToSymbols(
   filePath: string,
   text: string,
-  changedRanges: readonly LineRange[]
+  changedRanges: readonly LineRange[],
+  symbols: readonly ExtractedSymbol[] = outermostSymbols(extractSymbols(filePath, text))
 ): MappedSymbolUnit[] {
   if (changedRanges.length === 0) return [];
-  const symbols = extractSymbols(filePath, text);
   const textLines = text.split(/\r?\n/);
   const units: MappedSymbolUnit[] = [];
   const coveredRanges: LineRange[] = [];
