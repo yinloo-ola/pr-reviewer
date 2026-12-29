@@ -7,7 +7,7 @@ Review GitHub pull requests in VS Code and its forks (Cursor, Windsurf, VSCodium
 - **Line-level review progress.** Select lines and mark them reviewed. Reviewed lines turn green. Changed lines you have not reviewed get an amber bar on the left and an amber mark on the scrollbar.
 - **Sidebar progress tree.** PR files are grouped by status and folder, with a `reviewed/total` count on each folder and a badge with the number of files left. Toggle a file, a folder or a multi-selection as reviewed.
 - **Side-by-side diffs.** Clicking a file opens VS Code's built-in diff against the PR base.
-- **Inline comments.** A comment is posted to the PR as soon as you write it. Without a PR (offline), or if GitHub refuses it, it is kept as a pending comment and sent with **Submit Review** (comment, approve or request changes).
+- **Inline comments.** A comment is posted to the PR as soon as you write it. Without a PR (offline), or if GitHub refuses it, it is kept as a pending comment and sent with **Submit Review** (comment, approve or request changes). Other people's comments on removed or old lines show on the left side of the diff.
 - **GitHub "Viewed" sync.** A fully reviewed file is ticked as Viewed on GitHub, and unticked when it stops being fully reviewed.
 - **Survives new pushes.** When the PR head moves, marks and pending comments on unchanged code follow it; only lines that changed need review again. A pending comment whose line changed is flagged, and Submit Review asks you to check it first.
 - **Open on GitHub.** One click opens the PR in your browser.

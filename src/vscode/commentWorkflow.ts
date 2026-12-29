@@ -4,6 +4,7 @@ import { errorMessage } from '../core/errors';
 import { GitHubApiError, findCommentsOutsideDiff } from '../core/githubClient';
 import { prReviewKey } from '../core/reviewStore';
 import type { PendingComment, PrContext, ReviewEvent } from '../core/types';
+import { baseSideFileOf } from './baseContentProvider';
 import { CommentHost, truncatePreview } from './commentHost';
 import type { PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
@@ -31,7 +32,8 @@ export class CommentWorkflow implements vscode.Disposable {
       getAiDraftById?: (draftId: string) => import('../core/types').AiDraftComment | undefined;
       onAiDraftsChanged?: () => void;
       countUnreviewedMustUnits?: () => number;
-    } = {}
+      baseUriFor: (filePath: string) => vscode.Uri | undefined;
+    }
   ) {
     this.host = new CommentHost({
       resolveFileKey: (documentOrUri) => session.fileKeyOf(documentOrUri),
@@ -41,6 +43,8 @@ export class CommentWorkflow implements vscode.Disposable {
       getPendingComments: () => session.shownComments(),
       getPrComments: () => session.getPrComments(),
       getAiDrafts: () => hooks.getAiDrafts?.() ?? [],
+      baseUriFor: (filePath) => hooks.baseUriFor(filePath),
+      baseFileOf: (uri) => (session.pr ? baseSideFileOf(session.pr, uri) : undefined),
       onDeleteComment: (commentId, reviewKey) => session.store.removePendingComment(reviewKey, commentId),
     });
   }

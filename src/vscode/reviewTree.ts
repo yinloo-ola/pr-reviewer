@@ -322,6 +322,8 @@ export interface PrCommentOpenTarget {
   filePath?: string;
   line?: number;
   isOutdated?: boolean;
+  /** 'base': `line` is a line of the base file, not of the PR file. */
+  side?: 'base';
   commentId?: string;
   url?: string;
 }
@@ -340,10 +342,14 @@ class ReviewThreadNode extends vscode.TreeItem {
     this.iconPath = inline
       ? new vscode.ThemeIcon('comment')
       : new vscode.ThemeIcon('comment-unresolved', new vscode.ThemeColor('descriptionForeground'));
+    const onBaseSide = thread.diffSide === 'LEFT';
+    // A current base-side thread is jumped to by its own line only.
+    const line = onBaseSide && !thread.isOutdated ? thread.line : thread.line ?? thread.originalLine;
     const target: PrCommentOpenTarget = {
       kind: 'thread',
       filePath: thread.filePath,
-      ...(thread.line ?? thread.originalLine ? { line: thread.line ?? thread.originalLine } : {}),
+      ...(line ? { line } : {}),
+      ...(onBaseSide ? { side: 'base' as const } : {}),
       ...(thread.isOutdated ? { isOutdated: true } : {}),
       ...(first.url ? { url: first.url } : {}),
     };

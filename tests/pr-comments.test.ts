@@ -519,7 +519,7 @@ describe('PR comments (inline review threads and general comments)', () => {
     expect(queries).toHaveLength(7);
   });
 
-  test('renders LEFT-side threads in sidebar (not inline) and handles removed files with URL scheme guard', async () => {
+  test('draws LEFT-side threads on the base document, jumps to the base line, and handles removed files with URL scheme guard', async () => {
     const { subWorkspace, headSha } = createTrackedTempRepo();
     const { vscodeMock, state } = await openPrFile(subWorkspace, headSha, {
       withComments: true,
@@ -598,6 +598,19 @@ describe('PR comments (inline review threads and general comments)', () => {
                     ],
                   },
                 },
+                {
+                  id: 'thread-removed-line',
+                  isResolved: false,
+                  isOutdated: false,
+                  path: 'old.ts',
+                  line: 4,
+                  originalLine: 4,
+                  diffSide: 'LEFT',
+                  subjectType: 'LINE',
+                  comments: {
+                    nodes: [{ id: 'rc-gone', body: 'Gone', createdAt: '2026-12-20T13:00:00Z', author: { login: 'bob' } }],
+                  },
+                },
               ],
             },
             comments: {
@@ -621,8 +634,13 @@ describe('PR comments (inline review threads and general comments)', () => {
     await vscodeMock.commands.executeCommand('prReview.selectPr');
     await tick(30);
 
-    // LEFT-side threads are never placed inline in the editor.
-    expect(state.createdThreads.filter((t: any) => !t.disposed)).toHaveLength(0);
+    // A LEFT-side thread sits on the base side of the diff, at its base line, never on the PR file.
+    // (Threads without a current line stay in the sidebar only.)
+    const drawn = state.createdThreads.filter((t: any) => !t.disposed);
+    expect(drawn.map((t: any) => [t.uri.scheme, t.uri.path, t.range.start.line])).toEqual([
+      ['pr-review-base', `/${PR_FILE}`, 2],
+      ['pr-review-base', '/old.ts', 3],
+    ]);
 
     const tree = state.treeProviders.get('prReview.reviewTree');
     const [notReviewed, generalGroup] = await tree.getChildren();
@@ -632,9 +650,37 @@ describe('PR comments (inline review threads and general comments)', () => {
     const appThreadNodes = (await tree.getChildren(appFile)).filter((c: any) => c.contextValue === 'reviewCommentThread');
     expect(appThreadNodes.map((n: any) => n.label)).toEqual(['Base line 3 · alice']);
 
+    // vscode.diff shows both sides; the mock has to add the base editor itself.
+    const executeCommand = vscodeMock.commands.executeCommand;
+    let baseEditor: any;
+    vscodeMock.commands.executeCommand = async (name: string, ...args: any[]) => {
+      const result = await executeCommand(name, ...args);
+      if (name === 'vscode.diff') {
+        baseEditor = {
+          document: { uri: args[0], lineCount: 10, getText: () => '', lineAt: () => ({ text: '' }) },
+          setDecorations: () => {},
+          revealRange: (range: any) => (baseEditor.revealed = range),
+        };
+        state.visibleTextEditors.push(baseEditor);
+      }
+      return result;
+    };
+    await executeCommand('prReview.openPrComment', appThreadNodes[0].command.arguments[0]);
+    // Base line 3 must not be treated as line 3 of the PR file (the diff's selection is on that side).
+    expect(state.diffCalls.at(-1)!.options).toBeUndefined();
+    expect(baseEditor.revealed.start.line).toBe(2);
+    expect(baseEditor.selection.start.line).toBe(2);
+    // The thread follows the exact base document the diff opened.
+    const live = state.createdThreads.filter((t: any) => !t.disposed);
+    expect(live[0].uri.query).toBe(state.diffCalls.at(-1)!.left.query);
+
     const removedThreadNodes = await tree.getChildren(removedFile);
     await vscodeMock.commands.executeCommand('prReview.openPrComment', removedThreadNodes[0].command.arguments[0]);
     expect(state.openedExternalUrls).toEqual(['https://github.com/acme/widget/pull/42#discussion_r11']);
+
+    // A removed file's thread with a current line jumps to it in the deleted-file diff.
+    await vscodeMock.commands.executeCommand('prReview.openPrComment', removedThreadNodes[2].command.arguments[0]);
+    expect(baseEditor.revealed.start.line).toBe(3);
 
     // Non-HTTPS URL on a removed file must not call openExternal.
     state.openedExternalUrls.length = 0;

@@ -32,6 +32,9 @@ interface CommentHostCallbacks {
   getPendingComments: () => { reviewKey: string; comments: readonly PendingComment[] };
   getPrComments: () => PrCommentsSnapshot | undefined;
   getAiDrafts?: () => readonly AiDraftComment[];
+  /** The base document of a file's diff, where LEFT-side threads live. */
+  baseUriFor: (filePath: string) => vscode.Uri | undefined;
+  baseFileOf: (uri: vscode.Uri) => string | undefined;
   onDeleteComment: (commentId: string, reviewKey: string) => Promise<void>;
 }
 
@@ -61,6 +64,8 @@ interface TrackedThread {
   reviewKey: string;
   filePath: string;
   prLine: number;
+  // prLine is then a line of the base document, which never drifts.
+  onBaseSide?: boolean;
   // Copied scalar tuples: re-assigning comments makes VS Code redraw the thread, so skip when unchanged.
   shownComments: readonly ShownCommentTuple[];
 }
@@ -70,6 +75,7 @@ interface DesiredThread {
   reviewKey: string;
   filePath: string;
   prLine: number;
+  onBaseSide?: boolean;
   shownComments: readonly ShownCommentTuple[];
   canReply: boolean;
   buildComments: () => vscode.Comment[];
@@ -280,6 +286,7 @@ export class CommentHost implements vscode.Disposable {
     const fileDrafts = (this.callbacks.getAiDrafts?.() ?? []).filter((draft) => draft.filePath === filePath);
     if (fileComments.length === 0 && fileThreads.length === 0 && fileDrafts.length === 0) return;
     this.revision++;
+    // Base editors are not listed here: their lines never move.
     for (const editor of getAllOpenEditors()) {
       if (this.callbacks.resolveFileKey(editor.document) === filePath) {
         this.syncFallbackEditor(editor, reviewKey, fileComments, fileThreads, fileDrafts, true);
@@ -371,7 +378,7 @@ export class CommentHost implements vscode.Disposable {
 
   private repositionFileThreads(reviewKey: string, filePath: string): void {
     for (const tracked of this.threadsByKey.values()) {
-      if (tracked.reviewKey !== reviewKey || tracked.filePath !== filePath) continue;
+      if (tracked.reviewKey !== reviewKey || tracked.filePath !== filePath || tracked.onBaseSide) continue;
       const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(filePath, tracked.prLine);
       if (tracked.thread.range?.start.line !== lineIndex) tracked.thread.range = zeroWidthRangeAt(lineIndex);
     }
@@ -389,7 +396,9 @@ export class CommentHost implements vscode.Disposable {
     this.disposeThreadsNotIn(desired);
     const openUris = this.openDocumentUrisByFile();
     for (const [threadKey, spec] of desired) {
-      const uri = openUris.get(spec.filePath) ?? (repoRoot && vscode.Uri.file(path.join(repoRoot, spec.filePath)));
+      const uri = spec.onBaseSide
+        ? this.callbacks.baseUriFor(spec.filePath)
+        : openUris.get(spec.filePath) ?? (repoRoot && vscode.Uri.file(path.join(repoRoot, spec.filePath)));
       if (uri) this.syncThread(controller, threadKey, spec, uri);
     }
   }
@@ -419,6 +428,7 @@ export class CommentHost implements vscode.Disposable {
         reviewKey,
         filePath: thread.filePath,
         prLine: thread.line,
+        onBaseSide: thread.diffSide === 'LEFT',
         shownComments: shownThreadCommentsOf(thread.comments),
         canReply: false,
         buildComments: () => thread.comments.map(toNativeGitHubComment),
@@ -463,9 +473,12 @@ export class CommentHost implements vscode.Disposable {
     spec: DesiredThread,
     uri: vscode.Uri
   ): void {
-    const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(spec.filePath, spec.prLine);
+    const lineIndex = spec.onBaseSide
+      ? spec.prLine - 1
+      : this.callbacks.prToEditorLines.nearestEditorLineIndex(spec.filePath, spec.prLine);
     const tracked = this.threadsByKey.get(threadKey);
-    if (tracked && tracked.thread.uri.fsPath === uri.fsPath) {
+    // The query tells base documents of one file apart.
+    if (tracked && tracked.thread.uri.fsPath === uri.fsPath && tracked.thread.uri.query === uri.query) {
       if (!shownTuplesEqual(tracked.shownComments, spec.shownComments)) {
         tracked.thread.comments = spec.buildComments();
         tracked.shownComments = spec.shownComments;
@@ -481,6 +494,7 @@ export class CommentHost implements vscode.Disposable {
       reviewKey: spec.reviewKey,
       filePath: spec.filePath,
       prLine: spec.prLine,
+      onBaseSide: spec.onBaseSide,
       shownComments: spec.shownComments,
     });
   }
@@ -506,15 +520,20 @@ export class CommentHost implements vscode.Disposable {
     force: boolean
   ): void {
     if (isDocumentClosed(editor.document)) return;
-    const fileKey = this.callbacks.resolveFileKey(editor.document);
+    const baseKey = this.callbacks.baseFileOf(editor.document.uri);
+    const fileKey = baseKey ?? this.callbacks.resolveFileKey(editor.document);
     if (!fileKey) return;
+    const onBaseSide = baseKey !== undefined;
 
-    const drawStateKey = `${reviewKey}:${fileKey}:${this.revision}`;
+    const drawStateKey = `${reviewKey}:${fileKey}:${onBaseSide}:${this.revision}`;
     if (!force && this.lastDrawnByEditorObject.get(editor) === drawStateKey) return;
 
-    const fileComments = comments.filter((comment) => comment.filePath === fileKey);
-    const fileThreads = ghThreads.filter((thread) => thread.filePath === fileKey);
-    const fileDrafts = aiDrafts.filter((draft) => draft.filePath === fileKey);
+    // Pending comments and AI drafts are only ever on the PR side.
+    const fileComments = onBaseSide ? [] : comments.filter((comment) => comment.filePath === fileKey);
+    const fileThreads = ghThreads.filter(
+      (thread) => thread.filePath === fileKey && (thread.diffSide === 'LEFT') === onBaseSide
+    );
+    const fileDrafts = onBaseSide ? [] : aiDrafts.filter((draft) => draft.filePath === fileKey);
     const lineCount =
       fileComments.length > 0 || fileThreads.length > 0 || fileDrafts.length > 0 ? editor.document.lineCount : 0;
     const badges = [
@@ -552,7 +571,10 @@ export class CommentHost implements vscode.Disposable {
     thread: PrReviewThread & { line: number },
     lineCount: number
   ): vscode.DecorationOptions {
-    const lineIndex = this.callbacks.prToEditorLines.nearestEditorLineIndex(fileKey, thread.line);
+    const lineIndex =
+      thread.diffSide === 'LEFT'
+        ? thread.line - 1
+        : this.callbacks.prToEditorLines.nearestEditorLineIndex(fileKey, thread.line);
     const first = thread.comments[0]!;
     const author = first.isMine ? 'You' : `@${first.author}`;
     const previewText = first.body.replace(/\s+/g, ' ').trim();

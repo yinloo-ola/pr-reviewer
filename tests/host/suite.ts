@@ -246,6 +246,20 @@ async function clickingThreadCommentsWorksInHost(fixture: Fixture): Promise<void
   });
 }
 
+async function clickingABaseSideCommentRevealsTheBaseLine(fixture: Fixture): Promise<void> {
+  // From a closed diff, so the base editor has to show up as part of the click.
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  await vscode.commands.executeCommand('prReview.openPrComment', {
+    kind: 'thread',
+    filePath: fixture.file,
+    line: 2,
+    side: 'base',
+  });
+  const baseEditor = vscode.window.visibleTextEditors.find((e) => e.document.uri.scheme === 'pr-review-base');
+  assert.ok(baseEditor, 'the base side of the diff is not a visible editor right after the click');
+  assert.equal(baseEditor.selection.active.line, 1);
+}
+
 export async function run(): Promise<void> {
   const fixture: Fixture = JSON.parse(readFileSync(process.env.PR_FIXTURE!, 'utf8'));
   assert.equal(typeof globalThis.fetch, 'function', `the extension host (Node ${process.version}) has no global fetch`);
@@ -257,4 +271,5 @@ export async function run(): Promise<void> {
   await clickingTheSidebarFileOpensTheDiff(fixture);
   await clickingAGeneralCommentOpensInsideTheIde();
   await clickingThreadCommentsWorksInHost(fixture);
+  await clickingABaseSideCommentRevealsTheBaseLine(fixture);
 }

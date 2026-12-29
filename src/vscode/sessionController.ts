@@ -82,6 +82,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.treeProvider.refresh();
       },
       countUnreviewedMustUnits: () => this.countUnreviewedMustUnits(),
+      baseUriFor: (filePath) => this.opener.baseUriFor(filePath),
     });
     this.marking = new ReviewMarking(this.session, this.loader, this.progress, this);
     this.treeProvider = new ReviewTreeProvider(
@@ -102,6 +103,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     );
     this.opener = new FileOpener(this.session, this.progress, this.decorations, {
       beforeOpen: () => this.ensureBranchSyncedBeforeOpen(),
+      onBaseSideShown: () => this.comments.host.syncAll(),
       beginEditorSwitch: () => this.beginEditorSwitch(),
       onPlainEditorPreparing: (filePath) => {
         const wasPresent = this.plainReviewFiles.has(filePath);

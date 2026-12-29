@@ -2,12 +2,12 @@ import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import type { LineRange, PrContext, ReviewStatus } from '../core/types';
-import { buildPrBaseUri, PR_BASE_SCHEME, PrBaseContentProvider } from './baseContentProvider';
+import { baseSideFileOf, buildPrBaseUri, PR_BASE_SCHEME, PrBaseContentProvider } from './baseContentProvider';
 import { buildPrCommentsUri, isHttpsUrl, PR_COMMENTS_SCHEME, PrCommentsContentProvider } from './prCommentsProvider';
 import type { DecorationManager } from './decorations';
 import type { ReviewProgress } from './reviewProgress';
 import type { ReviewSession } from './reviewSession';
-import { partialWorkspaceApi } from './vscodeCompat';
+import { getAllOpenEditors, partialWorkspaceApi } from './vscodeCompat';
 
 const DIFF_VIEW_SETTING = 'openInDiffView';
 
@@ -28,6 +28,7 @@ export class FileOpener implements vscode.Disposable {
       beginEditorSwitch?: () => () => void;
       onPlainEditorPreparing?: (filePath: string) => boolean;
       onPlainEditorFailed?: (filePath: string, wasNewlyAdded: boolean) => void;
+      onBaseSideShown?: () => void;
     } = {}
   ) {
     const base = registerContentProvider(
@@ -60,6 +61,18 @@ export class FileOpener implements vscode.Disposable {
     if (pr && this.commentsProvider) {
       this.commentsProvider.notifyChanged(buildPrCommentsUri(pr));
     }
+  }
+
+  private readonly openedBaseUris = new Map<string, vscode.Uri>();
+
+  // The URI must match the diff's exactly, so prefer the one last opened or already open.
+  baseUriFor(filePath: string): vscode.Uri | undefined {
+    const pr = this.session.pr;
+    if (!pr || !this.baseContentRegistration) return undefined;
+    const shown = [this.openedBaseUris.get(filePath), ...vscode.workspace.textDocuments.map((d) => d.uri)].find(
+      (uri) => uri && baseSideFileOf(pr, uri) === filePath
+    );
+    return shown ?? buildPrBaseUri(pr, filePath, { status: pr.files.get(filePath)?.status });
   }
 
   async openUnreviewed(filePath: string, focusRange?: LineRange): Promise<void> {
@@ -95,6 +108,7 @@ export class FileOpener implements vscode.Disposable {
     commentId?: string;
     url?: string;
     kind: 'thread' | 'general';
+    side?: 'base';
   }): Promise<void> {
     if (target.kind === 'general') {
       await this.hooks.beforeOpen?.();
@@ -107,6 +121,10 @@ export class FileOpener implements vscode.Disposable {
     }
     await this.hooks.beforeOpen?.();
     const diffPr = this.prForDiffView();
+    if (target.side === 'base' && target.line && !target.isOutdated) {
+      await this.openBaseLine(target.filePath, diffPr, target.line, target.url);
+      return;
+    }
     if (this.session.pr?.files.get(target.filePath)?.classification === 'removed') {
       if (isHttpsUrl(target.url)) await openExternalIfHttps(target.url);
       else await this.showDeletedFile(target.filePath, diffPr);
@@ -114,7 +132,8 @@ export class FileOpener implements vscode.Disposable {
     }
     const filePath = target.filePath;
     await this.openFileView(filePath, diffPr, () => ({
-      prRange: target.line ? { startLine: target.line, endLine: target.line } : undefined,
+      // A base-side line number means nothing in the PR file.
+      prRange: target.line && target.side !== 'base' ? { startLine: target.line, endLine: target.line } : undefined,
       afterShow: (editor, jumpRange) => {
         if (editor && jumpRange) revealAt(editor, jumpRange);
         if (target.isOutdated) {
@@ -123,6 +142,22 @@ export class FileOpener implements vscode.Disposable {
         }
       },
     }));
+  }
+
+  private async openBaseLine(filePath: string, diffPr: PrContext | undefined, line: number, url?: string) {
+    if (diffPr) {
+      if (diffPr.files.get(filePath)?.classification === 'removed') await this.showDeletedFile(filePath, diffPr);
+      else await this.openFileView(filePath, diffPr, () => ({ prRange: undefined, afterShow: () => {} }));
+    }
+    const editor = diffPr && getAllOpenEditors().find((e) => baseSideFileOf(diffPr, e.document.uri) === filePath);
+    // Without a diff there is nowhere in the IDE to show a base line.
+    if (editor) revealAt(editor, new vscode.Range(line - 1, 0, line - 1, 0));
+    else await openExternalIfHttps(url);
+  }
+
+  private baseSideShown(filePath: string, baseUri: vscode.Uri): void {
+    this.openedBaseUris.set(filePath, baseUri);
+    this.hooks.onBaseSideShown?.();
   }
 
   private async openFileView(
@@ -143,6 +178,7 @@ export class FileOpener implements vscode.Disposable {
       const { prRange, afterShow } = prepare(document);
       const jumpRange = this.editorRangeOf(filePath, prRange);
       const openedInDiff = diffPr && baseUri ? await this.openDiff(diffPr, filePath, document, jumpRange, baseUri) : false;
+      if (openedInDiff && baseUri) this.baseSideShown(filePath, baseUri);
       let editor: vscode.TextEditor | undefined;
       if (!openedInDiff) {
         const wasNewlyAdded = this.hooks.onPlainEditorPreparing?.(filePath) ?? false;
@@ -206,7 +242,8 @@ export class FileOpener implements vscode.Disposable {
   }
 
   private async showDeletedFile(filePath: string, diffPr: PrContext | undefined): Promise<void> {
-    if (diffPr && (await openDeletedFileDiff(diffPr, filePath))) return;
+    const baseUri = diffPr && (await openDeletedFileDiff(diffPr, filePath));
+    if (baseUri) return this.baseSideShown(filePath, baseUri);
     vscode.window.showInformationMessage(`${filePath} was deleted in this PR — use Toggle File Reviewed to mark it.`);
   }
 
@@ -262,10 +299,11 @@ async function openExternalIfHttps(url: string | undefined): Promise<void> {
   if (isHttpsUrl(url)) await vscode.env.openExternal(vscode.Uri.parse(url));
 }
 
-function openDeletedFileDiff(pr: PrContext, filePath: string): Promise<boolean> {
+async function openDeletedFileDiff(pr: PrContext, filePath: string): Promise<vscode.Uri | undefined> {
   const before = buildPrBaseUri(pr, filePath, { status: 'removed' });
   const after = buildPrBaseUri(pr, filePath, { empty: true });
-  return runDiffCommand(before, after, `${path.posix.basename(filePath)} (PR #${pr.pullNumber} Deleted)`);
+  const opened = await runDiffCommand(before, after, `${path.posix.basename(filePath)} (PR #${pr.pullNumber} Deleted)`);
+  return opened ? before : undefined;
 }
 
 async function runDiffCommand(left: vscode.Uri, right: vscode.Uri, title: string, options?: object): Promise<boolean> {

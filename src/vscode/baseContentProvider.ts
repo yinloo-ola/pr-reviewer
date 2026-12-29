@@ -63,6 +63,16 @@ export function buildPrBaseUri(
   });
 }
 
+/** The PR file whose base side `uri` shows; undefined for any other document, PR or head. */
+export function baseSideFileOf(pr: PrContext, uri: vscode.Uri): string | undefined {
+  if (uri.scheme !== PR_BASE_SCHEME) return undefined;
+  const params = new URLSearchParams(uri.query);
+  if (params.get('empty') === '1') return undefined;
+  if (params.get('owner') !== pr.owner || params.get('repo') !== pr.repo) return undefined;
+  if (params.get('pull') !== String(pr.pullNumber) || params.get('headSha') !== pr.headSha) return undefined;
+  return uri.path.replace(/^\/+/, '');
+}
+
 function hasNoBaseSide(params: URLSearchParams): boolean {
   return params.get('empty') === '1' || params.get('status') === 'added';
 }

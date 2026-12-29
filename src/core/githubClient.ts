@@ -232,8 +232,9 @@ export function findCommentsOutsideDiff(pr: PrContext, comments: readonly Pendin
   return comments.filter((comment) => comment.lineChanged || !isCommentableLine(pr, comment));
 }
 
+/** Drawn in an editor: on the PR file, or for a LEFT-side thread on the base side of its diff. */
 export function isInlineThread(thread: PrReviewThread): boolean {
-  return !thread.isOutdated && thread.subjectType !== 'FILE' && thread.diffSide !== 'LEFT' && thread.line !== undefined;
+  return !thread.isOutdated && thread.subjectType !== 'FILE' && thread.line !== undefined;
 }
 
 function isCommentableLine(pr: PrContext, comment: PendingComment): boolean {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Review comments on the base side (removed or old lines) now show inline on the left pane of the diff. Clicking one in the sidebar jumps there, not to the same line number of the PR file.
+
 ## 0.1.0
 
 First release: line-level review marks, a sidebar progress tree with folders, side-by-side diffs, pending comments submitted as one review, GitHub "Viewed" sync, and marks that carry over when the PR head changes.
