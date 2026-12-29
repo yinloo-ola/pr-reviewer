@@ -103,7 +103,9 @@ export interface WalkthroughPlan {
   guideStale?: boolean;
   units: WalkthroughUnit[];
   /** Calls between changed functions, for nesting them. */
-  links?: Array<{ from: string; to: string; byName?: boolean }>;
+  links?: Array<{ from: string; to: string; byName?: boolean; via?: string; viaInterface?: boolean }>;
+  /** Rows are listed flat until the call lookups finish. */
+  findingCallers?: boolean;
   draftComments: AiDraftComment[];
 }
 

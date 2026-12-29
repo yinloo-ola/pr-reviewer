@@ -7,7 +7,6 @@ import {
   withTestBlocks,
   type ExtractedSymbol,
 } from './symbolExtractor';
-import { linkByName } from './callTree';
 import { higherPriorityTier, mergeTierWithGuardrail, tierRank } from './triageRules';
 import type {
   AiDraftComment,
@@ -347,6 +346,8 @@ export interface BuildWalkthroughOptions {
   textByFile?: ReadonlyMap<string, string>;
   /** Function rows from language servers; files without an entry use the built-in patterns. */
   symbolsByFile?: ReadonlyMap<string, readonly ExtractedSymbol[]>;
+  /** Calls between changed functions; leave out while they are still being looked up. */
+  links?: WalkthroughPlan['links'];
   dismissedDraftIds?: ReadonlySet<string>;
 }
 
@@ -437,7 +438,7 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
     ...(guide?.summary ? { summary: guide.summary } : {}),
     ...(guideStale ? { guideStale: true } : {}),
     units: allUnits,
-    links: linkByName(allUnits, textByFile),
+    ...(options.links ? { links: options.links } : { findingCallers: true }),
     draftComments,
   };
 }

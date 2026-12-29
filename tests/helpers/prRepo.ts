@@ -27,10 +27,13 @@ export function commitPr(repoRoot: string, base: Files, head: Files) {
   };
   return {
     headSha: git('rev-parse', 'HEAD'),
-    prFiles: Object.keys(head).map((filename) => ({
-      filename,
-      status: filename in base ? 'modified' : 'added',
-      patch: patchOf(filename),
-    })),
+    // Files written identically on both branches are not part of the PR.
+    prFiles: Object.keys(head)
+      .filter((file) => head[file] !== base[file])
+      .map((filename) => ({
+        filename,
+        status: filename in base ? 'modified' : 'added',
+        patch: patchOf(filename),
+      })),
   };
 }

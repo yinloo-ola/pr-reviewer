@@ -476,7 +476,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     const pr = this.session.pr;
     const scope = pr ? `PR #${pr.pullNumber}` : `local:${this.session.repo.branch}`;
     const aiTag = plan.source === 'ai' ? (plan.guideStale ? ' · ✦ stale' : ' · ✦') : '';
-    this.treeView.description = `${scope} · ${reviewedUnits}/${plan.units.length} units${aiTag}`;
+    const lookupTag = plan.findingCallers ? ' · finding callers…' : '';
+    this.treeView.description = `${scope} · ${reviewedUnits}/${plan.units.length} units${aiTag}${lookupTag}`;
     this.treeView.badge =
       criticalLeft > 0
         ? { value: criticalLeft, tooltip: `${criticalLeft} Must Review / Review unit(s) left` }

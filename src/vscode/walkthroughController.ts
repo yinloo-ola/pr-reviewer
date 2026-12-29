@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
+import { linkByName } from '../core/callTree';
 import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
 import type { ExtractedSymbol } from '../core/symbolExtractor';
@@ -20,7 +21,8 @@ import {
   buildWalkthroughPlan,
   parseWalkthroughGuide,
 } from '../core/walkthroughGuide';
-import { CodeLookup } from './codeLookup';
+import { CallLinkFinder } from './callLinks';
+import { CodeLookup, UNAVAILABLE } from './codeLookup';
 import type { PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
 import {
@@ -33,6 +35,8 @@ const execAsync = promisify(exec);
 const CONCURRENT_FILE_READS = 8;
 const CONCURRENT_LOOKUPS = 4;
 const SERVER_STARTUP_RETRY_MS = 3_000;
+// Only these are worth a second try when a server answers nothing.
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|go|rs|py|php|dart|java|kt|rb|cs|c|cc|cpp|h|hpp|swift|scala)$/i;
 const MAX_SYMBOL_FILE_BYTES = 256 * 1024;
 const AI_COMMAND_TIMEOUT_MS = 180_000;
 const GUIDE_SUBDIR = 'pr-reviewer';
@@ -72,6 +76,7 @@ export class WalkthroughController implements vscode.Disposable {
   private generation = 0;
   private readonly prTexts = new Map<string, string>();
   private readonly serverSymbols = new Map<string, ExtractedSymbol[]>();
+  private readonly serverLinks = new Map<string, NonNullable<WalkthroughPlan['links']>>();
   private inFlight: Promise<WalkthroughPlan | undefined> | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private watchedPath: string | undefined;
@@ -204,6 +209,7 @@ export class WalkthroughController implements vscode.Disposable {
   invalidate(): void {
     this.prTexts.clear();
     this.serverSymbols.clear();
+    this.serverLinks.clear();
     this.generation++;
     this.inFlight = undefined;
     this.clearPlan();
@@ -278,16 +284,17 @@ export class WalkthroughController implements vscode.Disposable {
     const textByFile = await this.readPrTexts(pr);
     if (gen !== this.generation || !this.active) return undefined;
 
-    const build = () =>
+    const build = (links?: WalkthroughPlan['links']) =>
       buildWalkthroughPlan(pr, {
         guide,
         textByFile,
+        links,
         symbolsByFile: this.symbolsOf(pr),
         dismissedDraftIds: this.session.store.getDismissedAiDrafts(key),
       });
     const plan = build();
     this.publish(pr, plan);
-    void this.refineWithServerSymbols(pr, gen, [...textByFile.keys()], build);
+    void this.refine(pr, gen, textByFile, build);
     return plan;
   }
 
@@ -347,39 +354,88 @@ export class WalkthroughController implements vscode.Disposable {
     return symbols;
   }
 
-  /** Asks the language servers after the first plan is shown, then publishes the better rows. */
-  private async refineWithServerSymbols(
+  /** After the first plan is shown: better rows from the language servers, then the calls between them. */
+  private async refine(
     pr: PrContext,
     gen: number,
-    files: readonly string[],
-    build: () => WalkthroughPlan
+    textByFile: ReadonlyMap<string, string>,
+    build: (links?: WalkthroughPlan['links']) => WalkthroughPlan
   ): Promise<void> {
     const stale = () => gen !== this.generation || !this.active;
-    const lookup = new CodeLookup(this.session);
-    let pending = files.filter((filePath) => !this.serverSymbols.has(fileCacheKey(pr, filePath)));
-    // A server that is still starting answers nothing, so empty answers are asked once more.
-    for (let attempt = 0; attempt < 2 && pending.length > 0; attempt++) {
-      if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, SERVER_STARTUP_RETRY_MS));
-      const unanswered: string[] = [];
-      let answered = false;
-      await forEachLimited(pending, CONCURRENT_LOOKUPS, async (filePath) => {
-        if (stale()) return;
-        const rows = await lookup.functionRows(filePath);
-        if (stale()) return;
-        if (rows === 'empty') unanswered.push(filePath);
-        else if (rows !== 'unavailable') {
-          this.serverSymbols.set(fileCacheKey(pr, filePath), rows);
-          answered = true;
+    const lookup = new CodeLookup(this.session, stale);
+    const republish = (plan: WalkthroughPlan) => {
+      const previous = this.plan;
+      this.publish(pr, plan);
+      this.onPlanUpdated(previous);
+    };
+    try {
+      let pending = [...textByFile.keys()].filter((filePath) => !this.serverSymbols.has(fileCacheKey(pr, filePath)));
+      let links: WalkthroughPlan['links'];
+      // A server that is still starting answers nothing, so empty answers get one more go, after
+      // the rows we do have are already nested.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+          if (pending.length === 0) return;
+          await new Promise((resolve) => setTimeout(resolve, SERVER_STARTUP_RETRY_MS));
         }
-      });
-      if (stale()) return;
-      if (answered) {
-        const previous = this.plan;
-        this.publish(pr, build());
-        this.onPlanUpdated(previous);
+        const { answered, unanswered } = await this.lookUpSymbols(pr, lookup, pending, stale);
+        if (stale() || (attempt > 0 && !answered)) return;
+        pending = unanswered.filter((filePath) => CODE_FILE.test(filePath));
+        if (answered) republish(build(links));
+        links = await this.lookUpLinks(pr, lookup, build().units, textByFile, stale);
+        if (stale()) return;
+        republish(build(links));
       }
-      pending = unanswered;
+    } catch {
+      // Never leave the header saying it is still looking.
+      if (!stale()) republish(build(linkByName(build().units, textByFile)));
     }
+  }
+
+  private async lookUpSymbols(
+    pr: PrContext,
+    lookup: CodeLookup,
+    files: readonly string[],
+    stale: () => boolean
+  ): Promise<{ answered: boolean; unanswered: string[] }> {
+    const unanswered: string[] = [];
+    let answered = false;
+    await forEachLimited(files, CONCURRENT_LOOKUPS, async (filePath) => {
+      if (stale()) return;
+      const rows = await lookup.functionRows(filePath);
+      if (stale()) return;
+      if (rows === 'empty') unanswered.push(filePath);
+      else if (rows !== UNAVAILABLE) {
+        this.serverSymbols.set(fileCacheKey(pr, filePath), rows);
+        answered = true;
+      }
+    });
+    return { answered, unanswered };
+  }
+
+  private async lookUpLinks(
+    pr: PrContext,
+    lookup: CodeLookup,
+    units: readonly WalkthroughUnit[],
+    textByFile: ReadonlyMap<string, string>,
+    stale: () => boolean
+  ): Promise<NonNullable<WalkthroughPlan['links']>> {
+    const finder = new CallLinkFinder(this.session, lookup, units, textByFile);
+    const linksByCaller = new Map<string, NonNullable<WalkthroughPlan['links']>>();
+    await forEachLimited(finder.callers, CONCURRENT_LOOKUPS, async (caller) => {
+      if (stale()) return;
+      const key = fileCacheKey(pr, caller.id);
+      let links = this.serverLinks.get(key);
+      if (!links) {
+        const found = await finder.linksFrom(caller);
+        links = found.links;
+        // Only full answers are kept, so a later load asks the server again.
+        if (found.complete && links.length > 0 && !stale()) this.serverLinks.set(key, links);
+      }
+      linksByCaller.set(caller.id, links);
+    });
+    // In file order, not in the order the answers came back.
+    return finder.callers.flatMap((caller) => linksByCaller.get(caller.id) ?? []);
   }
 
   private publish(pr: PrContext, plan: WalkthroughPlan): void {

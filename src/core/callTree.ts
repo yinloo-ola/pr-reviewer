@@ -7,12 +7,15 @@ export interface CallLink {
   to: string;
   /** Found by matching a unique name, not reported by a language server. */
   byName?: boolean;
+  /** The unchanged function the call passes through, as `route()`. */
+  via?: string;
+  viaInterface?: boolean;
 }
 
 export interface CallRow {
   unit: WalkthroughUnit;
   children: CallRow[];
-  /** 'recursive', 'shared by 2', 'by name'. */
+  /** 'recursive', 'shared by 2', 'via route()', 'via interface', 'by name'. */
   notes: string[];
   /** False for the places a shared or recursive function is only mentioned. */
   home: boolean;
@@ -33,7 +36,7 @@ const inFileOrder = (units: readonly WalkthroughUnit[]) =>
   [...units].sort((a, b) => a.filePath.localeCompare(b.filePath) || startOf(a) - startOf(b));
 
 /** Only functions outside test files call and get called; every other row stands alone. */
-const isCallable = (unit: WalkthroughUnit) =>
+export const isCallable = (unit: WalkthroughUnit) =>
   (unit.kind === 'function' || unit.kind === 'method') && !isTestFilePath(unit.filePath);
 
 /**
@@ -50,7 +53,12 @@ export function buildCallTrees(units: readonly WalkthroughUnit[], links: readonl
   for (const link of links) {
     if (link.from === link.to || !position.has(link.from) || !position.has(link.to)) continue;
     const out = callees.get(link.from) ?? [];
-    if (out.some((known) => known.to === link.to)) continue;
+    const known = out.findIndex((other) => other.to === link.to);
+    if (known >= 0) {
+      // A direct call says more than the same call through another function.
+      if (out[known]!.via && !link.via) out[known] = link;
+      continue;
+    }
     callees.set(link.from, [...out, link]);
     callers.set(link.to, [...(callers.get(link.to) ?? []), link.from]);
   }
@@ -77,6 +85,8 @@ export function buildCallTrees(units: readonly WalkthroughUnit[], links: readonl
     const notes = [
       ...(recursive ? ['recursive'] : []),
       ...(!recursive && callerCount > 1 ? [`shared by ${callerCount}`] : []),
+      ...(link?.via ? [`via ${link.via}`] : []),
+      ...(link?.viaInterface ? ['via interface'] : []),
       ...(link?.byName ? ['by name'] : []),
     ];
     let children: CallRow[] = [];
@@ -107,12 +117,22 @@ export function buildCallTrees(units: readonly WalkthroughUnit[], links: readonl
   })).filter((group) => group.count > 0);
 }
 
-const nameOf = (unit: WalkthroughUnit) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop()!;
+export const nameOf = (unit: { shortLabel: string }) => unit.shortLabel.replace(/\(\)$/, '').split(/[.)]/).pop()!;
 
 // Calls mentioned in comments and strings are not calls.
 function codeOnly(filePath: string, body: string): string {
   const comments = /\.py$/i.test(filePath) ? /#.*$/gm : /\/\*[\s\S]*?\*\/|\/\/.*$/gm;
   return body.replace(/(['"`])(?:\\.|(?!\1)[^\\\n])*\1/g, '""').replace(comments, '');
+}
+
+/** Function names mapped to their row, or to nothing when several rows share the name. */
+export function uniqueNames(functions: readonly WalkthroughUnit[]): Map<string, string | undefined> {
+  const idByName = new Map<string, string | undefined>();
+  for (const unit of functions) {
+    const name = nameOf(unit);
+    idByName.set(name, idByName.has(name) ? undefined : unit.id);
+  }
+  return idByName;
 }
 
 /** Links a call to a changed function when only one changed function has the called name. */
@@ -121,11 +141,7 @@ export function linkByName(
   textByFile: ReadonlyMap<string, string>
 ): CallLink[] {
   const functions = units.filter(isCallable);
-  const idByName = new Map<string, string | undefined>();
-  for (const unit of functions) {
-    const name = nameOf(unit);
-    idByName.set(name, idByName.has(name) ? undefined : unit.id);
-  }
+  const idByName = uniqueNames(functions);
 
   const links: CallLink[] = [];
   const linesByFile = new Map<string, string[]>();

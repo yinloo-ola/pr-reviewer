@@ -88,6 +88,16 @@ describe('walkthrough view', () => {
     expect(view.tint()).toEqual([]);
   });
 
+  // Rows are nested once the call lookups are over.
+  async function callersFound(state: any) {
+    const tree = state.treeProviders.get('prReview.reviewTree');
+    const treeView = state.createdTreeViews.get('prReview.reviewTree');
+    for (let i = 0; i < 100 && String(treeView.description).includes('finding callers'); i++) {
+      await tick(10);
+      await tree.getChildren();
+    }
+  }
+
   async function loadPr(base: Record<string, string>, head: Record<string, string>, prepare?: (mock: any, repoRoot: string) => void) {
     const { repoRoot, subWorkspace } = createTrackedTempRepo();
     const { headSha, prFiles } = commitPr(repoRoot, base, head);
@@ -212,6 +222,8 @@ describe('walkthrough view', () => {
 
   test('nests rows, opens one level, and leaves a ticked row in its place', async () => {
     const view = await loadPr({ [CHAIN]: chain(0, 'noop') }, { [CHAIN]: chain(1, 'helper') });
+    await view.tree.getChildren();
+    await callersFound(view.state);
     const walk = async () => {
       const [group] = await view.tree.getChildren();
       const [main] = await view.tree.getChildren(group);
@@ -241,6 +253,8 @@ describe('walkthrough view', () => {
       { [entry]: 'export function start() {\n  noop();\n}\n', [sensitive]: 'export function lock() {\n  return 0;\n}\n' },
       { [entry]: 'export function start() {\n  lock();\n}\n', [sensitive]: 'export function lock() {\n  return 1;\n}\n' }
     );
+    await view.tree.getChildren();
+    await callersFound(view.state);
     const groups = await view.tree.getChildren();
     expect(groups.map((group: any) => [group.label, group.description])).toEqual([
       ['Must Review (1)', undefined],
