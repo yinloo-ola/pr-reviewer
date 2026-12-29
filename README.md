@@ -7,6 +7,7 @@ Review GitHub pull requests in VS Code and its forks (Cursor, Windsurf, VSCodium
 - **Line-level review progress.** Select lines and mark them reviewed. Reviewed lines turn green. Changed lines you have not reviewed get an amber bar on the left and an amber mark on the scrollbar.
 - **Sidebar progress tree.** PR files are grouped by status and folder, with a `reviewed/total` count on each folder and a badge with the number of files left. Toggle a file, a folder or a multi-selection as reviewed.
 - **Side-by-side diffs.** Clicking a file opens VS Code's built-in diff against the PR base.
+- **Walkthrough view.** Review a PR function by function, grouped into Must Review, Review and Safe to Skip. A changed function sits under the changed functions that call it, clicking a row tints what it covers, and **Mark reviewed & next** goes down the call tree. An AI guide, if you run one, adds notes and priority.
 - **Inline comments.** A comment is posted to the PR as soon as you write it. Without a PR (offline), or if GitHub refuses it, it is kept as a pending comment and sent with **Submit Review** (comment, approve or request changes). Other people's comments on removed or old lines show on the left side of the diff.
 - **GitHub "Viewed" sync.** A fully reviewed file is ticked as Viewed on GitHub, and unticked when it stops being fully reviewed.
 - **Survives new pushes.** When the PR head moves, marks and pending comments on unchanged code follow it; only lines that changed need review again. A pending comment whose line changed is flagged, and Submit Review asks you to check it first.
@@ -32,6 +33,9 @@ The extension is disabled in Restricted Mode, because it runs `git` and `gh` in 
 | PR Review: Manage Pending Comments | |
 | PR Review: Toggle Reviewed (file or folder) | |
 | PR Review: Open Unreviewed Section | |
+| PR Review: Toggle Walkthrough / Files View | |
+| PR Review: AI Walkthrough Prompt | |
+| PR Review: Mark Safe-to-Skip Reviewed | |
 | PR Review: Open Pull Request on GitHub | |
 | PR Review: Reset PR Review State | |
 
@@ -43,6 +47,8 @@ The keys work in any text editor. On Windows and Linux, `Ctrl+Shift+R` replaces 
 |---|---|---|
 | `prReview.openInDiffView` | `true` | Open PR files in the side-by-side diff when clicked in the sidebar. |
 | `prReview.showUnreviewedLabel` | `false` | Also show `← unreviewed` text at the end of unreviewed ranges. |
+| `prReview.defaultViewMode` | `auto` | Sidebar view on start: `files`, `walkthrough`, or `auto` (Walkthrough when an AI guide is present). |
+| `prReview.aiCommand` | empty | Local command run by **AI Walkthrough Prompt**. When empty, the prompt is copied to the clipboard. |
 
 To change the highlight colours, set `prReview.reviewedBackground`, `prReview.reviewedForeground`, `prReview.unreviewedBackground` or `prReview.unreviewedForeground` under `workbench.colorCustomizations`.
 
@@ -64,3 +70,4 @@ bun run package             # builds fork-pr-reviewer-<version>.vsix
 - A PR from a fork is found automatically only among a repository's first 1,000 open PRs; in larger repositories pick it with **Select Pull Request**.
 - **Select Pull Request** will not reset an existing `pr-<n>` branch that has commits the PR lacks; rename or delete it first.
 - Review progress and pending comments are stored per workspace on this machine.
+- Walkthrough call links come from your installed language servers and are read from the working copy, so check out the PR branch. Without a server, functions are matched by name and marked "by name". While a server is still starting the tree can be incomplete; use Refresh.

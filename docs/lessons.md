@@ -38,6 +38,11 @@
 - **Guard parallel inbound state sync against revision drift, incomplete pagination, and concurrent local edits.** Verify both parallel responses share the same head/revision, treat missing/null pagination fields (`nodes`, `pageInfo`, missing head ref, or missing/stuck cursor) as incomplete before clearing local data, and skip items edited since the fetch started in *both* additive and clearing branches.
 - **Never clear locally partial/in-progress work on a remote "not completed" status.** Preserve unchanged items across rewritten history rather than letting a server-side `DISMISSED` flag immediately undo local preservation on the same refresh.
 
+## Language Servers and Other Providers
+- **Use a handle a provider returns before asking for the next one.** VS Code keeps only the last 10 prepared call hierarchies; an older item gets an empty answer, not an error. A mock that accepts any item hides this.
+- **Retry only what failed, then compute derived results once.** Redoing all of it while the server was busy replaced good links with guesses.
+- **A feature that depends on another program's answers needs one run against the real program at real size.** Mocks and small samples passed while a large PR lost links.
+
 ## Testing the Bundle
 - **`GitHubClient` captures `fetch` at construction.** Configure the mock before `activate`, or the test silently exercises the old mock.
 - **`gh auth token` can succeed without any config dir (macOS keychain).** To test the no-token path, put a failing `gh` first on `PATH`.
@@ -68,6 +73,8 @@ The source has few inline comments; these are the reasons behind code that would
 - The unreviewed highlight is a left-edge bar, not inline text, because inline text collided with GitLens blame annotations.
 - Re-assigning `commentingRangeProvider` is what makes the host ask again where comments may go after local edits.
 - A draft thread VS Code opens from the "+" gutter is disposed after a reply; a thread that already shows saved comments (`showsSavedComments`) is kept, or that line's comments vanish until a reload.
+
+- Dart reports an abstract class as an ordinary class, so implementations are asked for any method without a body, not only for members of an interface.
 
 **GitHub**
 - Compare returns 404 once the old head commit is gone (force-push, rebase), and status `ahead` means a plain push; only those two answers decide whether marks carry over or reset. Any other failure leaves the previous head active and retries on the next refresh.
