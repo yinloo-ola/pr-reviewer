@@ -8,7 +8,7 @@ import {
   withTestBlocks,
   type ExtractedSymbol,
 } from './symbolExtractor';
-import { higherPriorityTier, mergeTierWithGuardrail, tierRank } from './triageRules';
+import { higherPriorityTier, mergeTierWithGuardrail, SENSITIVE_FILE_REASON, tierRank } from './triageRules';
 import type {
   AiDraftComment,
   LineRange,
@@ -330,12 +330,13 @@ function buildRowsForFile(
   return mapped.map((entry): WalkthroughUnit => {
     const repeat = seenLabels.get(entry.shortLabel) ?? 0;
     seenLabels.set(entry.shortLabel, repeat + 1);
+    const isImports = entry.kind === 'imports';
     let triageRanges = resolveUnitTriageRanges(
       entry.changedRanges,
-      file.ruleTriage,
+      // A sensitive file name says nothing about its import lines.
+      isImports ? file.ruleTriage?.filter((rule) => rule.reason !== SENSITIVE_FILE_REASON) : file.ruleTriage,
       entries.filter((guided) => touches(guided, entry.spans))
     );
-    const isImports = entry.kind === 'imports';
     if (isImports) {
       triageRanges = triageRanges.map((range) =>
         range.source === 'rule' && range.tier !== 'must' ? { ...range, tier: 'skip', reason: 'Import-only change' } : range

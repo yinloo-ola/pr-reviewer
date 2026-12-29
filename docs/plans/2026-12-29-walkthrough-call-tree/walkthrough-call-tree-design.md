@@ -75,7 +75,7 @@ Every changed line belongs to exactly one row: import changes form one row per f
 - Given a row covering several separate ranges, When it is clicked, Then each range is tinted and the first one is at the top.
 - Given a Go file whose changed lines are inside an `import ( … )` block, When the walkthrough loads, Then they appear as an imports row, not as "Top-level (L11–12)".
 - Given a file with several separate changed import lines, When the walkthrough loads, Then it has one imports row covering all of them.
-- Given an imports row with no Must review rule on it, When groups are built, Then it is in Safe to Skip.
+- Given an imports row with no Must review rule on it other than the one for a sensitive file name, When groups are built, Then it is in Safe to Skip.
 - Given a changed type, constant or variable declaration outside any function, When the walkthrough loads, Then its row carries the declaration's name.
 - Given non-blank changed lines that belong to no function, import or declaration, When the walkthrough loads, Then they still have a row, so every changed line stays reviewable.
 

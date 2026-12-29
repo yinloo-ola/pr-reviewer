@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { mapChangedRangesToSymbols, symbolRowsOf, type ServerSymbol } from '../src/core/symbolExtractor';
+import { classifyFileRuleTriage } from '../src/core/triageRules';
 import type { LineRange } from '../src/core/types';
 import { buildWalkthroughPlan } from '../src/core/walkthroughGuide';
 
@@ -100,6 +101,32 @@ describe('changed lines outside functions', () => {
       ['run()', 'review'],
       ['Imports', 'skip'],
     ]);
+  });
+});
+
+describe('imports in a file whose name makes it Must review', () => {
+  const text = "import a from 'a';\nexport function run() {\n  return a;\n}\n";
+  const tiers = (guided: object[] = []) => {
+    const changedLines = new Set([1, 3]);
+    const ruleTriage = classifyFileRuleTriage('token.ts', 'diff', [], changedLines);
+    const file = { filePath: 'token.ts', status: 'modified', classification: 'diff', changedLines, commentableLines: changedLines, ruleTriage };
+    const plan = buildWalkthroughPlan(
+      { owner: 'o', repo: 'r', pullNumber: 1, headSha: 'h', files: new Map([['token.ts', file]]) } as any,
+      { textByFile: new Map([['token.ts', text]]), guide: { version: 1, headSha: 'h', units: guided } as any }
+    );
+    return plan.units.map((unit) => [unit.shortLabel, unit.tier]);
+  };
+
+  test('are Safe to Skip, while the code stays Must review', () => {
+    expect(tiers()).toEqual([
+      ['run()', 'must'],
+      ['Imports', 'skip'],
+    ]);
+  });
+
+  test('stay Must review when the guide says so', () => {
+    const note = { filePath: 'token.ts', symbol: 'imports', startLine: 1, endLine: 1, tier: 'must', reason: 'new dependency' };
+    expect(tiers([note])).toContainEqual(['Imports', 'must']);
   });
 });
 

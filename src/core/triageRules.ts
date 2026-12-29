@@ -65,6 +65,8 @@ export function isTestFilePath(filePath: string): boolean {
   );
 }
 
+export const SENSITIVE_FILE_REASON = 'Deterministic guardrail: sensitive auth, workflow, or dependency file';
+
 function fileLevelRule(
   filePath: string,
   classification: PrFileClassification
@@ -76,7 +78,7 @@ function fileLevelRule(
     return { tier: 'skip', reason: 'Deterministic rule: lockfile, snapshot, or generated asset' };
   }
   if (MUST_FILE_PATTERNS.some((pattern) => pattern.test(filePath))) {
-    return { tier: 'must', reason: 'Deterministic guardrail: sensitive auth, workflow, or dependency file' };
+    return { tier: 'must', reason: SENSITIVE_FILE_REASON };
   }
   return undefined;
 }
