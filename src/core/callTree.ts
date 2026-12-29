@@ -161,3 +161,42 @@ export function linkByName(
   }
   return links;
 }
+
+/** For every caller, the changed functions it reaches through calls, wherever they are listed. */
+export function reachableByCaller(links: readonly CallLink[]): Map<string, Set<string>> {
+  const callees = new Map<string, string[]>();
+  for (const { from, to } of links) callees.set(from, [...(callees.get(from) ?? []), to]);
+  const reachable = new Map<string, Set<string>>();
+  for (const caller of callees.keys()) {
+    const seen = new Set<string>();
+    const pending = [caller];
+    for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
+      for (const to of callees.get(next) ?? []) {
+        if (seen.has(to)) continue;
+        seen.add(to);
+        pending.push(to);
+      }
+    }
+    seen.delete(caller);
+    reachable.set(caller, seen);
+  }
+  return reachable;
+}
+
+/**
+ * Every row once, in the order "next" visits them: down each tree where the callees are listed, then
+ * the rows outside trees, group by group. `below` holds what is listed under each row.
+ */
+export function reviewOrder(units: readonly WalkthroughUnit[], links: readonly CallLink[]) {
+  const order: WalkthroughUnit[] = [];
+  const below = new Map<string, WalkthroughUnit[]>();
+  const visit = (row: CallRow): WalkthroughUnit[] => {
+    if (!row.home) return [];
+    order.push(row.unit);
+    const under = row.children.flatMap(visit);
+    below.set(row.unit.id, under);
+    return [row.unit, ...under];
+  };
+  for (const group of buildCallTrees(units, links)) group.rows.forEach(visit);
+  return { order, below };
+}

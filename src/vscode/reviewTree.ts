@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import * as vscode from 'vscode';
-import { buildCallTrees, type CallGroup, type CallRow } from '../core/callTree';
+import { buildCallTrees, reachableByCaller, type CallGroup, type CallRow } from '../core/callTree';
 import { isInlineThread } from '../core/githubClient';
 import type { MappedLineRange } from '../core/lineMap';
 import type {
@@ -96,10 +96,20 @@ function formatUnitTooltip(unit: WalkthroughUnit, progress: UnitProgressInfo): v
   return new vscode.MarkdownString(lines.join('\n'));
 }
 
-// Entry points open one level; what is below them opens on demand.
-function rowState(parent: TriageGroupNode | WalkthroughUnitNode, row: CallRow): vscode.TreeItemCollapsibleState {
+/** The functions a row reaches: how many of them are reviewed. */
+interface BelowProgress {
+  done: number;
+  total: number;
+}
+
+// Entry points open one level; what is below them opens on demand, and finished trees close.
+function rowState(
+  parent: TriageGroupNode | WalkthroughUnitNode,
+  row: CallRow,
+  finished: boolean
+): vscode.TreeItemCollapsibleState {
   if (row.children.length === 0) return vscode.TreeItemCollapsibleState.None;
-  return parent instanceof TriageGroupNode
+  return parent instanceof TriageGroupNode && !finished
     ? vscode.TreeItemCollapsibleState.Expanded
     : vscode.TreeItemCollapsibleState.Collapsed;
 }
@@ -111,16 +121,19 @@ export class WalkthroughUnitNode extends vscode.TreeItem {
     public readonly parent: TriageGroupNode | WalkthroughUnitNode,
     public readonly row: CallRow,
     progress: UnitProgressInfo,
+    below: BelowProgress,
     draftCount: number,
     threadCount: number
   ) {
     const { unit } = row;
-    super(unit.shortLabel, rowState(parent, row));
+    const finished = progress.isReviewed && below.done === below.total;
+    super(unit.shortLabel, rowState(parent, row, finished));
     this.unit = unit;
     // One function can be in several places, so the id is the path to it. The host remembers open
-    // rows by id, so a row that gains callees needs a new one.
+    // rows by id, so a row that gains callees, or is finished and should close, needs a new one.
     const above = parent instanceof TriageGroupNode ? 'unit:' : `${parent.id}>`;
-    this.id = `${above}${unit.id}${row.children.length > 0 ? '+' : ''}`;
+    const state = row.children.length === 0 ? '' : finished ? '~' : '+';
+    this.id = `${above}${unit.id}${state}`;
     this.contextValue = unitContextValue(progress);
     this.iconPath = unitIcon(unit, progress);
     const fileBase = path.posix.basename(unit.filePath);
@@ -128,12 +141,15 @@ export class WalkthroughUnitNode extends vscode.TreeItem {
     const draftPart = draftCount > 0 ? ` · ✦ ${draftCount}` : '';
     const commentPart = commentBadgeText(threadCount);
     const notePart = row.notes.map((note) => ` · ${note}`).join('');
-    this.description = `${fileBase}${linePart}${notePart}${draftPart}${commentPart}`;
+    const belowPart =
+      below.total > 0 && (progress.isReviewed || below.done > 0) ? ` · ${below.done}/${below.total} below` : '';
+    this.description = `${fileBase}${linePart}${belowPart}${notePart}${draftPart}${commentPart}`;
     this.tooltip = formatUnitTooltip(unit, progress);
     this.command = {
       command: 'prReview.openWalkthroughUnit',
       title: 'Open Review Unit',
-      arguments: [unit.id],
+      // `true`: the clicked row stays selected, even if the function is also listed elsewhere.
+      arguments: [unit.id, true],
     };
   }
 }
@@ -613,6 +629,7 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
   // Selecting a row (`reveal`) needs the very objects the host was given, so walkthrough nodes are
   // kept until the next full redraw.
   private rootLoad: Promise<TreeNode[]> | undefined;
+  private reachable = new Map<string, WalkthroughUnit[]>();
   private readonly unitNodes = new Map<TriageGroupNode | WalkthroughUnitNode, WalkthroughUnitNode[]>();
   private activeWalkthroughDrafts: readonly AiDraftComment[] = [];
   private wholePrFolderProgress = new Map<string, FolderProgress>();
@@ -758,7 +775,9 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
       const progress = this.walkthrough!.unitProgress(unit);
       const draftCount = countDraftsInUnit(unit, this.activeWalkthroughDrafts);
       const threadCount = countThreadsInUnit(unit, this.threadsByFile.get(unit.filePath) ?? []);
-      return new WalkthroughUnitNode(parent, row, progress, draftCount, threadCount);
+      const under = this.reachable.get(unit.id) ?? [];
+      const done = under.filter((other) => this.walkthrough!.unitProgress(other).isReviewed).length;
+      return new WalkthroughUnitNode(parent, row, progress, { done, total: under.length }, draftCount, threadCount);
     });
     this.unitNodes.set(parent, nodes);
     return nodes;
@@ -808,6 +827,10 @@ export class ReviewTreeProvider implements vscode.TreeDataProvider<TreeNode> {
     this.lastDisplaySigByFile.clear();
     this.activeWalkthroughDrafts = plan.draftComments;
 
+    const unitById = new Map(plan.units.map((unit) => [unit.id, unit]));
+    this.reachable = new Map(
+      [...reachableByCaller(plan.links ?? [])].map(([id, ids]) => [id, [...ids].flatMap((to) => unitById.get(to) ?? [])])
+    );
     this.cachedTriageGroups = buildCallTrees(plan.units, plan.links ?? []).map(
       (group) => new TriageGroupNode(group, plan.units.filter((unit) => unit.tier === group.tier))
     );

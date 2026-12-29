@@ -263,4 +263,104 @@ describe('walkthrough view', () => {
     expect(await view.tree.getChildren(groups[1])).toEqual([]);
     expect(groups[1].units.map((unit: any) => unit.shortLabel)).toEqual(['start()']);
   });
+
+  // alpha → beta → gamma, delta; omega also calls beta.
+  const family = (value: number) =>
+    [
+      'export function alpha() {',
+      `  beta(${value});`,
+      '}',
+      'export function beta(x: number) {',
+      `  gamma(x + ${value});`,
+      `  delta(x + ${value});`,
+      '}',
+      'export function gamma(x: number) {',
+      `  return x + ${value};`,
+      '}',
+      'export function delta(x: number) {',
+      `  return x * ${value};`,
+      '}',
+      'export function omega() {',
+      `  beta(${value});`,
+      '}',
+      '',
+    ].join('\n');
+
+  async function familyView() {
+    const view = await loadPr({ [CHAIN]: family(0) }, { [CHAIN]: family(1) });
+    await view.tree.getChildren();
+    await callersFound(view.state);
+    const treeView = view.state.createdTreeViews.get('prReview.reviewTree');
+    const node = async (...path: string[]) => {
+      let found: any = (await view.tree.getChildren())[0];
+      for (const label of path) {
+        found = (await view.tree.getChildren(found)).find((child: any) => child.label === label);
+      }
+      return found;
+    };
+    const run = async (command: string, ...args: unknown[]) => {
+      await view.vscodeMock.commands.executeCommand(command, ...args);
+      await tick(20);
+    };
+    // Labels from the entry point down to the row last selected.
+    const selected = () => {
+      const chain: string[] = [];
+      for (let row = treeView.revealed.at(-1)?.element; row?.unit; row = view.tree.getParent(row)) {
+        chain.unshift(row.label);
+      }
+      return chain.join(' > ');
+    };
+    return { ...view, treeView, node, run, selected };
+  }
+
+  test('"next" goes down a tree before the next entry point, visiting a shared function once', async () => {
+    const view = await familyView();
+    let current = await view.node('alpha()');
+    const visited: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      await view.run('prReview.markUnitReviewedAndNext', current);
+      visited.push(view.selected());
+      current = view.treeView.revealed.at(-1).element;
+    }
+    expect(visited).toEqual([
+      'alpha() > beta()',
+      'alpha() > beta() > gamma()',
+      'alpha() > beta() > delta()',
+      'omega()',
+    ]);
+  });
+
+  test('counts what is done below, and closes a tree only when everything it reaches is ticked', async () => {
+    const view = await familyView();
+    const { Expanded, Collapsed } = view.vscodeMock.TreeItemCollapsibleState;
+    await view.run('prReview.toggleUnitReviewed', await view.node('alpha()'));
+    let alpha = await view.node('alpha()');
+    expect([alpha.description.includes('0/3 below'), alpha.collapsibleState]).toEqual([true, Expanded]);
+    expect((await view.node('alpha()', 'beta()')).iconPath.id).not.toBe('check');
+
+    for (const label of ['beta()', 'gamma()', 'delta()']) {
+      const path = label === 'beta()' ? ['alpha()', label] : ['alpha()', 'beta()', label];
+      await view.run('prReview.toggleUnitReviewed', await view.node(...path));
+    }
+    alpha = await view.node('alpha()');
+    expect([alpha.description.includes('3/3 below'), alpha.collapsibleState]).toEqual([true, Collapsed]);
+    // The other place beta() appears is ticked too; its caller is not, so that row stays unticked.
+    expect((await view.node('omega()', 'beta()')).iconPath.id).toBe('check');
+    expect((await view.node('omega()')).iconPath.id).not.toBe('check');
+    expect(view.state.createdTreeViews.get('prReview.reviewTree').description).toContain('4/5 units');
+  });
+
+  test('selects the row of a function opened from outside the tree, unless the sidebar is closed', async () => {
+    const view = await familyView();
+    const beta = (await view.node('omega()', 'beta()')).unit.id;
+
+    await view.run('prReview.openWalkthroughUnit', beta, true);
+    expect(view.treeView.revealed).toEqual([]);
+    await view.run('prReview.openWalkthroughUnit', beta);
+    expect(view.selected()).toBe('alpha() > beta()');
+
+    view.treeView.setVisible(false);
+    await view.run('prReview.openWalkthroughUnit', beta);
+    expect(view.treeView.revealed).toHaveLength(1);
+  });
 });

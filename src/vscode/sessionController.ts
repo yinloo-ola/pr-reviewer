@@ -2,7 +2,6 @@ import { readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { intersectSortedRanges, rangesOfLines } from '../core/rangeMath';
-import { tierRank } from '../core/triageRules';
 import type { FileReviewSummary, LineRange, TriageRange, WalkthroughPlan, WalkthroughUnit } from '../core/types';
 import { PR_BASE_SCHEME } from './baseContentProvider';
 import { PR_COMMENTS_SCHEME } from './prCommentsProvider';
@@ -20,6 +19,7 @@ import {
   type PrCommentOpenTarget,
   type SidebarViewMode,
 } from './reviewTree';
+import { reviewOrder } from '../core/callTree';
 import { counterpartOf, spansOf } from '../core/walkthroughGuide';
 import { WalkthroughController } from './walkthroughController';
 import { computeUnitProgress, WalkthroughEditorUi } from './walkthroughEditorUi';
@@ -205,7 +205,9 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       register('prReview.toggleDiffView', () => this.opener.toggleDiffView()),
       registerInActiveRepo('prReview.toggleViewMode', () => this.toggleViewMode()),
       registerInActiveRepo('prReview.triggerAiWalkthrough', () => this.walkthrough.triggerAiWalkthrough()),
-      registerInActiveRepo('prReview.openWalkthroughUnit', (unitId: string) => this.openWalkthroughUnit(unitId)),
+      registerInActiveRepo('prReview.openWalkthroughUnit', (unitId: string, fromRow?: boolean) =>
+        this.openWalkthroughUnit(unitId, fromRow)
+      ),
       registerInActiveRepo('prReview.toggleUnitReviewed', (arg?: WalkthroughUnitNode | string) =>
         this.toggleUnitReviewed(arg)
       ),
@@ -531,11 +533,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (this.decorations.focusedFile === after.filePath) {
       this.decorations.setFocus({ filePath: after.filePath, ranges: spansOf(after) });
     }
-    // `reveal` would reopen a collapsed sidebar.
-    if (!this.treeVisible || typeof this.treeView.reveal !== 'function') return;
-    void this.treeProvider.unitNode(after.id).then((node) => {
-      if (node && this.treeVisible) return this.treeView.reveal(node, { select: true, focus: false });
-    });
+    this.selectRow(after.id);
   }
 
   private async toggleViewMode(): Promise<void> {
@@ -562,10 +560,13 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       if (active) return active;
     }
     const plan = this.walkthrough.getPlan();
-    return plan?.units.find((u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed);
+    if (!plan) return undefined;
+    return reviewOrder(plan.units, plan.links ?? []).order.find(
+      (u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed
+    );
   }
 
-  private async openWalkthroughUnit(unitId: string): Promise<void> {
+  private async openWalkthroughUnit(unitId: string, fromRow = false): Promise<void> {
     const plan = await this.walkthrough.ensurePlan();
     const unit = plan?.units.find((u) => u.id === unitId);
     if (!unit) return;
@@ -576,6 +577,17 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     this.decorations.setFocus({ filePath: unit.filePath, ranges: spans });
     await this.revealAtTop(unit.filePath, startLine);
     this.editorUi.refresh();
+    if (!fromRow) this.selectRow(unit.id);
+  }
+
+  /** Selects the unit's row, opening its callers above it. */
+  private selectRow(unitId: string): void {
+    // `reveal` would reopen a collapsed sidebar.
+    if (!this.treeVisible || typeof this.treeView.reveal !== 'function') return;
+    void this.treeProvider.unitNode(unitId).then((node) => {
+      if (!node || !this.treeVisible) return;
+      return this.treeView.reveal(node, { select: true, focus: false });
+    });
   }
 
   private async revealAtTop(filePath: string, prLine: number): Promise<void> {
@@ -584,6 +596,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       // Unsaved lines above move the row; wait for the mapping before scrolling to it.
       await this.session.drift.sync(editor.document).catch(() => undefined);
       const line = this.session.drift.nearestEditorLineIndex(filePath, prLine);
+      // The cursor decides which row is current, so it goes with the view.
+      editor.selection = new vscode.Selection(line, 0, line, 0);
       editor.revealRange(zeroWidthRangeAt(line), vscode.TextEditorRevealType.AtTop);
     }
   }
@@ -607,10 +621,13 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     await this.marking.setUnitReviewed(unit, !wasReviewed);
     if (wasReviewed) return;
 
-    const remaining = plan.units
-      .filter((candidate) => candidate.id !== unit.id && !computeUnitProgress(this.session, candidate).isReviewed)
-      .sort((a, b) => tierRank(a.tier) - tierRank(b.tier));
-    const next = remaining[0];
+    // Down the tree first, then on from the top; Safe to Skip waits for the end.
+    const { order, below } = reviewOrder(plan.units, plan.links ?? []);
+    const isPending = (candidate: WalkthroughUnit) =>
+      candidate.id !== unit.id && !computeUnitProgress(this.session, candidate).isReviewed;
+    const isWork = (candidate: WalkthroughUnit) => isPending(candidate) && candidate.tier !== 'skip';
+    const remaining = order.filter(isPending);
+    const next = (below.get(unit.id) ?? []).find(isWork) ?? remaining.find(isWork) ?? remaining[0];
     if (!next) {
       this.editorUi.setActiveUnitId(undefined);
       vscode.window.showInformationMessage('All PR units reviewed — ready to submit!');

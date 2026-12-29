@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { reviewOrder } from '../core/callTree';
 import { intersectSortedRanges } from '../core/rangeMath';
 import { coversLine, spansOf } from '../core/walkthroughGuide';
 import type { TriageTier, WalkthroughUnit } from '../core/types';
@@ -215,6 +216,9 @@ export class WalkthroughEditorUi implements vscode.Disposable {
       const tracked = units.find((u) => u.id === this.activeUnitId);
       if (tracked && !computeUnitProgress(this.session, tracked).isReviewed) return tracked;
     }
-    return units.find((u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed);
+    const links = this.walkthrough.getPlan()?.links ?? [];
+    return reviewOrder(units, links).order.find(
+      (u) => u.tier !== 'skip' && !computeUnitProgress(this.session, u).isReviewed
+    );
   }
 }
