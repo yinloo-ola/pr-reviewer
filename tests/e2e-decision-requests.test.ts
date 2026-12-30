@@ -83,7 +83,7 @@ describe('decision-model row requests', () => {
       expect(state).not.toContain('99');
       expect(state).not.toContain('calls no other changed function');
     }
-    expect((await shown()).map((row) => row.split(' risk ')[0])).toEqual(before);
+    expect((await shown()).map((row) => row.replace(/ · risk [\d.]+\/4/, ''))).toEqual(before);
   });
 
   test('reads a head commit that is not fetched from GitHub', async () => {
