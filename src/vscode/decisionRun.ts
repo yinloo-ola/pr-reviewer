@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import { replaceLabels, type SavedLabel } from '../core/decisionLabels';
-import { hostOfBaseUrl, retryDelayMs, type Decision, type RowInput } from '../core/decisionProviders';
+import { hostOfBaseUrl, isRefusal, retryDelayMs, type Decision, type RowInput } from '../core/decisionProviders';
 import { MAX_ROW_CHARS, rowInputOf } from '../core/decisionRows';
 import { errorMessage } from '../core/errors';
 import { prReviewKey } from '../core/reviewStore';
@@ -15,7 +15,7 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const CONCURRENT_REQUESTS = 4;
 /** More rows than this are confirmed before anything is sent. */
 const CONFIRM_ABOVE_ROWS = 200;
-/** This many first requests failing with one status stop the run. */
+/** This many first requests failing the same way stop the run. */
 const SAME_FAILURES_TO_STOP = 4;
 
 interface RowToSend {
@@ -23,10 +23,13 @@ interface RowToSend {
   input: RowInput;
 }
 
-/** What a request for one row came to; neither field set means it failed without an HTTP status. */
+/** An HTTP status, or what went wrong where there was none to go by. */
+type Failure = number | 'no answer' | 'unreadable';
+
+/** What a request for one row came to; a refusal by the model sets no field. */
 interface Answer {
   decision?: Decision;
-  status?: number;
+  failure?: Failure;
   keyRejected?: boolean;
   /** Set when the failure is worth one more try. */
   retryInMs?: number;
@@ -37,8 +40,8 @@ interface RunOutcome {
   added: SavedLabel[];
   failed: number;
   keyRejected: boolean;
-  /** The status the first requests all failed with. */
-  stoppedBy?: number;
+  /** How the first requests all failed. */
+  stoppedBy?: Failure;
 }
 
 /** The clicks of the labelling button, one run at a time. */
@@ -128,9 +131,7 @@ export class DecisionRun {
           if (choice === 'Enter new key' && host) await this.setup.askKey(config.provider, host);
         });
     } else if (outcome.stoppedBy !== undefined) {
-      vscode.window.showWarningMessage(
-        `PR Review: labelling stopped. The first ${SAME_FAILURES_TO_STOP} requests to ${label} failed with status ${outcome.stoppedBy}.`
-      );
+      vscode.window.showWarningMessage(`PR Review: labelling stopped. ${describeStop(label, outcome.stoppedBy)}`);
     } else if (outcome.failed + unsendable > 0) {
       warnUnlabelled(outcome.failed + unsendable);
     }
@@ -186,7 +187,7 @@ export class DecisionRun {
     prChanged: () => boolean
   ): Promise<RunOutcome> {
     const outcome: RunOutcome = { sent: [], added: [], failed: 0, keyRejected: false };
-    const firstStatuses: Array<number | undefined> = [];
+    const firstFailures: Array<Failure | undefined> = [];
     const stopped = () => this.cancelled || outcome.keyRejected || outcome.stoppedBy !== undefined || prChanged();
     await withCancellableProgress(
       `PR Review: labelling ${rows.length} row(s) with ${config.provider.label}…`,
@@ -195,16 +196,16 @@ export class DecisionRun {
         forEachLimited(rows, CONCURRENT_REQUESTS, async ({ unit, input }) => {
           if (stopped()) return;
           outcome.sent.push(unit);
-          const { decision, status, keyRejected } = await ask(config, input, stopped);
+          const { decision, failure, keyRejected } = await ask(config, input, stopped);
           report(`${outcome.sent.length}/${rows.length}`);
           if (keyRejected) {
             outcome.keyRejected = true;
             return;
           }
-          if (firstStatuses.length < SAME_FAILURES_TO_STOP) {
-            firstStatuses.push(status);
-            const allAlike = firstStatuses.every((other) => other === status);
-            if (firstStatuses.length === SAME_FAILURES_TO_STOP && allAlike) outcome.stoppedBy = status;
+          if (firstFailures.length < SAME_FAILURES_TO_STOP) {
+            firstFailures.push(failure);
+            const allAlike = firstFailures.every((other) => other === failure);
+            if (firstFailures.length === SAME_FAILURES_TO_STOP && allAlike) outcome.stoppedBy = failure;
           }
           if (!decision) {
             outcome.failed++;
@@ -237,6 +238,13 @@ async function withCancellableProgress(
   );
 }
 
+function describeStop(provider: string, failure: Failure): string {
+  const first = `The first ${SAME_FAILURES_TO_STOP}`;
+  if (failure === 'no answer') return `${first} requests to ${provider} got no answer.`;
+  if (failure === 'unreadable') return `${first} answers from ${provider} could not be read.`;
+  return `${first} requests to ${provider} failed with status ${failure}.`;
+}
+
 function warnUnlabelled(count: number): void {
   vscode.window.showWarningMessage(`PR Review: ${count} row(s) were not labelled.`);
 }
@@ -260,14 +268,24 @@ async function askOnce(config: DecisionConfig, input: RowInput): Promise<Answer>
       redirect: 'manual',
       signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
     });
-    if (response.ok) return { decision: config.provider.read(await response.json()) };
+    if (response.ok) {
+      const answer = await response.json();
+      const decision = config.provider.read(answer);
+      if (decision) return { decision };
+      return isRefusal(answer) ? {} : { failure: 'unreadable' };
+    }
     const text = await response.text();
     const { status } = response;
-    if (config.provider.keyRejected(status, text)) return { status, keyRejected: true };
+    if (config.provider.keyRejected(status, text)) return { keyRejected: true };
     const worthRetrying = status === 429 || status >= 500;
-    return { status, ...(worthRetrying ? { retryInMs: retryDelayMs(response.headers.get('retry-after'), text) } : {}) };
+    return {
+      failure: status,
+      ...(worthRetrying ? { retryInMs: retryDelayMs(response.headers.get('retry-after'), text) } : {}),
+    };
   } catch (error) {
     const name = (error as Error | undefined)?.name;
-    return name === 'TimeoutError' || name === 'AbortError' ? { retryInMs: 0 } : {};
+    if (name === 'TimeoutError' || name === 'AbortError') return { failure: 'no answer', retryInMs: 0 };
+    // `response.json()` throws a SyntaxError on a body that is not JSON.
+    return { failure: name === 'SyntaxError' ? 'unreadable' : 'no answer' };
   }
 }

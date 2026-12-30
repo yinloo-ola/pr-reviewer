@@ -164,6 +164,10 @@ export const DECISION_PROVIDERS: readonly DecisionProvider[] = [
 
 export const providerById = (id: string) => DECISION_PROVIDERS.find((provider) => provider.id === id);
 
+/** The model declined this row, which says nothing about the next one. All three formats mark it so. */
+export const isRefusal = (answer: any) =>
+  Object.values(answer?.answers ?? {}).some((item: any) => item?.type === 'refusal');
+
 const MAX_RETRY_DELAY_MS = 30_000;
 
 /** The server's own delay, from `Retry-After` or Google's `retryDelay` in the body, up to 30 seconds. */

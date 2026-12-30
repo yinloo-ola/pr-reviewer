@@ -103,12 +103,34 @@ describe('decision-model failures', () => {
     expect(view.messages()).toEqual(['PR Review: 6 row(s) were not labelled.']);
   });
 
-  test('stops when the first 4 requests all fail the same way', async () => {
-    const view = await start(() => status(503), shop(numbered(12)));
+  test.each<[string, Reply, string]>([
+    ['the same status', () => status(503), 'failed with status 503'],
+    [
+      'no answer at all',
+      () => {
+        throw new TypeError('fetch failed');
+      },
+      'got no answer',
+    ],
+    ['an unreadable answer', () => new Response('<html>sign in</html>'), 'could not be read'],
+    ['an answer in another format', () => new Response('{"choices":[]}'), 'could not be read'],
+  ])('stops when the first 4 requests all get %s', async (_name, reply, said) => {
+    const view = await start(reply, shop(numbered(12)));
     await view.label();
     expect(view.attempts.size).toBeLessThan(12);
     expect(view.messages()).toHaveLength(1);
-    expect(view.messages()[0]).toContain('503');
+    expect(view.messages()[0]).toContain(said);
+  });
+
+  test('goes on when the model refuses the first rows', async () => {
+    const view = await start(
+      (symbol) =>
+        Number(symbol.slice(1, -2)) < 6 ? new Response('{"answers":{"tier":{"type":"refusal"}}}') : ok(),
+      shop(numbered(12))
+    );
+    await view.label();
+    expect(view.attempts.size).toBe(12);
+    expect(view.messages()).toEqual(['PR Review: 6 row(s) were not labelled.']);
   });
 
   test('stops at a rejected key, keeps what arrived and only offers a new key', async () => {
