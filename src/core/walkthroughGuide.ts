@@ -428,8 +428,17 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
       entries
     );
     const placed = new Set<PrWalkthroughGuideUnitV1>();
+    // An outdated note's lines may have drifted: if it covers changed lines, a row it merely brushes is not its subject.
+    const drifted = new Set(
+      guideStale
+        ? entries.filter((entry) => guided.has(entry) && rows.some((row) => touches(entry, row.changedRanges)))
+        : []
+    );
     for (const row of rows) {
-      const here = changed.length === 0 ? entries : entries.filter((entry) => touches(entry, spansOf(row)));
+      const here =
+        changed.length === 0
+          ? entries
+          : entries.filter((entry) => touches(entry, drifted.has(entry) ? row.changedRanges : spansOf(row)));
       for (const entry of here) placed.add(entry);
       if (here.length > 0) noted++;
       allUnits.push(withNotes(row, here, guideStale && here.some((entry) => guided.has(entry))));

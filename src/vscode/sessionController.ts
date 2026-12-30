@@ -726,6 +726,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (typeof workspaceApi.onDidChangeConfiguration !== 'function') return;
     const listener = workspaceApi.onDidChangeConfiguration((event) => {
       if (event.affectsConfiguration('prReview.showUnreviewedLabel')) applyLabelSetting();
+      // The rules are applied as the PR's files are fetched.
+      if (event.affectsConfiguration('prReview.skipWrappers') && this.session.pr) void this.loader.refresh();
       if (event.affectsConfiguration('prReview.defaultViewMode')) {
         this.userViewMode = undefined;
         if (this.effectiveViewMode() === 'files') this.decorations.setFocus(undefined);

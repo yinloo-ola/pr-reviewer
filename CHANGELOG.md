@@ -3,6 +3,8 @@
 ## Unreleased
 
 - **Label Rows with Decision Model**: asks OpenAI, Gemini or Jev to label the walkthrough rows the fixed rules leave as Review, and shows a 0–4 risk on each. Source code, the PR title and its description are sent to the provider you choose, only when you click. The OpenAI and Gemini formats are untested against the real services.
+- New setting `prReview.skipWrappers`: list wrapper functions that change no behaviour, and a change that only wraps existing code in them is Safe to Skip. User or machine settings only; empty by default.
+- A note from an outdated AI guide no longer lands on a neighbouring function that its old line numbers merely brush.
 - **AI Walkthrough Prompt** no longer lets a base branch name add commands to your `prReview.aiCommand`. The command is not run, and you are told why, when a branch name has shell characters or the repository or guide path has `$` or a backtick. Keep quoting `"{repoRoot}"` and `"{guidePath}"` if they can hold spaces.
 - `prReview.aiCommand` is now read from user or machine settings only, so a repository can no longer choose a command to run. If you set it in a repository's `.vscode/settings.json`, move it to your user settings.
 - New Walkthrough view: changed lines are listed by function in Must Review, Review and Safe to Skip groups, and changed functions are nested under the changed functions that call them. Clicking a row tints everything it covers. Function names come from your editor's language servers, and ticked rows stay in place. Selection, "n/m below" counts and "Mark reviewed & next" follow the call tree, and an optional AI guide adds its notes and priority to these rows. Import lines are Safe to Skip, also in files whose name makes them Must Review.

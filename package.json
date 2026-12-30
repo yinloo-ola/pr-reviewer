@@ -227,6 +227,15 @@
           "default": "auto",
           "description": "Default sidebar view: auto (switches to Walkthrough when an AI guide is present), walkthrough (function & triage groups), or files."
         },
+        "prReview.skipWrappers": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "scope": "machine",
+          "description": "Wrapper functions that change no behaviour, such as errtrace.Wrap. A change that only wraps existing code in them is Safe to Skip."
+        },
         "prReview.aiCommand": {
           "type": "string",
           "default": "",

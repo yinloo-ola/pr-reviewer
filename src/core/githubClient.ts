@@ -392,10 +392,10 @@ function mapPrSummary(pull: GitHubPullDto): PrSummary {
   };
 }
 
-function classifyFiles(fileDtos: GitHubPullFileDto[]): Map<string, PrFileDiff> {
+function classifyFiles(fileDtos: GitHubPullFileDto[], skipWrappers: readonly string[]): Map<string, PrFileDiff> {
   const files = new Map<string, PrFileDiff>();
   for (const fileDto of fileDtos) {
-    const classified = classifyPrFile(fileDto);
+    const classified = classifyPrFile(fileDto, skipWrappers);
     files.set(classified.filePath, classified);
   }
   return files;
@@ -498,7 +498,8 @@ function toGeneralReview(node: GraphQlReviewNode, viewerLogin: string | undefine
 export class GitHubClient {
   constructor(
     private readonly tokens: TokenProvider,
-    private readonly fetchFn: typeof fetch = globalThis.fetch
+    private readonly fetchFn: typeof fetch = globalThis.fetch,
+    private readonly skipWrappers: () => readonly string[] = () => []
   ) {}
 
   private async request(url: string, init: RequestInit = {}, canRetryUnauthorized = true): Promise<Response> {
@@ -638,7 +639,7 @@ export class GitHubClient {
       this.resolveSummary(owner, repo, pullNumberOrSummary),
       this.fetchAllPages<GitHubPullFileDto>(`${repoUrl(owner, repo)}/pulls/${pullNumber}/files?per_page=100`),
     ]);
-    const files = classifyFiles(fileDtos);
+    const files = classifyFiles(fileDtos, this.skipWrappers());
     const isTruncated = fileDtos.length >= GITHUB_PR_MAX_LISTED_FILES;
     return { ...summary, owner, repo, files, ...(isTruncated ? { filesTruncated: true } : {}) };
   }

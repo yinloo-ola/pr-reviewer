@@ -1,5 +1,6 @@
 import type { DiffHunk } from './diff';
 import { rangesOfLines } from './rangeMath';
+import { codeText } from './symbolExtractor';
 import type { LineRange, PrFileClassification, TriageRange, TriageTier } from './types';
 
 export const AI_SKIP_CONFIDENCE_FLOOR = 0.9;
@@ -125,6 +126,58 @@ function isPureAdditiveTypeHunk(filePath: string, added: readonly string[], remo
   );
 }
 
+/** `text` with each call of a listed wrapper reduced to what it wraps: `w(x)` becomes `x`. */
+function unwrapped(filePath: string, text: string, wrappers: readonly string[]): string {
+  // Brackets in strings and comments are blanked, so they are not counted.
+  const code = codeText(filePath, text);
+  const chars = text.split('');
+  for (const wrapper of wrappers) {
+    const name = wrapper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    for (const call of code.matchAll(new RegExp(`(?<![\\w$.])${name}\\(`, 'g'))) {
+      const open = call.index + call[0].length;
+      let end = open;
+      for (let depth = 1; end < code.length; end++) {
+        if (code[end] === '(') depth++;
+        else if (code[end] === ')' && --depth === 0) break;
+      }
+      if (end === code.length) continue;
+      chars.fill('', call.index, open);
+      chars[end] = '';
+    }
+  }
+  return chars.join('');
+}
+
+/**
+ * The lines of each run of changes that only adds wrappers to the lines it replaces. None when the hunk
+ * also takes lines away with nothing in their place: rows show added lines only, so that would be hidden.
+ */
+function wrapperOnlyRanges(filePath: string, hunk: DiffHunk, wrappers: readonly string[]): LineRange[] {
+  const ranges: LineRange[] = [];
+  let removed: string[] = [];
+  let added: string[] = [];
+  let next = hunk.newStart;
+  // The extra line ends the last run.
+  for (const line of [...hunk.body, ' ']) {
+    if (line.startsWith('-')) removed.push(line.slice(1));
+    else if (line.startsWith('+')) {
+      added.push(line.slice(1));
+      next++;
+    } else if (line.startsWith(' ')) {
+      if (added.length === 0 && removed.some((text) => text.trim())) return [];
+      const after = added.join('\n');
+      const bare = added.length > 0 ? unwrapped(filePath, after, wrappers) : after;
+      if (bare !== after && bare === removed.join('\n')) {
+        ranges.push({ startLine: next - added.length, endLine: next - 1 });
+      }
+      removed = [];
+      added = [];
+      next++;
+    }
+  }
+  return ranges;
+}
+
 function classifySingleHunk(filePath: string, hunk: DiffHunk): { tier: TriageTier; reason: string } | undefined {
   const added: string[] = [];
   const removed: string[] = [];
@@ -164,7 +217,8 @@ export function classifyFileRuleTriage(
   filePath: string,
   classification: PrFileClassification,
   hunks: readonly DiffHunk[],
-  changedLines: ReadonlySet<number>
+  changedLines: ReadonlySet<number>,
+  wrappers: readonly string[] = []
 ): TriageRange[] {
   const fileRule = fileLevelRule(filePath, classification);
   if (fileRule) {
@@ -184,6 +238,11 @@ export function classifyFileRuleTriage(
     const verdict = classifySingleHunk(filePath, hunk);
     if (verdict) {
       results.push({ ...range, tier: verdict.tier, reason: verdict.reason, source: 'rule' });
+      continue;
+    }
+    for (const lines of wrapperOnlyRanges(filePath, hunk, wrappers)) {
+      const reason = 'Deterministic rule: only adds a wrapper listed in prReview.skipWrappers';
+      results.push({ ...lines, tier: 'skip', reason, source: 'rule' });
     }
   }
   return results;

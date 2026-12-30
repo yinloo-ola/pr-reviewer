@@ -8,6 +8,13 @@ export function userSetting(key: string): string {
   return typeof value === 'string' ? value.trim() : '';
 }
 
+/** As `userSetting`, for a list of strings. */
+export function userSettingList(key: string): string[] {
+  const value = partialWorkspaceApi().getConfiguration?.('prReview').inspect?.<unknown>(key)?.globalValue;
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => (typeof item === 'string' && item.trim() ? [item.trim()] : []));
+}
+
 export function uriOf(target: vscode.TextDocument | vscode.Uri): vscode.Uri {
   return 'uri' in target ? target.uri : target;
 }

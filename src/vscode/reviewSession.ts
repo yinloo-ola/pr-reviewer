@@ -12,7 +12,7 @@ import { LocalDrift } from './localDrift';
 import { resolveActiveWorkspacePath } from './prSession';
 import { branchKeyOf, RepoTracker } from './repoTracker';
 import { createVscodeTokenResolver, type TokenResolver } from './tokenResolver';
-import { isFileScheme, secretStorageIfSupported, uriOf } from './vscodeCompat';
+import { isFileScheme, secretStorageIfSupported, uriOf, userSettingList } from './vscodeCompat';
 
 export interface ReviewUi {
   refreshAll(): void;
@@ -64,10 +64,14 @@ export class ReviewSession {
     this.prCache = new PrCache(context.workspaceState);
     void this.prCache.removeLegacyVersions();
     this.tokens = createVscodeTokenResolver(vscode, secretStorageIfSupported(context));
-    this.github = new GitHubClient({
-      getToken: () => this.tokens.getToken(),
-      onUnauthorized: () => this.tokens.handleUnauthorized(),
-    });
+    this.github = new GitHubClient(
+      {
+        getToken: () => this.tokens.getToken(),
+        onUnauthorized: () => this.tokens.handleUnauthorized(),
+      },
+      undefined,
+      () => userSettingList('skipWrappers')
+    );
     this.drift = new LocalDrift({
       getPr: () => this.pr,
       fileKeyOf: (document) => this.fileKeyOf(document),

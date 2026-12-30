@@ -53,6 +53,7 @@ The keys work in any text editor. On Windows and Linux, `Ctrl+Shift+R` replaces 
 | `prReview.openInDiffView` | `true` | Open PR files in the side-by-side diff when clicked in the sidebar. |
 | `prReview.showUnreviewedLabel` | `false` | Also show `← unreviewed` text at the end of unreviewed ranges. |
 | `prReview.defaultViewMode` | `auto` | Sidebar view on start: `files`, `walkthrough`, or `auto` (Walkthrough when an AI guide is present). |
+| `prReview.skipWrappers` | `[]` | Wrapper functions that change no behaviour, such as `errtrace.Wrap`. A change that only wraps existing code in them is Safe to Skip, unless the same diff block also deletes lines. A wrapped error no longer compares equal with `==`, so list only wrappers where that does not matter to you. User or machine settings only. |
 | `prReview.aiCommand` | empty | Local command run by **AI Walkthrough Prompt**. When empty, the prompt is copied to the clipboard. User or machine settings only. |
 | `prReview.decision.provider` | empty | `openai`, `gemini` or `jev`. **Configure Decision Model** sets it and the two below. User or machine settings only. |
 | `prReview.decision.<provider>.url` | official URL | Base URL; `https://`, or `http://` for localhost. A new host asks for its own key. |

@@ -100,12 +100,12 @@ function computePatchHash(file: GitHubPullFileDto, previousPath?: string): strin
   return createHash('sha1').update(material).digest('hex').slice(0, PATCH_HASH_LENGTH);
 }
 
-export function classifyPrFile(file: GitHubPullFileDto): PrFileDiff {
+export function classifyPrFile(file: GitHubPullFileDto, skipWrappers: readonly string[] = []): PrFileDiff {
   const hunks = parseHunks(file.patch);
   const { changedLines, commentableLines } = parseLineSetsFromHunks(hunks);
   const filePath = toPosixPath(file.filename);
   const classification = classify(file, changedLines.size);
-  const ruleTriage = classifyFileRuleTriage(filePath, classification, hunks, changedLines);
+  const ruleTriage = classifyFileRuleTriage(filePath, classification, hunks, changedLines, skipWrappers);
   const previousPath = file.previous_filename ? toPosixPath(file.previous_filename) : undefined;
   return {
     filePath,

@@ -86,4 +86,54 @@ describe('Stage-1 deterministic triage rules and guardrails', () => {
     expect(mergeTierWithGuardrail('skip', 'skip', 0.5)).toBe('skip');
     expect(mergeTierWithGuardrail(undefined, 'must', 0.7)).toBe('must');
   });
+
+  const rulesOf = (lines: string[], filename = 'app/reward.go', wrappers = ['errtrace.Wrap']) =>
+    classifyPrFile({ filename, status: 'modified', patch: ['@@ -1,4 +1,4 @@', ...lines].join('\n') }, wrappers)
+      .ruleTriage ?? [];
+  const skipped = (lines: string[], filename?: string, wrappers?: string[]) =>
+    rulesOf(lines, filename, wrappers).flatMap((rule) => (rule.tier === 'skip' ? [[rule.startLine, rule.endLine]] : []));
+  const wrapped = [
+    ' if err != nil {',
+    '-\treturn nil, z.error(ctx, err)',
+    '+\treturn nil, errtrace.Wrap(z.error(ctx, err))',
+    ' }',
+    ' x, err := f()',
+    '-return err',
+    '+return errtrace.Wrap(err)',
+  ];
+  const bothWraps = [
+    [2, 2],
+    [5, 5],
+  ];
+
+  test('skips the lines that only wrap values in a listed wrapper', () => {
+    expect(skipped(wrapped)).toEqual(bothWraps);
+    expect(skipped(wrapped, 'app/reward.go', [])).toEqual([]);
+    expect(skipped(['-return errors.New("a)b")', '+return errtrace.Wrap(errors.New("a)b"))'])).toEqual([[1, 1]]);
+    const python = ['-    return run(job)', '+    return tracer.trace(run(job))'];
+    expect(skipped(python, 'jobs.py', ['tracer.trace'])).toEqual([[1, 1]]);
+  });
+
+  // A diff block often holds the changes of two neighbouring functions.
+  test('leaves only the other changes of the same diff block to review', () => {
+    expect(skipped([...wrapped, ' y()', '-retry(2)', '+retry(3)'])).toEqual(bothWraps);
+  });
+
+  test.each<[string, string[]]>([
+    ['the value changed inside the wrapper', ['-return err', '+return errtrace.Wrap(other)']],
+    ['a call is new', [' x()', '+errtrace.Wrap(cleanup())']],
+    ['the wrapper is taken away', ['-return errtrace.Wrap(err)', '+return err']],
+    ['another name only ends like the wrapper', ['-return err', '+return my.errtrace.Wrap(err)']],
+    ['the indentation changed too', ['-\treturn err', '+return errtrace.Wrap(err)']],
+    // No row would show the deleted line, so nothing near it may be hidden.
+    ['its diff block also deletes a line', [...wrapped, ' y()', '-unlock()', ' z()']],
+    ['a line moved', ['-unlock()', ' save()', '+unlock()', ' x()', '-return err', '+return errtrace.Wrap(err)']],
+  ])('keeps a change to review when %s', (_name, lines) => {
+    expect(skipped(lines)).toEqual([]);
+  });
+
+  test('keeps the guardrails above the wrapper list', () => {
+    expect(rulesOf(wrapped, 'app/auth/login.go')[0]?.tier).toBe('must');
+    expect(rulesOf(['-assert(x)', '+errtrace.Wrap(assert(x))'], 'app/reward_test.go')[0]?.tier).toBe('must');
+  });
 });

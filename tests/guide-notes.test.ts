@@ -141,4 +141,20 @@ describe('AI guide priority on code outside functions', () => {
     });
     expect(built.units.map((unit) => [unit.shortLabel, unit.tier, unit.notes])).toEqual([['limits', 'must', ['stale']]]);
   });
+
+  test('an outdated note leaves alone a function it only brushes, when it covers another one', () => {
+    // Lines 4 to 7: send()'s changes, and log()'s first line.
+    const note = { startLine: 4, endLine: 7, tier: 'must' as const, reason: 'send note', isMain: true };
+    const outdated = plan([note], 'src/send.ts', 'old-head');
+    expect(outdated.row('send()').notes).toEqual(['send note']);
+    expect(outdated.row('log()').notes).toBeUndefined();
+    expect(outdated.row('log()').isMain).toBeUndefined();
+    expect(plan([note]).row('log()').notes).toEqual(['send note']);
+  });
+
+  test('an outdated note that covers no changed line stays on the function it touches', () => {
+    const outdated = plan([{ startLine: 7, endLine: 7, reason: 'log note' }], 'src/send.ts', 'old-head');
+    expect(outdated.row('log()').notes).toEqual(['log note']);
+    expect(outdated.built.units).toHaveLength(3);
+  });
 });
