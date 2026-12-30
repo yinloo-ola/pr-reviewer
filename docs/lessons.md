@@ -5,6 +5,12 @@
 - **Capture generation guards before the first `await`, and delete single-flight map entries only by identity (`map.get(key) === pending`).** A post-`await` `generation` read silently adopts the new generation after a concurrent `clear()`, and unconditional `.finally(() => map.delete(key))` can evict a newer in-flight entry.
 - **Read-modify-write persistence must not lose or wait.** Either queue async `workspaceState.update` calls behind a promise chain, or (faster, for hot paths) make an in-memory copy the source of truth: apply each change to it synchronously, then start full-state saves in order without awaiting them. Redraw from memory; report a failed save, and let the next full save repair it.
 
+- **Never await a notification while holding a run lock.** An ignored toast leaves its promise pending, so every later run is refused as "already running". Use a modal dialog, or do not await it.
+
+## Calling Outside Services
+- **A circuit breaker must count failures that have no status.** Stopping on repeated HTTP statuses still sends everything to an unreachable host, or to one whose answers cannot be read.
+- **When a message must not repeat what the server said, name what was asked (URL, model).** A bare status left a wrong model name to be found by reading the settings file.
+
 ## TreeView & Extension Host Performance (VS Code / Forks)
 - **Do not fire redundant `onDidChangeTreeData` during startup or item-click handlers.** If `getChildren()` already awaits initialization, firing an extra `refresh()` mid-flight cancels or races the initial render. Clicking a tree item should update editor decorations only, never rebuild the tree.
 - **Short-circuit `onDidChangeActiveTextEditor` on same-repo switches.** Cache directory-to-repo mappings so switching tabs within the same repository performs zero `git` / CLI subprocesses and zero tree refreshes.
@@ -39,11 +45,14 @@
 - **Never clear locally partial/in-progress work on a remote "not completed" status.** Preserve unchanged items across rewritten history rather than letting a server-side `DISMISSED` flag immediately undo local preservation on the same refresh.
 
 ## Language Servers and Other Providers
+- **Before stating a best-effort result as fact, audit every path that leaves it "complete".** A flag that was good enough for drawing call trees was not good enough for telling a model a function calls nothing.
 - **Use a handle a provider returns before asking for the next one.** VS Code keeps only the last 10 prepared call hierarchies; an older item gets an empty answer, not an error. A mock that accepts any item hides this.
 - **Retry only what failed, then compute derived results once.** Redoing all of it while the server was busy replaced good links with guesses.
 - **A feature that depends on another program's answers needs one run against the real program at real size.** Mocks and small samples passed while a large PR lost links.
 
 ## Testing the Bundle
+- **Test line attribution where hunks have no context between blocks, and in a language without closing braces.** Tidy TypeScript samples passed while a deleted neighbour's code, and a Python function's removed last lines, went to the wrong row.
+- **The mock returns workspace settings whatever their scope.** Check a setting that a repository must not control in `tests/host`.
 - **`GitHubClient` captures `fetch` at construction.** Configure the mock before `activate`, or the test silently exercises the old mock.
 - **`gh auth token` can succeed without any config dir (macOS keychain).** To test the no-token path, put a failing `gh` first on `PATH`.
 - **Programmatic selections must stay inside the document.** The host clamps an out-of-range selection only later, so code that reads it soon after sees the unclamped one; a faster code path then changes the result and looks like a regression.
