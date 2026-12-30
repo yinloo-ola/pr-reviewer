@@ -164,6 +164,16 @@ export const DECISION_PROVIDERS: readonly DecisionProvider[] = [
 
 export const providerById = (id: string) => DECISION_PROVIDERS.find((provider) => provider.id === id);
 
+const MAX_RETRY_DELAY_MS = 30_000;
+
+/** The server's own delay, from `Retry-After` or Google's `retryDelay` in the body, up to 30 seconds. */
+export function retryDelayMs(retryAfter: string | null, body: string): number {
+  const seconds = Number(retryAfter ?? body.match(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/)?.[1]);
+  // `Retry-After` may also be a date.
+  const ms = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(retryAfter ?? '') - Date.now();
+  return Math.min(MAX_RETRY_DELAY_MS, Math.max(0, ms || 0));
+}
+
 const LOOPBACK_HOST = /^(?:localhost|127\.\d+\.\d+\.\d+|\[::1\])$/;
 
 /** The host a key belongs to, or nothing when the URL may not be used: the key and code go there. */

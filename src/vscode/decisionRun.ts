@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import { replaceLabels, type SavedLabel } from '../core/decisionLabels';
-import type { Decision, RowInput } from '../core/decisionProviders';
-import { rowInputOf } from '../core/decisionRows';
+import { hostOfBaseUrl, retryDelayMs, type Decision, type RowInput } from '../core/decisionProviders';
+import { MAX_ROW_CHARS, rowInputOf } from '../core/decisionRows';
 import { errorMessage } from '../core/errors';
 import { prReviewKey } from '../core/reviewStore';
 import type { PrContext, WalkthroughUnit } from '../core/types';
@@ -15,10 +15,30 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const CONCURRENT_REQUESTS = 4;
 /** More rows than this are confirmed before anything is sent. */
 const CONFIRM_ABOVE_ROWS = 200;
+/** This many first requests failing with one status stop the run. */
+const SAME_FAILURES_TO_STOP = 4;
 
 interface RowToSend {
   unit: WalkthroughUnit;
   input: RowInput;
+}
+
+/** What a request for one row came to; neither field set means it failed without an HTTP status. */
+interface Answer {
+  decision?: Decision;
+  status?: number;
+  keyRejected?: boolean;
+  /** Set when the failure is worth one more try. */
+  retryInMs?: number;
+}
+
+interface Sent {
+  sent: WalkthroughUnit[];
+  added: SavedLabel[];
+  failed: number;
+  keyRejected: boolean;
+  /** The status the first requests all failed with. */
+  stoppedBy?: number;
 }
 
 /** The clicks of the labelling button, one run at a time. */
@@ -64,12 +84,16 @@ export class DecisionRun {
     const prChanged = this.watchPr(pr);
     const config = await this.setup.ensure();
     if (!config || prChanged()) return;
-    const rows = await this.rowsToSend(pr, prChanged);
-    if (!rows || prChanged() || this.cancelled) return;
+    const found = await this.rowsToSend(pr, prChanged);
+    if (!found || prChanged() || this.cancelled) return;
+    const { rows, unsendable } = found;
     if (rows.length === 0) {
-      vscode.window.showInformationMessage(
-        'PR Review: nothing to label. The fixed rules leave no unticked row as Review.'
-      );
+      if (unsendable > 0) warnUnlabelled(unsendable);
+      else {
+        vscode.window.showInformationMessage(
+          'PR Review: nothing to label. The fixed rules leave no unticked row as Review.'
+        );
+      }
       return;
     }
     if (rows.length > CONFIRM_ABOVE_ROWS) {
@@ -80,11 +104,32 @@ export class DecisionRun {
       if (choice !== 'Label' || prChanged()) return;
     }
 
-    const { sent, added } = await this.sendAll(config, rows, prChanged);
-    if (prChanged() || sent.length === 0) return;
+    const outcome = await this.sendAll(config, rows, prChanged);
+    if (prChanged() || outcome.sent.length === 0) return;
     const old = await this.walkthrough.savedLabels(pr);
     if (prChanged()) return;
-    await this.walkthrough.saveLabels(pr, replaceLabels(old, sent, added));
+    await this.walkthrough.saveLabels(pr, replaceLabels(old, outcome.sent, outcome.added));
+    this.report(config, outcome, unsendable);
+  }
+
+  /** One message at most. */
+  private report(config: DecisionConfig, outcome: Sent, unsendable: number): void {
+    const { label } = config.provider;
+    if (outcome.keyRejected) {
+      // Not awaited: an unanswered notification must not keep the run open.
+      void vscode.window
+        .showWarningMessage(`PR Review: ${label} rejected the API key.`, 'Enter new key')
+        .then(async (choice) => {
+          const host = hostOfBaseUrl(config.url);
+          if (choice === 'Enter new key' && host) await this.setup.askKey(config.provider, host);
+        });
+    } else if (outcome.stoppedBy !== undefined) {
+      vscode.window.showWarningMessage(
+        `PR Review: labelling stopped. The first ${SAME_FAILURES_TO_STOP} requests to ${label} failed with status ${outcome.stoppedBy}.`
+      );
+    } else if (outcome.failed + unsendable > 0) {
+      warnUnlabelled(outcome.failed + unsendable);
+    }
   }
 
   private watchPr(pr: PrContext): () => boolean {
@@ -96,8 +141,14 @@ export class DecisionRun {
     };
   }
 
-  /** Nothing when the run cannot go on. */
-  private async rowsToSend(pr: PrContext, prChanged: () => boolean): Promise<RowToSend[] | undefined> {
+  /**
+   * The rows to send, and how many eligible ones cannot be: no diff from GitHub, or too long a one.
+   * Nothing when the run cannot go on.
+   */
+  private async rowsToSend(
+    pr: PrContext,
+    prChanged: () => boolean
+  ): Promise<{ rows: RowToSend[]; unsendable: number } | undefined> {
     const now = await this.session.github.getPrChanges(pr.owner, pr.repo, pr.pullNumber);
     if (prChanged()) return undefined;
     if (now.headSha !== pr.headSha) {
@@ -110,7 +161,8 @@ export class DecisionRun {
       unit.changedRanges.length > 0 &&
       !computeUnitProgress(this.session, unit).isReviewed;
     const rows = await this.walkthrough.headRows(pr, eligible, () => prChanged() || this.cancelled);
-    return rows.units.filter(eligible).flatMap((unit) => {
+    const wanted = rows.units.filter(eligible);
+    const sendable = wanted.flatMap((unit) => {
       const input = rowInputOf(unit, {
         title: pr.title,
         description: now.description,
@@ -118,29 +170,43 @@ export class DecisionRun {
         text: rows.textByFile.get(unit.filePath),
         functionSpans: rows.functionSpans.get(unit.filePath) ?? [],
       });
-      if (!input) return [];
+      if (!input || input.diff.length > MAX_ROW_CHARS) return [];
       return [{ unit, input: { ...input, ...(rows.callsNothing.has(unit.id) ? { callsNothing: true } : {}) } }];
     });
+    return { rows: sendable, unsendable: wanted.length - sendable.length };
   }
 
   private async sendAll(
     config: DecisionConfig,
     rows: readonly RowToSend[],
     prChanged: () => boolean
-  ): Promise<{ sent: WalkthroughUnit[]; added: SavedLabel[] }> {
-    const sent: WalkthroughUnit[] = [];
-    const added: SavedLabel[] = [];
+  ): Promise<Sent> {
+    const outcome: Sent = { sent: [], added: [], failed: 0, keyRejected: false };
+    const firstStatuses: Array<number | undefined> = [];
+    const stopped = () => this.cancelled || outcome.keyRejected || outcome.stoppedBy !== undefined || prChanged();
     await withCancellableProgress(
       `PR Review: labelling ${rows.length} row(s) with ${config.provider.label}…`,
       () => this.cancel(),
       (report) =>
         forEachLimited(rows, CONCURRENT_REQUESTS, async ({ unit, input }) => {
-          if (this.cancelled || prChanged()) return;
-          sent.push(unit);
-          const decision = await ask(config, input).catch(() => undefined);
-          report(`${sent.length}/${rows.length}`);
-          if (!decision) return;
-          added.push({
+          if (stopped()) return;
+          outcome.sent.push(unit);
+          const { decision, status, keyRejected } = await ask(config, input, stopped);
+          report(`${outcome.sent.length}/${rows.length}`);
+          if (keyRejected) {
+            outcome.keyRejected = true;
+            return;
+          }
+          if (firstStatuses.length < SAME_FAILURES_TO_STOP) {
+            firstStatuses.push(status);
+            const allAlike = firstStatuses.every((other) => other === status);
+            if (firstStatuses.length === SAME_FAILURES_TO_STOP && allAlike) outcome.stoppedBy = status;
+          }
+          if (!decision) {
+            outcome.failed++;
+            return;
+          }
+          outcome.added.push({
             filePath: unit.filePath,
             name: unit.symbol,
             changedRanges: [...unit.changedRanges],
@@ -148,7 +214,7 @@ export class DecisionRun {
           });
         })
     );
-    return { sent, added };
+    return outcome;
   }
 }
 
@@ -167,14 +233,37 @@ async function withCancellableProgress(
   );
 }
 
-async function ask(config: DecisionConfig, input: RowInput): Promise<Decision | undefined> {
+function warnUnlabelled(count: number): void {
+  vscode.window.showWarningMessage(`PR Review: ${count} row(s) were not labelled.`);
+}
+
+/** One request, and one more after a timeout, 429 or 5xx. Never throws, and keeps no response text. */
+async function ask(config: DecisionConfig, input: RowInput, stopped: () => boolean): Promise<Answer> {
+  const first = await askOnce(config, input);
+  if (first.retryInMs === undefined || stopped()) return first;
+  await new Promise((resolve) => setTimeout(resolve, first.retryInMs));
+  return stopped() ? first : askOnce(config, input);
+}
+
+async function askOnce(config: DecisionConfig, input: RowInput): Promise<Answer> {
   const { url, headers, body } = config.provider.request(config, input);
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify(body),
-    redirect: 'manual',
-    signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
-  });
-  return response.ok ? config.provider.read(await response.json()) : undefined;
+  try {
+    // Plain fetch: the GitHub client would add the GitHub token. A redirect could resend code and key.
+    const response = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+      redirect: 'manual',
+      signal: typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined,
+    });
+    if (response.ok) return { decision: config.provider.read(await response.json()) };
+    const text = await response.text();
+    const { status } = response;
+    if (config.provider.keyRejected(status, text)) return { status, keyRejected: true };
+    const worthRetrying = status === 429 || status >= 500;
+    return { status, ...(worthRetrying ? { retryInMs: retryDelayMs(response.headers.get('retry-after'), text) } : {}) };
+  } catch (error) {
+    const name = (error as Error | undefined)?.name;
+    return name === 'TimeoutError' || name === 'AbortError' ? { retryInMs: 0 } : {};
+  }
 }
