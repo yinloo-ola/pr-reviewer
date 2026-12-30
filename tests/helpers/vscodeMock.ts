@@ -12,6 +12,8 @@ export interface MockOptions {
   initialWorkspaceState?: Record<string, unknown>;
   preopenedDocs?: Array<{ fsPath: string; text: string }>;
   onShowTextDocument?: () => void;
+  /** Gives the context a working SecretStorage; pass a map to share it between two mocks. */
+  secrets?: Map<string, string>;
 }
 
 export interface MockState {
@@ -38,6 +40,10 @@ export interface MockState {
   decorationsByEditor: WeakMap<any, Map<any, any[]>>;
   createdDecorationTypes: any[];
   inputBoxQueue: Array<string | undefined>;
+  /** Options of every input box shown, in order. */
+  inputBoxes: any[];
+  /** Items of every quick pick shown, in order. */
+  quickPicks: any[][];
   quickPickQueue: Array<(items: any[]) => any>;
   infoMessages: string[];
   warningMessages: string[];
@@ -106,6 +112,8 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     decorationsByEditor: new WeakMap(),
     createdDecorationTypes: [],
     inputBoxQueue: [],
+    inputBoxes: [],
+    quickPicks: [],
     quickPickQueue: [],
     infoMessages: [],
     warningMessages: [],
@@ -338,10 +346,12 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         for (const l of state.onDidChangeActiveEditorListeners) await l(editor);
         return editor;
       },
-      async showInputBox() {
+      async showInputBox(options?: any) {
+        state.inputBoxes.push(options);
         return state.inputBoxQueue.shift();
       },
       async showQuickPick(items: any[]) {
+        state.quickPicks.push(items);
         const picker = state.quickPickQueue.shift();
         return picker ? picker(items) : items[0];
       },
@@ -569,7 +579,20 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
   for (const [k, v] of Object.entries(options.initialWorkspaceState ?? {})) {
     workspaceStore.set(k, structuredClone(v));
   }
-  const context = { subscriptions: [] as any[], workspaceState: storage };
+  const { secrets } = options;
+  const context = {
+    subscriptions: [] as any[],
+    workspaceState: storage,
+    ...(secrets
+      ? {
+          secrets: {
+            get: async (key: string) => secrets.get(key),
+            store: async (key: string, value: string) => void secrets.set(key, value),
+            delete: async (key: string) => void secrets.delete(key),
+          },
+        }
+      : {}),
+  };
 
   return { vscodeMock, context, state, workspaceStore, makeDocument, makeEditor };
 }

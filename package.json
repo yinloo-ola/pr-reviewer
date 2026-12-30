@@ -54,7 +54,9 @@
     "onCommand:prReview.toggleUnitReviewed",
     "onCommand:prReview.markUnitReviewedAndNext",
     "onCommand:prReview.markSafeToSkipReviewed",
-    "onCommand:prReview.showUnitAiNote"
+    "onCommand:prReview.showUnitAiNote",
+    "onCommand:prReview.labelRows",
+    "onCommand:prReview.configureDecisionModel"
   ],
   "contributes": {
     "viewsContainers": {
@@ -191,6 +193,15 @@
       {
         "command": "prReview.showUnitAiNote",
         "title": "PR Review: Show Unit Triage & AI Note"
+      },
+      {
+        "command": "prReview.labelRows",
+        "title": "PR Review: Label Rows with Decision Model",
+        "icon": "$(tag)"
+      },
+      {
+        "command": "prReview.configureDecisionModel",
+        "title": "PR Review: Configure Decision Model"
       }
     ],
     "configuration": {
@@ -220,6 +231,54 @@
           "type": "string",
           "default": "",
           "description": "Optional local CLI command run by AI Walkthrough (placeholders: {prNumber}, {baseRef}, {headSha}, {guidePath}, {repoRoot}). When empty, copies the Antigravity IDE prompt to clipboard."
+        },
+        "prReview.decision.provider": {
+          "type": "string",
+          "enum": [
+            "",
+            "openai",
+            "gemini",
+            "jev"
+          ],
+          "default": "",
+          "scope": "machine",
+          "description": "Decision model that Label Rows asks. Set it with Configure Decision Model, which also asks for the API key."
+        },
+        "prReview.decision.openai.url": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "OpenAI base URL. Empty means https://api.openai.com."
+        },
+        "prReview.decision.openai.model": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "OpenAI model. Empty means gpt-6-luna."
+        },
+        "prReview.decision.gemini.url": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Gemini base URL. Empty means https://generativelanguage.googleapis.com."
+        },
+        "prReview.decision.gemini.model": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Gemini model. Empty means gemini-decision-2."
+        },
+        "prReview.decision.jev.url": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Jev base URL. Empty means https://api.typesafe.ai."
+        },
+        "prReview.decision.jev.model": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Jev model. Empty means jev-latest."
         }
       }
     },

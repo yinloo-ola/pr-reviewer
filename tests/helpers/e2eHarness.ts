@@ -51,6 +51,8 @@ export interface MockGitHubOpts {
   listGate?: Promise<void>;
   requested?: string[];
   head?: { sha: string };
+  /** The PR's description. */
+  body?: string;
   compare?: unknown;
   compareErrorStatus?: number;
   compareGate?: Promise<void>;
@@ -159,6 +161,7 @@ export function mockGitHubWithPr42(headSha: string, opts: MockGitHubOpts = {}) {
       state: opts.noOpenPrs ? 'closed' : 'open',
       head: { ref: 'feat/add-greeting', sha: opts.head?.sha ?? headSha, repo: { owner: { login: 'acme' } } },
       base: { ref: 'main' },
+      ...(opts.body !== undefined ? { body: opts.body } : {}),
     };
     if (url.endsWith('/graphql') && method === 'POST') {
       const payload = JSON.parse(init.body);

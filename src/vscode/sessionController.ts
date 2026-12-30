@@ -6,6 +6,7 @@ import type { FileReviewSummary, LineRange, TriageRange, WalkthroughPlan, Walkth
 import { PR_BASE_SCHEME } from './baseContentProvider';
 import { PR_COMMENTS_SCHEME } from './prCommentsProvider';
 import { CommentWorkflow } from './commentWorkflow';
+import { DecisionSetup } from './decisionSetup';
 import { DecorationManager } from './decorations';
 import { FileOpener } from './fileOpener';
 import { PrLoader } from './prLoader';
@@ -29,6 +30,7 @@ import {
   isFileScheme,
   onDidChangeTabsIfSupported,
   partialWorkspaceApi,
+  secretStorageIfSupported,
   treeViewHasVisibilityApi,
   zeroWidthRangeAt,
 } from './vscodeCompat';
@@ -58,6 +60,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private readonly opener: FileOpener;
   private readonly treeView: vscode.TreeView<unknown>;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly decisionSetup: DecisionSetup;
   private readonly plainReviewFiles = new Set<string>();
   private readonly tracksTreeVisibility: boolean;
   private userViewMode: SidebarViewMode | undefined;
@@ -77,6 +80,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
       this.onWalkthroughUpdated(previous)
     );
     this.editorUi = new WalkthroughEditorUi(this.session, this.walkthrough);
+    this.decisionSetup = new DecisionSetup(secretStorageIfSupported(context));
     this.decorations = this.createDecorations();
     this.comments = new CommentWorkflow(this.session, this.loader, {
       getAiDrafts: () => this.walkthrough.getActiveDrafts(),
@@ -218,6 +222,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.markSafeToSkipReviewed(arg)
       ),
       registerInActiveRepo('prReview.showUnitAiNote', (arg?: WalkthroughUnitNode | string) => this.showUnitAiNote(arg)),
+      registerInActiveRepo('prReview.labelRows', () => this.decisionSetup.ensure()),
+      register('prReview.configureDecisionModel', () => this.decisionSetup.change()),
     ];
   }
 

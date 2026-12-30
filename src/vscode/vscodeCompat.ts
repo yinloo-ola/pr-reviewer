@@ -2,6 +2,12 @@ import * as vscode from 'vscode';
 
 export const partialWorkspaceApi = () => vscode.workspace as Partial<typeof vscode.workspace>;
 
+/** A `prReview.*` value from the user's own settings: a repository's `.vscode/settings.json` is never read. */
+export function userSetting(key: string): string {
+  const value = partialWorkspaceApi().getConfiguration?.('prReview').inspect?.<string>(key)?.globalValue;
+  return typeof value === 'string' ? value.trim() : '';
+}
+
 export function uriOf(target: vscode.TextDocument | vscode.Uri): vscode.Uri {
   return 'uri' in target ? target.uri : target;
 }
