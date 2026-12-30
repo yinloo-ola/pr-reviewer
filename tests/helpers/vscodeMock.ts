@@ -7,6 +7,8 @@ export interface MockOptions {
   withDiffView?: boolean;
   withTreeVisibility?: boolean;
   withWalkthroughUi?: boolean;
+  /** Offers cancellable progress; `state.cancelProgress()` presses Cancel. */
+  withProgress?: boolean;
   initialTreeVisible?: boolean;
   appName?: string;
   initialWorkspaceState?: Record<string, unknown>;
@@ -42,6 +44,7 @@ export interface MockState {
   inputBoxQueue: Array<string | undefined>;
   /** Options of every input box shown, in order. */
   inputBoxes: any[];
+  cancelProgress: () => void;
   /** Items of every quick pick shown, in order. */
   quickPicks: any[][];
   quickPickQueue: Array<(items: any[]) => any>;
@@ -113,6 +116,7 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
     createdDecorationTypes: [],
     inputBoxQueue: [],
     inputBoxes: [],
+    cancelProgress: () => {},
     quickPicks: [],
     quickPickQueue: [],
     infoMessages: [],
@@ -593,6 +597,25 @@ export function createForkVscodeMock(workspaceRoot?: string, options: MockOption
         }
       : {}),
   };
+
+  if (options.withProgress) {
+    (vscodeMock as any).ProgressLocation = { Notification: 15 };
+    (vscodeMock.window as any).withProgress = async (_options: any, task: any) => {
+      const listeners: Array<() => void> = [];
+      const token = {
+        isCancellationRequested: false,
+        onCancellationRequested: (listener: () => void) => {
+          listeners.push(listener);
+          return { dispose: () => {} };
+        },
+      };
+      state.cancelProgress = () => {
+        token.isCancellationRequested = true;
+        for (const listener of listeners) listener();
+      };
+      return task({ report: () => {} }, token);
+    };
+  }
 
   return { vscodeMock, context, state, workspaceStore, makeDocument, makeEditor };
 }

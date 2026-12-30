@@ -299,6 +299,11 @@
     "menus": {
       "view/title": [
         {
+          "command": "prReview.labelRows",
+          "when": "view == prReview.reviewTree && prReview.hasPr",
+          "group": "navigation@0"
+        },
+        {
           "command": "prReview.triggerAiWalkthrough",
           "when": "view == prReview.reviewTree",
           "group": "navigation@1"

@@ -42,7 +42,17 @@ export class ReviewSession {
   private readonly lastEditedSeqByKey = new Map<string, Map<string, number>>();
   private onPrCleared: (() => void) | undefined;
   private readonly prInvalidatedListeners: Array<() => void> = [];
-  private _pr: PrContext | undefined;
+  private loadedPr: PrContext | undefined;
+  // Menus show their PR-only buttons by this context key.
+  private set _pr(pr: PrContext | undefined) {
+    if (Boolean(pr) !== Boolean(this.loadedPr)) {
+      void vscode.commands.executeCommand('setContext', 'prReview.hasPr', Boolean(pr));
+    }
+    this.loadedPr = pr;
+  }
+  private get _pr(): PrContext | undefined {
+    return this.loadedPr;
+  }
   private _lookedUpBranchKey: string | undefined;
 
   constructor(context: vscode.ExtensionContext, onLinesMoved: (filePath: string) => void) {

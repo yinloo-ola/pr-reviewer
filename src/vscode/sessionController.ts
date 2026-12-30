@@ -225,7 +225,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.markSafeToSkipReviewed(arg)
       ),
       registerInActiveRepo('prReview.showUnitAiNote', (arg?: WalkthroughUnitNode | string) => this.showUnitAiNote(arg)),
-      registerInActiveRepo('prReview.labelRows', () => this.decisionRun.label()),
+      registerInActiveRepo('prReview.labelRows', () => this.labelRows()),
       register('prReview.configureDecisionModel', () => this.decisionSetup.change()),
     ];
   }
@@ -441,6 +441,8 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     if (this.tracksTreeVisibility) {
       this.disposables.push(
         this.treeView.onDidChangeVisibility((event) => {
+          // A hidden sidebar stops a labelling run from sending more.
+          if (!event.visible) this.decisionRun.cancel();
           const resuming = Boolean(this.pendingResumePromise);
           this.treeVisible = event.visible;
           this.syncActivityState();
@@ -551,6 +553,19 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private async toggleViewMode(): Promise<void> {
     await this.loader.ensureDetected({ allowInteractiveAuth: false });
     const next: SidebarViewMode = this.effectiveViewMode() === 'walkthrough' ? 'files' : 'walkthrough';
+    await this.showView(next);
+    vscode.window.showInformationMessage(
+      `PR Review: Switched sidebar to ${next === 'walkthrough' ? 'Walkthrough (Functions)' : 'Files'} view.`
+    );
+  }
+
+  private async labelRows(): Promise<void> {
+    await this.loader.ensureDetected({ allowInteractiveAuth: true });
+    if (this.session.pr && this.effectiveViewMode() !== 'walkthrough') await this.showView('walkthrough');
+    await this.decisionRun.label();
+  }
+
+  private async showView(next: SidebarViewMode): Promise<void> {
     this.userViewMode = next;
     if (next === 'walkthrough') await this.walkthrough.ensurePlan();
     else this.decorations.setFocus(undefined);
@@ -558,9 +573,6 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     this.comments.host.syncAll();
     this.treeProvider.refresh();
     this.editorUi.refresh();
-    vscode.window.showInformationMessage(
-      `PR Review: Switched sidebar to ${next === 'walkthrough' ? 'Walkthrough (Functions)' : 'Files'} view.`
-    );
   }
 
   private resolveUnitArg(arg?: WalkthroughUnitNode | string): WalkthroughUnit | undefined {
