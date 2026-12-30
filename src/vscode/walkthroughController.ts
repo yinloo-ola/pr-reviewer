@@ -1,10 +1,11 @@
 import { exec } from 'node:child_process';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
 import { linkByName } from '../core/callTree';
+import { labelEntries, parseSavedLabels, type SavedLabel, type SavedLabels } from '../core/decisionLabels';
 import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
 import { patternSymbols, withTestBlocks, type ExtractedSymbol } from '../core/symbolExtractor';
@@ -69,6 +70,14 @@ async function forEachLimited<T>(items: readonly T[], limit: number, work: (item
 
 export function guideFilePathFor(gitDir: string, pullNumber: number): string {
   return path.join(gitDir, GUIDE_SUBDIR, `pr-${pullNumber}-guide.json`);
+}
+
+/** Decision-model labels sit beside the AI guide file, never in it. */
+const labelsFileBeside = (guidePath: string) => guidePath.replace(/-guide\.json$/, '-decisions.json');
+
+async function readSavedLabels(file: string): Promise<SavedLabels | undefined> {
+  const text = await readFile(file, 'utf8').catch(() => undefined);
+  return text === undefined ? undefined : parseSavedLabels(text);
 }
 
 function interpolateAiCommand(
@@ -214,6 +223,25 @@ export class WalkthroughController implements vscode.Disposable {
     return { units, textByFile, functionSpans, callsNothing };
   }
 
+  /** Decision-model labels saved for this head; labels made for another head do not count. */
+  async savedLabels(pr: PrContext): Promise<SavedLabel[]> {
+    const guidePath = await this.resolveGuidePath(pr);
+    const saved = guidePath ? await readSavedLabels(labelsFileBeside(guidePath)) : undefined;
+    return saved?.headSha === pr.headSha ? saved.rows : [];
+  }
+
+  /** Saves the labels and redraws the walkthrough with them. */
+  async saveLabels(pr: PrContext, rows: SavedLabel[]): Promise<void> {
+    const guidePath = await this.resolveGuidePath(pr);
+    if (!guidePath) throw new Error('No repository to save the labels in.');
+    await mkdir(path.dirname(guidePath), { recursive: true });
+    const saved: SavedLabels = { headSha: pr.headSha, rows };
+    await writeFile(labelsFileBeside(guidePath), JSON.stringify(saved, null, 2), 'utf8');
+    const previous = this.plan;
+    await this.ensurePlan({ forceReload: true });
+    this.onPlanUpdated(previous);
+  }
+
   rebuildWithCurrentDismissals(): void {
     const pr = this.session.pr;
     if (!pr || !this.plan || this.planKey !== prReviewKey(pr)) return;
@@ -342,7 +370,10 @@ export class WalkthroughController implements vscode.Disposable {
     if (guidePath) this.ensureWatcher(guidePath);
     const guide = guidePath ? await this.readGuideIfPresent(guidePath) : undefined;
     if (gen !== this.generation || !this.active) return undefined;
-    if (onlyIfGuidePresent && !guide) return undefined;
+    const labels = labelEntries(await this.savedLabels(pr));
+    if (gen !== this.generation || !this.active) return undefined;
+    // Saved labels count like a guide: enough to build the walkthrough and make it the default view.
+    if (onlyIfGuidePresent && !guide && labels.length === 0) return undefined;
 
     const textByFile = await this.readPrTexts(pr);
     if (gen !== this.generation || !this.active) return undefined;
@@ -350,6 +381,7 @@ export class WalkthroughController implements vscode.Disposable {
     const build = (links?: WalkthroughPlan['links']) =>
       buildWalkthroughPlan(pr, {
         guide,
+        labels,
         textByFile,
         links,
         symbolsByFile: this.symbolsOf(pr),

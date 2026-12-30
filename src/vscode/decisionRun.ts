@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import { replaceLabels, type SavedLabel } from '../core/decisionLabels';
 import type { Decision, RowInput } from '../core/decisionProviders';
 import { rowInputOf } from '../core/decisionRows';
 import type { PrContext, WalkthroughUnit } from '../core/types';
@@ -30,10 +31,19 @@ export class DecisionRun {
     }
     const config = await this.setup.ensure();
     if (!config) return;
-    for (const input of await this.rowInputs(pr)) await ask(config, input);
+    const sent: WalkthroughUnit[] = [];
+    const added: SavedLabel[] = [];
+    for (const { unit, input } of await this.rowsToSend(pr)) {
+      const decision = await ask(config, input);
+      sent.push(unit);
+      if (!decision) continue;
+      added.push({ filePath: unit.filePath, name: unit.symbol, changedRanges: [...unit.changedRanges], ...decision });
+    }
+    if (sent.length === 0) return;
+    await this.walkthrough.saveLabels(pr, replaceLabels(await this.walkthrough.savedLabels(pr), sent, added));
   }
 
-  private async rowInputs(pr: PrContext): Promise<RowInput[]> {
+  private async rowsToSend(pr: PrContext): Promise<Array<{ unit: WalkthroughUnit; input: RowInput }>> {
     const now = await this.session.github.getPrChanges(pr.owner, pr.repo, pr.pullNumber);
     const rows = await this.walkthrough.headRows(pr, isEligible, () => false);
     return rows.units.filter(isEligible).flatMap((unit) => {
@@ -44,7 +54,8 @@ export class DecisionRun {
         text: rows.textByFile.get(unit.filePath),
         functionSpans: rows.functionSpans.get(unit.filePath) ?? [],
       });
-      return input ? [{ ...input, ...(rows.callsNothing.has(unit.id) ? { callsNothing: true } : {}) }] : [];
+      if (!input) return [];
+      return [{ unit, input: { ...input, ...(rows.callsNothing.has(unit.id) ? { callsNothing: true } : {}) } }];
     });
   }
 }

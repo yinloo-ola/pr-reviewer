@@ -389,6 +389,8 @@ export interface BuildWalkthroughOptions {
   /** Calls between changed functions; leave out while they are still being looked up. */
   links?: WalkthroughPlan['links'];
   dismissedDraftIds?: ReadonlySet<string>;
+  /** Decision-model labels: notes on existing rows only, never a row or a stale mark of their own. */
+  labels?: readonly PrWalkthroughGuideUnitV1[];
 }
 
 export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOptions = {}): WalkthroughPlan {
@@ -402,7 +404,8 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
 
   // The rows always come from the code; guide entries are attached to the rows they touch.
   for (const file of pr.files.values()) {
-    const entries = (guide?.units ?? [])
+    const guided = new Set(guide?.units);
+    const entries = [...guided, ...(options.labels ?? [])]
       .filter((entry) => entry.filePath === file.filePath)
       .sort((a, b) => tierRank(entryTier(a)) - tierRank(entryTier(b)));
     const changed = rangesOfLines(file.changedLines);
@@ -418,12 +421,12 @@ export function buildWalkthroughPlan(pr: PrContext, options: BuildWalkthroughOpt
       const here = changed.length === 0 ? entries : entries.filter((entry) => touches(entry, spansOf(row)));
       for (const entry of here) placed.add(entry);
       if (here.length > 0) noted++;
-      allUnits.push(withNotes(row, here, guideStale));
+      allUnits.push(withNotes(row, here, guideStale && here.some((entry) => guided.has(entry))));
     }
 
     // A note on code the PR does not change gets a row of its own.
     for (const entry of entries) {
-      if (placed.has(entry)) continue;
+      if (placed.has(entry) || !guided.has(entry)) continue;
       const span: LineRange = { startLine: entry.startLine, endLine: entry.endLine };
       const rule = highestRuleTier(overlappingRuleTriage(file.ruleTriage, span));
       const baseId = entry.id ?? `ai:${entry.filePath}:${entry.startLine}-${entry.endLine}`;
