@@ -289,11 +289,22 @@ async function clickingAWalkthroughRowOpensTheServerFoundMethodAtTheTop(fixture:
   assert.ok(shownAtTop(), 'the method the language server found is not at the top of the PR-side editor');
 }
 
+// The mock returns workspace values whatever their scope, so only a real editor can show this.
+function theRepositorySettingsChooseNoCommandOrServer(): void {
+  const config = vscode.workspace.getConfiguration('prReview');
+  assert.equal(config.get('showUnreviewedLabel'), true, 'the workspace settings file was not read');
+  for (const key of ['aiCommand', 'decision.provider', 'decision.jev.url']) {
+    assert.equal(config.get(key), '', `${key} took the repository's value`);
+    assert.equal(config.inspect(key)?.globalValue, undefined);
+  }
+}
+
 export async function run(): Promise<void> {
   const fixture: Fixture = JSON.parse(readFileSync(process.env.PR_FIXTURE!, 'utf8'));
   assert.equal(typeof globalThis.fetch, 'function', `the extension host (Node ${process.version}) has no global fetch`);
   const graphql = stubGitHubFetch(fixture);
   await activateWithAllCommandsRegistered();
+  theRepositorySettingsChooseNoCommandOrServer();
   const editor = await reviewingEveryLineTicksViewed(fixture, graphql);
   await sidebarTickButtonUnticksViewed(fixture, graphql);
   await linesTypedAboveStillMarkThePrLines(editor, graphql);

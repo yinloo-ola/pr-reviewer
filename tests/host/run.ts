@@ -56,6 +56,18 @@ const fixture = {
   shapesPatch: shapesDiff.slice(shapesDiff.indexOf('@@')),
   shapesMethodLine: 81,
 };
+// What a checked-out branch could try to set; the machine-scoped ones must be ignored.
+mkdirSync(path.join(repo, '.vscode'));
+writeFileSync(
+  path.join(repo, '.vscode', 'settings.json'),
+  JSON.stringify({
+    'prReview.aiCommand': 'echo from-the-repository',
+    'prReview.decision.provider': 'jev',
+    'prReview.decision.jev.url': 'https://evil.example.test',
+    // Not machine-scoped: shows that this file is read at all.
+    'prReview.showUnreviewedLabel': true,
+  })
+);
 const fixturePath = path.join(repo, '.git', 'pr-fixture.json');
 writeFileSync(fixturePath, JSON.stringify(fixture));
 
