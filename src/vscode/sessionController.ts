@@ -6,6 +6,7 @@ import type { FileReviewSummary, LineRange, TriageRange, WalkthroughPlan, Walkth
 import { PR_BASE_SCHEME } from './baseContentProvider';
 import { PR_COMMENTS_SCHEME } from './prCommentsProvider';
 import { CommentWorkflow } from './commentWorkflow';
+import { DecisionRun } from './decisionRun';
 import { DecisionSetup } from './decisionSetup';
 import { DecorationManager } from './decorations';
 import { FileOpener } from './fileOpener';
@@ -61,6 +62,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
   private readonly treeView: vscode.TreeView<unknown>;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly decisionSetup: DecisionSetup;
+  private readonly decisionRun: DecisionRun;
   private readonly plainReviewFiles = new Set<string>();
   private readonly tracksTreeVisibility: boolean;
   private userViewMode: SidebarViewMode | undefined;
@@ -81,6 +83,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
     );
     this.editorUi = new WalkthroughEditorUi(this.session, this.walkthrough);
     this.decisionSetup = new DecisionSetup(secretStorageIfSupported(context));
+    this.decisionRun = new DecisionRun(this.session, this.loader, this.walkthrough, this.decisionSetup);
     this.decorations = this.createDecorations();
     this.comments = new CommentWorkflow(this.session, this.loader, {
       getAiDrafts: () => this.walkthrough.getActiveDrafts(),
@@ -222,7 +225,7 @@ export class ReviewSessionController implements ReviewUi, vscode.Disposable {
         this.markSafeToSkipReviewed(arg)
       ),
       registerInActiveRepo('prReview.showUnitAiNote', (arg?: WalkthroughUnitNode | string) => this.showUnitAiNote(arg)),
-      registerInActiveRepo('prReview.labelRows', () => this.decisionSetup.ensure()),
+      registerInActiveRepo('prReview.labelRows', () => this.decisionRun.label()),
       register('prReview.configureDecisionModel', () => this.decisionSetup.change()),
     ];
   }

@@ -7,9 +7,10 @@ import { errorMessage } from '../core/errors';
 import { linkByName } from '../core/callTree';
 import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
-import type { ExtractedSymbol } from '../core/symbolExtractor';
+import { patternSymbols, withTestBlocks, type ExtractedSymbol } from '../core/symbolExtractor';
 import type {
   AiDraftComment,
+  LineRange,
   PrContext,
   PrWalkthroughGuideV1,
   TriageRange,
@@ -20,6 +21,7 @@ import {
   buildAntigravityWalkthroughPrompt,
   buildWalkthroughPlan,
   parseWalkthroughGuide,
+  spansOf,
 } from '../core/walkthroughGuide';
 import { CallLinkFinder } from './callLinks';
 import { CodeLookup, UNAVAILABLE } from './codeLookup';
@@ -40,8 +42,22 @@ const CODE_FILE = /\.(?:[cm]?[jt]sx?|go|rs|py|php|dart|java|kt|rb|cs|c|cc|cpp|h|
 const MAX_SYMBOL_FILE_BYTES = 256 * 1024;
 const AI_COMMAND_TIMEOUT_MS = 180_000;
 const GUIDE_SUBDIR = 'pr-reviewer';
+const FUNCTION_KINDS = new Set<string | undefined>(['function', 'method', 'test']);
 
 const fileCacheKey = (pr: PrContext, filePath: string) => `${pr.headSha}\0${filePath}`;
+
+const sameText = (a: string | undefined, b: string | undefined) =>
+  a?.replace(/\r\n/g, '\n') === b?.replace(/\r\n/g, '\n');
+
+export interface HeadRows {
+  /** Rows as the fixed rules alone would show them: no guide, no labels. */
+  units: WalkthroughUnit[];
+  textByFile: Map<string, string>;
+  /** Every function and test block of each file, changed or not. */
+  functionSpans: Map<string, LineRange[]>;
+  /** Functions whose call lookup completed and found no other changed function. */
+  callsNothing: Set<string>;
+}
 
 async function forEachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
   let next = 0;
@@ -149,6 +165,53 @@ export class WalkthroughController implements vscode.Disposable {
     });
     this.inFlight = pending;
     return pending;
+  }
+
+  /**
+   * Rows built from the PR head, for what leaves the machine: text comes from git or GitHub, never from
+   * disk, and language servers are asked only about files the editor holds unchanged.
+   */
+  async headRows(pr: PrContext, wanted: (unit: WalkthroughUnit) => boolean, stale: () => boolean): Promise<HeadRows> {
+    const lookup = new CodeLookup(this.session, stale);
+    const textByFile = new Map<string, string>();
+    const symbolsByFile = new Map<string, readonly ExtractedSymbol[]>();
+    let allAtHead = true;
+    const files = [...pr.files.values()].filter((file) => file.classification !== 'binary');
+    await forEachLimited(files, CONCURRENT_FILE_READS, async ({ filePath, classification, changedLines }) => {
+      if (stale()) return;
+      const removed = classification === 'removed';
+      const head = removed ? undefined : await this.session.readFileAtPrHead(pr, filePath).catch(() => undefined);
+      const open = await this.session.openFile(filePath).then((doc) => doc.getText(), () => undefined);
+      const atHead = (removed || head !== undefined) && sameText(head, open);
+      if (!atHead) allAtHead = false;
+      if (head === undefined || changedLines.size === 0 || head.length > MAX_SYMBOL_FILE_BYTES) return;
+      textByFile.set(filePath, head);
+      if (!atHead) return;
+      const rows = await lookup.functionRows(filePath);
+      if (typeof rows !== 'string') symbolsByFile.set(filePath, rows);
+    });
+
+    const { units } = buildWalkthroughPlan(pr, { textByFile, symbolsByFile });
+    const functionSpans = new Map<string, LineRange[]>();
+    for (const [filePath, text] of textByFile) {
+      const server = symbolsByFile.get(filePath);
+      const symbols = server?.length ? withTestBlocks(filePath, text, server) : patternSymbols(filePath, text);
+      functionSpans.set(filePath, [
+        ...symbols.filter((symbol) => FUNCTION_KINDS.has(symbol.kind)),
+        ...units.filter((u) => u.filePath === filePath && FUNCTION_KINDS.has(u.kind)).flatMap((u) => spansOf(u)),
+      ]);
+    }
+
+    const callsNothing = new Set<string>();
+    if (allAtHead) {
+      const finder = new CallLinkFinder(this.session, lookup, units, textByFile);
+      await forEachLimited(finder.callers.filter(wanted), CONCURRENT_LOOKUPS, async (caller) => {
+        if (stale()) return;
+        const found = await finder.linksFrom(caller).catch(() => undefined);
+        if (found?.complete && found.links.every((link) => link.to === caller.id)) callsNothing.add(caller.id);
+      });
+    }
+    return { units, textByFile, functionSpans, callsNothing };
   }
 
   rebuildWithCurrentDismissals(): void {

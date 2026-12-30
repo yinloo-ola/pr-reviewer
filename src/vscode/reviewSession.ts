@@ -307,7 +307,8 @@ export class ReviewSession {
     await this.repo.switchTo(uri!.fsPath);
   }
 
-  private async readFileAtPrHead(pr: PrContext, filePath: string): Promise<string> {
+  /** From local git, or from GitHub when the commit is not fetched; never the working copy. */
+  async readFileAtPrHead(pr: PrContext, filePath: string): Promise<string> {
     const localCopy = this.repo.root ? await readFileAtGitRef(this.repo.root, [pr.headSha], filePath) : undefined;
     return localCopy ?? this.github.getFileContentAtRef(pr.owner, pr.repo, filePath, pr.headSha);
   }

@@ -1,3 +1,6 @@
+import { stubLanguageServer } from './languageServer';
+import { createForkVscodeMock, loadBundledExtension, type MockOptions } from './vscodeMock';
+
 /** A fake decision-model server in front of whatever `fetch` is already mocked. */
 export interface ProviderCall {
   url: string;
@@ -44,4 +47,37 @@ export async function walkthroughRows(tree: any): Promise<any[]> {
   };
   await walk();
   return rows;
+}
+
+export interface DecisionViewOptions {
+  /** The language server's answers; omit for an editor without one. */
+  server?: Parameters<typeof stubLanguageServer>[1];
+  mock?: MockOptions;
+  settings?: Record<string, unknown>;
+}
+
+/** The extension with PR 42 loaded in the walkthrough view and Jev already set up. */
+export async function startDecisionView(workspace: string, options: DecisionViewOptions = {}) {
+  const secrets = new Map([
+    ['prReview.decisionKey.jev', JSON.stringify({ host: new URL(DECISION_HOST).host, key: 'sk-test' })],
+  ]);
+  const mock = createForkVscodeMock(workspace, {
+    secrets,
+    withTreeVisibility: true,
+    withWalkthroughUi: true,
+    ...options.mock,
+  });
+  Object.assign(mock.state.settings.global, {
+    'prReview.decision.provider': 'jev',
+    'prReview.decision.jev.url': DECISION_HOST,
+    'prReview.decision.jev.model': 'jev',
+    ...options.settings,
+  });
+  if (options.server) stubLanguageServer(mock.vscodeMock, options.server);
+  loadBundledExtension(mock.vscodeMock).activate(mock.context);
+  await mock.vscodeMock.commands.executeCommand('prReview.selectPr');
+  const tree = mock.state.treeProviders.get('prReview.reviewTree');
+  await tree.getChildren();
+  const run = (command: string, ...args: unknown[]) => mock.vscodeMock.commands.executeCommand(command, ...args);
+  return { ...mock, secrets, tree, run, label: () => run('prReview.labelRows') };
 }

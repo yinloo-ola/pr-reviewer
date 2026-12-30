@@ -42,6 +42,7 @@ interface GitHubPullDto {
   number: number;
   node_id?: string;
   title?: string;
+  body?: string | null;
   head?: {
     ref?: string;
     sha?: string;
@@ -640,6 +641,21 @@ export class GitHubClient {
     const files = classifyFiles(fileDtos);
     const isTruncated = fileDtos.length >= GITHUB_PR_MAX_LISTED_FILES;
     return { ...summary, owner, repo, files, ...(isTruncated ? { filesTruncated: true } : {}) };
+  }
+
+  /** The head, description and patches as they are now; a loaded PR keeps no patch text. */
+  async getPrChanges(
+    owner: string,
+    repo: string,
+    pullNumber: number
+  ): Promise<{ headSha: string; description: string; patches: Map<string, string> }> {
+    const files = await this.fetchAllPages<GitHubPullFileDto>(
+      `${repoUrl(owner, repo)}/pulls/${pullNumber}/files?per_page=100`
+    );
+    // Read after the files, so a push in between shows as a head that moved.
+    const pull = await this.fetchPull(owner, repo, pullNumber);
+    const patches = new Map(files.flatMap((file) => (file.patch ? [[toPosixPath(file.filename), file.patch]] : [])));
+    return { headSha: pull.head?.sha ?? '', description: pull.body ?? '', patches };
   }
 
   async compareHeads(
