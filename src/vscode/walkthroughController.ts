@@ -30,7 +30,7 @@ import type { PrLoader } from './prLoader';
 import type { ReviewSession } from './reviewSession';
 import {
   createFileSystemWatcherIfSupported,
-  partialWorkspaceApi,
+  userSetting,
   writeClipboardIfSupported,
 } from './vscodeCompat';
 
@@ -265,7 +265,8 @@ export class WalkthroughController implements vscode.Disposable {
       this.ensureWatcher(guidePath);
     }
     const displayPath = guidePath && repoRoot ? path.relative(repoRoot, guidePath) : `.git/pr-reviewer/pr-${pr.pullNumber}-guide.json`;
-    const aiCommand = this.configuredAiCommand();
+    // User settings only: a checked-out branch must not choose a shell command.
+    const aiCommand = userSetting('aiCommand');
     if (aiCommand && guidePath && repoRoot) {
       await this.runConfiguredAiCommand(aiCommand, pr, guidePath, repoRoot);
       return;
@@ -579,12 +580,6 @@ export class WalkthroughController implements vscode.Disposable {
     this.watcher?.dispose();
     this.watcher = undefined;
     this.watchedPath = undefined;
-  }
-
-  private configuredAiCommand(): string {
-    const workspaceApi = partialWorkspaceApi();
-    if (typeof workspaceApi.getConfiguration !== 'function') return '';
-    return workspaceApi.getConfiguration('prReview').get<string>('aiCommand', '').trim();
   }
 
   private async runConfiguredAiCommand(

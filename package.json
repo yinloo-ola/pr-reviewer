@@ -230,6 +230,7 @@
         "prReview.aiCommand": {
           "type": "string",
           "default": "",
+          "scope": "machine",
           "description": "Optional local CLI command run by AI Walkthrough (placeholders: {prNumber}, {baseRef}, {headSha}, {guidePath}, {repoRoot}). When empty, copies the Antigravity IDE prompt to clipboard."
         },
         "prReview.decision.provider": {
