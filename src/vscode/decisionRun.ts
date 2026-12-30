@@ -32,7 +32,7 @@ interface Answer {
   retryInMs?: number;
 }
 
-interface Sent {
+interface RunOutcome {
   sent: WalkthroughUnit[];
   added: SavedLabel[];
   failed: number;
@@ -97,14 +97,18 @@ export class DecisionRun {
       return;
     }
     if (rows.length > CONFIRM_ABOVE_ROWS) {
+      // Modal: a notification left unanswered would keep this run open for good.
       const choice = await vscode.window.showWarningMessage(
         `PR Review: send ${rows.length} rows to ${config.provider.label}?`,
+        { modal: true },
         'Label'
       );
-      if (choice !== 'Label' || prChanged()) return;
+      if (choice !== 'Label' || prChanged() || this.cancelled) return;
     }
 
     const outcome = await this.sendAll(config, rows, prChanged);
+    // A checkout may not have been noticed yet.
+    await this.session.repo.syncCheckedOutBranch();
     if (prChanged() || outcome.sent.length === 0) return;
     const old = await this.walkthrough.savedLabels(pr);
     if (prChanged()) return;
@@ -113,7 +117,7 @@ export class DecisionRun {
   }
 
   /** One message at most. */
-  private report(config: DecisionConfig, outcome: Sent, unsendable: number): void {
+  private report(config: DecisionConfig, outcome: RunOutcome, unsendable: number): void {
     const { label } = config.provider;
     if (outcome.keyRejected) {
       // Not awaited: an unanswered notification must not keep the run open.
@@ -170,7 +174,7 @@ export class DecisionRun {
         text: rows.textByFile.get(unit.filePath),
         functionSpans: rows.functionSpans.get(unit.filePath) ?? [],
       });
-      if (!input || input.diff.length > MAX_ROW_CHARS) return [];
+      if (!input || rows.unread.has(unit.filePath) || input.diff.length > MAX_ROW_CHARS) return [];
       return [{ unit, input: { ...input, ...(rows.callsNothing.has(unit.id) ? { callsNothing: true } : {}) } }];
     });
     return { rows: sendable, unsendable: wanted.length - sendable.length };
@@ -180,8 +184,8 @@ export class DecisionRun {
     config: DecisionConfig,
     rows: readonly RowToSend[],
     prChanged: () => boolean
-  ): Promise<Sent> {
-    const outcome: Sent = { sent: [], added: [], failed: 0, keyRejected: false };
+  ): Promise<RunOutcome> {
+    const outcome: RunOutcome = { sent: [], added: [], failed: 0, keyRejected: false };
     const firstStatuses: Array<number | undefined> = [];
     const stopped = () => this.cancelled || outcome.keyRejected || outcome.stoppedBy !== undefined || prChanged();
     await withCancellableProgress(

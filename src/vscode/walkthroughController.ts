@@ -8,7 +8,8 @@ import { linkByName } from '../core/callTree';
 import { labelEntries, parseSavedLabels, type SavedLabel, type SavedLabels } from '../core/decisionLabels';
 import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
-import { patternSymbols, withTestBlocks, type ExtractedSymbol } from '../core/symbolExtractor';
+import { patternSymbols, type ExtractedSymbol } from '../core/symbolExtractor';
+import { isFunctionKind } from '../core/decisionRows';
 import type {
   AiDraftComment,
   LineRange,
@@ -22,6 +23,7 @@ import {
   buildAntigravityWalkthroughPrompt,
   buildWalkthroughPlan,
   parseWalkthroughGuide,
+  serverSymbolsOf,
   spansOf,
 } from '../core/walkthroughGuide';
 import { CallLinkFinder } from './callLinks';
@@ -43,7 +45,6 @@ const CODE_FILE = /\.(?:[cm]?[jt]sx?|go|rs|py|php|dart|java|kt|rb|cs|c|cc|cpp|h|
 const MAX_SYMBOL_FILE_BYTES = 256 * 1024;
 const AI_COMMAND_TIMEOUT_MS = 180_000;
 const GUIDE_SUBDIR = 'pr-reviewer';
-const FUNCTION_KINDS = new Set<string | undefined>(['function', 'method', 'test']);
 
 const fileCacheKey = (pr: PrContext, filePath: string) => `${pr.headSha}\0${filePath}`;
 
@@ -58,6 +59,8 @@ export interface HeadRows {
   functionSpans: Map<string, LineRange[]>;
   /** Functions whose call lookup completed and found no other changed function. */
   callsNothing: Set<string>;
+  /** Changed files whose head text could not be read: their rows are not to be sent. */
+  unread: Set<string>;
 }
 
 export async function forEachLimited<T>(items: readonly T[], limit: number, work: (item: T) => Promise<void>): Promise<void> {
@@ -73,7 +76,8 @@ export function guideFilePathFor(gitDir: string, pullNumber: number): string {
 }
 
 /** Decision-model labels sit beside the AI guide file, never in it. */
-const labelsFileBeside = (guidePath: string) => guidePath.replace(/-guide\.json$/, '-decisions.json');
+const labelsFileBeside = (guidePath: string, pullNumber: number) =>
+  path.join(path.dirname(guidePath), `pr-${pullNumber}-decisions.json`);
 
 async function readSavedLabels(file: string): Promise<SavedLabels | undefined> {
   const text = await readFile(file, 'utf8').catch(() => undefined);
@@ -184,16 +188,23 @@ export class WalkthroughController implements vscode.Disposable {
     const lookup = new CodeLookup(this.session, stale);
     const textByFile = new Map<string, string>();
     const symbolsByFile = new Map<string, readonly ExtractedSymbol[]>();
-    let allAtHead = true;
+    const unread = new Set<string>();
+    // "Calls no other changed function" needs every changed file as at the head, with its functions known.
+    let claimable = true;
     const files = [...pr.files.values()].filter((file) => file.classification !== 'binary');
     await forEachLimited(files, CONCURRENT_FILE_READS, async ({ filePath, classification, changedLines }) => {
       if (stale()) return;
       const removed = classification === 'removed';
-      const head = removed ? undefined : await this.session.readFileAtPrHead(pr, filePath).catch(() => undefined);
+      const read = removed ? undefined : await this.session.readFileAtPrHead(pr, filePath).catch(() => undefined);
+      // git keeps a byte order mark; the editor's text does not.
+      const head = read?.replace(/^\uFEFF/, '');
       const open = await this.session.openFile(filePath).then((doc) => doc.getText(), () => undefined);
       const atHead = (removed || head !== undefined) && sameText(head, open);
-      if (!atHead) allAtHead = false;
-      if (head === undefined || changedLines.size === 0 || head.length > MAX_SYMBOL_FILE_BYTES) return;
+      const tooLarge = head !== undefined && head.length > MAX_SYMBOL_FILE_BYTES;
+      const functionsUnknown = tooLarge || classification === 'patch-omitted';
+      if (!atHead || (functionsUnknown && CODE_FILE.test(filePath))) claimable = false;
+      if (head === undefined && changedLines.size > 0) unread.add(filePath);
+      if (head === undefined || changedLines.size === 0 || tooLarge) return;
       textByFile.set(filePath, head);
       if (!atHead) return;
       const rows = await lookup.functionRows(filePath);
@@ -204,15 +215,15 @@ export class WalkthroughController implements vscode.Disposable {
     const functionSpans = new Map<string, LineRange[]>();
     for (const [filePath, text] of textByFile) {
       const server = symbolsByFile.get(filePath);
-      const symbols = server?.length ? withTestBlocks(filePath, text, server) : patternSymbols(filePath, text);
+      const symbols = serverSymbolsOf(filePath, text, server) ?? patternSymbols(filePath, text);
       functionSpans.set(filePath, [
-        ...symbols.filter((symbol) => FUNCTION_KINDS.has(symbol.kind)),
-        ...units.filter((u) => u.filePath === filePath && FUNCTION_KINDS.has(u.kind)).flatMap((u) => spansOf(u)),
+        ...symbols.filter((symbol) => isFunctionKind(symbol.kind)),
+        ...units.filter((u) => u.filePath === filePath && isFunctionKind(u.kind)).flatMap((u) => spansOf(u)),
       ]);
     }
 
     const callsNothing = new Set<string>();
-    if (allAtHead) {
+    if (claimable) {
       const finder = new CallLinkFinder(this.session, lookup, units, textByFile);
       await forEachLimited(finder.callers.filter(wanted), CONCURRENT_LOOKUPS, async (caller) => {
         if (stale()) return;
@@ -220,13 +231,13 @@ export class WalkthroughController implements vscode.Disposable {
         if (found?.complete && found.links.every((link) => link.to === caller.id)) callsNothing.add(caller.id);
       });
     }
-    return { units, textByFile, functionSpans, callsNothing };
+    return { units, textByFile, functionSpans, callsNothing, unread };
   }
 
   /** Decision-model labels saved for this head; labels made for another head do not count. */
   async savedLabels(pr: PrContext): Promise<SavedLabel[]> {
     const guidePath = await this.resolveGuidePath(pr);
-    const saved = guidePath ? await readSavedLabels(labelsFileBeside(guidePath)) : undefined;
+    const saved = guidePath ? await readSavedLabels(labelsFileBeside(guidePath, pr.pullNumber)) : undefined;
     return saved?.headSha === pr.headSha ? saved.rows : [];
   }
 
@@ -236,7 +247,7 @@ export class WalkthroughController implements vscode.Disposable {
     if (!guidePath) throw new Error('No repository to save the labels in.');
     await mkdir(path.dirname(guidePath), { recursive: true });
     const saved: SavedLabels = { headSha: pr.headSha, rows };
-    await writeFile(labelsFileBeside(guidePath), JSON.stringify(saved, null, 2), 'utf8');
+    await writeFile(labelsFileBeside(guidePath, pr.pullNumber), JSON.stringify(saved, null, 2), 'utf8');
     const previous = this.plan;
     await this.ensurePlan({ forceReload: true });
     this.onPlanUpdated(previous);

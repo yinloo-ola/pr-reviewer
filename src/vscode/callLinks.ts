@@ -163,7 +163,10 @@ export class CallLinkFinder {
     const filePath = this.repoFileOf(target.uri);
     if (filePath === undefined) return;
     const doc = await this.documentOf(filePath);
-    if (!doc) return;
+    if (!doc) {
+      found.complete = false;
+      return;
+    }
     const answer = await this.lookup.symbolTree(doc);
     if (typeof answer === 'string') found.complete = false;
     const tree = typeof answer === 'string' ? [] : answer;
@@ -176,7 +179,10 @@ export class CallLinkFinder {
         target.position,
         found
       );
-      if (implementations.length === 0) return this.addByName(caller, calledName, found);
+      if (implementations.length === 0) {
+        found.complete = false;
+        return this.addByName(caller, calledName, found);
+      }
       for (const implementation of implementations) {
         const unit = await this.changedFunctionAt(implementation);
         if (unit) found.links.push({ from: caller.id, to: unit.id, viaInterface: true });
@@ -199,8 +205,8 @@ export class CallLinkFinder {
     found: Found
   ): Promise<void> {
     const calls = await this.outgoingCalls(item.uri, item.selectionRange.start);
-    if (calls === UNAVAILABLE) found.complete = false;
-    else for (const call of calls ?? []) await this.addThrough(caller, targetOf(call.to), `${bareName(item.name)}()`, found);
+    if (calls === UNAVAILABLE || !calls) found.complete = false;
+    else for (const call of calls) await this.addThrough(caller, targetOf(call.to), `${bareName(item.name)}()`, found);
   }
 
   private async hopByDefinitions(
@@ -222,6 +228,7 @@ export class CallLinkFinder {
     for (const site of callSites(code, ranges, positionOfName(code, ranges, nameOf(between)))) {
       const [next] = await this.locations(target.uri, 'vscode.executeDefinitionProvider', site.position, found);
       if (next) await this.addThrough(caller, next, between.shortLabel, found);
+      else found.complete = false;
     }
   }
 

@@ -4,14 +4,12 @@ import {
   hostOfBaseUrl,
   providerById,
   type DecisionProvider,
+  type Endpoint,
 } from '../core/decisionProviders';
 import { userSetting } from './vscodeCompat';
 
-export interface DecisionConfig {
+export interface DecisionConfig extends Endpoint {
   provider: DecisionProvider;
-  url: string;
-  model: string;
-  key: string;
 }
 
 const PROVIDER_SETTING = 'decision.provider';
@@ -94,7 +92,8 @@ export class DecisionSetup {
   }
 
   private read(key: string): string {
-    return userSetting(key) || this.fallbackSettings.get(key) || '';
+    // A value that could not be saved is newer than whatever the settings still hold.
+    return this.fallbackSettings.get(key) || userSetting(key);
   }
 
   private async write(key: string, value: string): Promise<void> {

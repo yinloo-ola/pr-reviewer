@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { fakeDecisionModel, jevAnswer, startDecisionView, walkthroughRows } from './helpers/decisionModel';
 import { mockGitHubWithPr42, setupE2eHooks, tick, type MockGitHubOpts } from './helpers/e2eHarness';
@@ -84,6 +84,9 @@ describe('decision-model row requests', () => {
       expect(state).not.toContain('calls no other changed function');
     }
     expect((await shown()).map((row) => row.replace(/ · risk [\d.]+\/4/, ''))).toEqual(before);
+    const labels = readFileSync(path.join(pr.repoRoot, '.git', 'pr-reviewer', 'pr-42-decisions.json'), 'utf8');
+    expect(labels).toContain('total()');
+    expect(labels).not.toContain('localTotal');
   });
 
   test('reads a head commit that is not fetched from GitHub', async () => {
@@ -104,6 +107,15 @@ describe('decision-model row requests', () => {
     expect(pr.about('total()')).toContain(HEAD.split('\n').slice(0, 8).join('\n'));
   });
 
+  test('counts a row as not labelled, and sends nothing for it, when its file cannot be read at the head', async () => {
+    const missing = 'f'.repeat(40);
+    const pr = shop({ head: { sha: missing } });
+    const view = await startDecisionView(pr.subWorkspace);
+    await view.label();
+    expect(pr.calls).toHaveLength(0);
+    expect(view.state.warningMessages.at(-1)).toContain('3 row(s) were not labelled');
+  });
+
   describe('the "calls no other changed function" line', () => {
     const CALLS = 'packages/app/src/calls.ts';
     const TESTS = 'packages/app/tests/calls.test.ts';
@@ -120,6 +132,40 @@ describe('decision-model row requests', () => {
       await view.label();
       expect(pr.sent().length).toBeGreaterThanOrEqual(3);
       expect(claiming(pr.sent())).toEqual(['leaf()']);
+    });
+
+    test('is never sent when a changed code file is too large to have function rows', async () => {
+      const big = (by: number) => `export function leaf() {\n  return ${by};\n}\n// ${'x'.repeat(300_000)}\n`;
+      const pr = shop({}, { [CALLS]: [calls(1), calls(2)], 'packages/app/src/big.ts': [big(1), big(2)] });
+      const view = await startDecisionView(pr.subWorkspace, { server: { calls: { outer: [] } } });
+      await view.label();
+      expect(pr.about('outer()')).toBeDefined();
+      expect(claiming(pr.sent())).toEqual([]);
+    });
+
+    test('is never sent when the server resolves a call only in part', async () => {
+      const source = (by: number) => `export function outer() {\n  return missing() + ${by};\n}\n`;
+      const pr = shop({}, { [CALLS]: [source(1), source(2)] });
+      // Call hierarchy is unanswered and "go to definition" finds nothing.
+      const view = await startDecisionView(pr.subWorkspace, { server: {} });
+      view.vscodeMock.commands.registerCommand('vscode.prepareCallHierarchy', async () => []);
+      view.vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async () => []);
+      await view.label();
+      expect(claiming(pr.sent())).toEqual([]);
+    });
+
+    test('is never sent when a call inside an unchanged go-between cannot be resolved', async () => {
+      const source = (by: number) =>
+        `export function outer() {\n  return helper() + ${by};\n}\nexport function helper() {\n  return mystery();\n}\n`;
+      const pr = shop({}, { [CALLS]: [source(1), source(2)] });
+      const view = await startDecisionView(pr.subWorkspace, { server: {} });
+      view.vscodeMock.commands.registerCommand('vscode.prepareCallHierarchy', async () => []);
+      view.vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async (uri: any, at: any) =>
+        at.line === 1 ? [{ uri, range: new view.vscodeMock.Range(3, 16, 3, 22) }] : []
+      );
+      await view.label();
+      expect(pr.about('outer()')).toBeDefined();
+      expect(claiming(pr.sent())).toEqual([]);
     });
 
     test('is never sent when the lookup did not finish', async () => {

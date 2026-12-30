@@ -93,6 +93,58 @@ describe('row requests', () => {
   });
 });
 
+describe('row diffs without context between functions', () => {
+  const headText = 'export function b(x: number, y: number) {\n  return x + y;\n}\nexport const LIMIT = 4;';
+  // a() and a constant are deleted in the same block that changes b()'s first line.
+  const joined = [
+    '@@ -1,8 +1,4 @@',
+    '-function a() {',
+    '-  return secretOfA();',
+    '-}',
+    '-export const OLD = 1;',
+    '-export function b(x: number) {',
+    '+export function b(x: number, y: number) {',
+    '   return x + y;',
+    ' }',
+    ' export const LIMIT = 4;',
+  ].join('\n');
+  const b = unit({ symbol: 'b()', shortLabel: 'b()', kind: 'function', spans: [{ startLine: 1, endLine: 3 }], changedRanges: [{ startLine: 1, endLine: 1 }] });
+  const at = (patchText: string, text: string, functionSpans: Array<{ startLine: number; endLine: number }>) => ({
+    title: 'T',
+    description: '',
+    patch: patchText,
+    text,
+    functionSpans,
+  });
+
+  test("keeps a deleted neighbour out of a function's diff, and out of other rows", () => {
+    const diff = rowInputOf(b, at(joined, headText, [{ startLine: 1, endLine: 3 }]))!.diff;
+    expect(diff).not.toContain('secretOfA');
+    expect(diff).toContain('-export function b(x: number) {');
+    expect(diff).toContain('+export function b(x: number, y: number) {');
+
+    const limit = unit({ kind: 'declaration', symbol: 'LIMIT', spans: [{ startLine: 4, endLine: 4 }], changedRanges: [{ startLine: 4, endLine: 4 }] });
+    const patchText = ['@@ -1,4 +1,4 @@', '-function a() {', '-  return secretOfA();', '-}', ' export function b() {', ' }', '-const n = 3;', '+export const LIMIT = 4;'].join('\n');
+    const other = rowInputOf(limit, at(patchText, 'export function b() {\n}\nexport const LIMIT = 4;', [{ startLine: 1, endLine: 2 }]))!;
+    expect(other.diff).not.toContain('secretOfA');
+  });
+
+  test('keeps the old body of a function that was renamed and rewritten', () => {
+    const renamed = ['@@ -1,3 +1,3 @@', '-function before() {', '-  return old();', '-}', '+function after() {', '+  return fresh();', '+}'].join('\n');
+    const after = unit({ symbol: 'after()', shortLabel: 'after()', kind: 'function', spans: [{ startLine: 1, endLine: 3 }], changedRanges: [{ startLine: 1, endLine: 3 }] });
+    expect(rowInputOf(after, at(renamed, 'function after() {\n  return fresh();\n}', [{ startLine: 1, endLine: 3 }]))!.diff).toContain('-  return old();');
+  });
+
+  test('includes the removed last lines of a function that has no closing brace', () => {
+    const text = 'def save(self):\n    write()\n\ndef load(self):\n    pass';
+    const patchText = ['@@ -1,6 +1,5 @@', ' def save(self):', '-    old()', '+    write()', '-    self.audit()', ' ', ' def load(self):', '     pass'].join('\n');
+    const trailing = ['@@ -1,2 +1,2 @@', ' def save(self):', '-    old()', '+    write()', '@@ -3,3 +2,2 @@', '-    self.audit()', ' ', ' def load(self):'].join('\n');
+    const save = unit({ filePath: 'a.py', symbol: 'save()', shortLabel: 'save()', kind: 'function', spans: [{ startLine: 1, endLine: 2 }], changedRanges: [{ startLine: 2, endLine: 2 }] });
+    const spans = [{ startLine: 1, endLine: 2 }, { startLine: 4, endLine: 5 }];
+    for (const each of [patchText, trailing]) expect(rowInputOf(save, at(each, text, spans))!.diff).toContain('-    self.audit()');
+  });
+});
+
 describe('providers', () => {
   const row: RowInput = { prTitle: 'T', prDescription: 'D', filePath: 'a.ts', symbol: 'two()', diff: '+x', functionText: 'fn', callsNothing: true };
   const request = (id: string, url: string) => providerById(id)!.request({ url, model: 'm', key: 'k' }, row);

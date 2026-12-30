@@ -136,6 +136,43 @@ describe('decision-model setup', () => {
     expect(view.keyOf('openai')!.host).toBe('api.openai.com');
   });
 
+  test('uses the new values for the session when they cannot be saved', async () => {
+    const view = start();
+    view.answer('Jev', 'https://old.example.test', 'jev', 'sk-old');
+    await view.run(CHANGE);
+    const real = view.vscodeMock.workspace.getConfiguration;
+    view.vscodeMock.workspace.getConfiguration = ((section: string) => ({
+      ...real(section),
+      update: async () => {
+        throw new Error('settings file has errors');
+      },
+    })) as typeof real;
+    view.answer('Jev', 'https://new.example.test', 'jev', 'sk-new');
+    await view.run(CHANGE);
+    const asked = view.state.inputBoxes.length;
+    view.answer(undefined);
+    await view.run(LABEL);
+    expect(view.state.inputBoxes).toHaveLength(asked);
+    view.answer('Jev', undefined);
+    await view.run(CHANGE);
+    expect(view.state.inputBoxes.at(-1)!.value).toBe('https://new.example.test');
+  });
+
+  test('sends nothing when setup is cancelled or the URL is refused', async () => {
+    const view = start();
+    const requested: string[] = [];
+    const next = globalThis.fetch;
+    globalThis.fetch = (async (input: any, init?: any) => {
+      requested.push(String(input));
+      return next(input, init);
+    }) as typeof fetch;
+    view.answer('Jev', undefined);
+    await view.run(LABEL);
+    view.answer('Jev', 'http://llm.example.test');
+    await view.run(LABEL);
+    expect(requested.filter((url) => url.includes('llm.example.test') || url.includes('typesafe'))).toEqual([]);
+  });
+
   test('declares every provider setting machine-scoped', () => {
     const manifest = JSON.parse(readFileSync(path.join(import.meta.dir, '..', 'package.json'), 'utf8'));
     const settings = Object.entries<any>(manifest.contributes.configuration.properties).filter(([name]) =>

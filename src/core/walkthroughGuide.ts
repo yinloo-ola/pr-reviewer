@@ -270,6 +270,16 @@ function unitTierFromRanges(triageRanges: readonly TriageRange[], fallbackTier: 
   return best;
 }
 
+/** A server's symbols for a file, with its test blocks; `undefined` leaves the patterns in charge. */
+export function serverSymbolsOf(
+  filePath: string,
+  text: string,
+  serverRows: readonly ExtractedSymbol[] | undefined
+): ExtractedSymbol[] | undefined {
+  // A server that lists no function (a types-only file) says nothing.
+  return serverRows?.length ? withTestBlocks(filePath, text, serverRows) : undefined;
+}
+
 function buildRowsForFile(
   file: PrFileDiff,
   changed: readonly LineRange[],
@@ -325,8 +335,7 @@ function buildRowsForFile(
     });
   }
 
-  // A server that lists no function (a types-only file) leaves the patterns in charge.
-  const symbols = serverRows?.length ? withTestBlocks(file.filePath, text, serverRows) : undefined;
+  const symbols = serverSymbolsOf(file.filePath, text, serverRows);
   const mapped = mapChangedRangesToSymbols(file.filePath, text, changed, symbols);
   const seenLabels = new Map<string, number>();
   return mapped.map((entry): WalkthroughUnit => {

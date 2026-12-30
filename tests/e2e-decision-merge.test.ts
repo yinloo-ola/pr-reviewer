@@ -95,6 +95,19 @@ describe('decision-model labels in the walkthrough', () => {
     for (const row of rows) expect(row.unit.isStale).toBeUndefined();
   });
 
+  test('marks no labelled row outdated because an old guide is around', async () => {
+    const view = await labelled({ 'rate()': ['must', 0.7] });
+    mkdirSync(path.dirname(view.guideFile), { recursive: true });
+    const old = { filePath: FILE, symbol: 'title()', startLine: 11, endLine: 11, tier: 'must', reason: 'old' };
+    writeFileSync(view.guideFile, JSON.stringify({ schemaVersion: 1, headSha: 'a'.repeat(40), units: [old] }));
+    await view.run('prReview.refreshTree');
+    await tick(50);
+    const stale = Object.fromEntries(
+      (await walkthroughRows(view.tree)).map((row) => [row.unit.shortLabel, Boolean(row.unit.isStale)])
+    );
+    expect(stale).toMatchObject({ 'title()': true, 'rate()': false });
+  });
+
   test('takes the more serious of the AI guide and the model, and leaves the guide file alone', async () => {
     const note = (symbol: string, startLine: number, tier: string) => ({
       filePath: FILE,

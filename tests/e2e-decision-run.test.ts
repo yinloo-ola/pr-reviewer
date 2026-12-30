@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -56,7 +57,7 @@ describe('decision-model labelling run', () => {
       for (let i = 0; i < 500 && calls.length < count; i++) await tick(5);
       await tick(20);
     };
-    return { ...view, head, calls, model, hold, symbols, saved, until, labelsFile };
+    return { ...view, repoRoot, head, calls, model, hold, symbols, saved, until, labelsFile };
   }
 
   const shop = (count: number): Record<string, [string, string]> => ({
@@ -156,6 +157,18 @@ describe('decision-model labelling run', () => {
     view.model.release!();
     await run;
     expect(view.calls).toHaveLength(4);
+    expect(existsSync(view.labelsFile)).toBe(false);
+  });
+
+  test('discards the results when the branch changes during the run', async () => {
+    const view = await start(shop(6));
+    view.hold();
+    const run = view.label();
+    await view.until(4);
+    execFileSync('git', ['checkout', '-q', 'main'], { cwd: view.repoRoot });
+    await view.run('prReview.refreshTree');
+    view.model.release!();
+    await run;
     expect(existsSync(view.labelsFile)).toBe(false);
   });
 
