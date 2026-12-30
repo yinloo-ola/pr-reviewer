@@ -52,6 +52,7 @@ export interface MockGitHubOpts {
   requested?: string[];
   head?: { sha: string };
   /** The PR's description. */
+  baseRef?: string;
   body?: string;
   compare?: unknown;
   compareErrorStatus?: number;
@@ -160,7 +161,7 @@ export function mockGitHubWithPr42(headSha: string, opts: MockGitHubOpts = {}) {
       title: 'Update greeting',
       state: opts.noOpenPrs ? 'closed' : 'open',
       head: { ref: 'feat/add-greeting', sha: opts.head?.sha ?? headSha, repo: { owner: { login: 'acme' } } },
-      base: { ref: 'main' },
+      base: { ref: opts.baseRef ?? 'main' },
       ...(opts.body !== undefined ? { body: opts.body } : {}),
     };
     if (url.endsWith('/graphql') && method === 'POST') {

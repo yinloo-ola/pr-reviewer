@@ -29,4 +29,39 @@ describe('AI command scope', () => {
   test("runs the user's own command", async () => {
     expect(await runAiWalkthrough('global')).toBe(true);
   });
+
+  async function runWithBase(baseRef: string, template: string) {
+    const { repoRoot, subWorkspace, headSha } = createTrackedTempRepo();
+    mockGitHubWithPr42(headSha, { baseRef });
+    const mock = createForkVscodeMock(subWorkspace);
+    mock.state.settings.global['prReview.aiCommand'] = template;
+    loadBundledExtension(mock.vscodeMock).activate(mock.context);
+    await mock.vscodeMock.commands.executeCommand('prReview.triggerAiWalkthrough');
+    const read = (name: string) =>
+      existsSync(path.join(repoRoot, name)) ? readFileSync(path.join(repoRoot, name), 'utf8').trim() : undefined;
+    return { read, warnings: mock.state.warningMessages };
+  }
+
+  // Git allows each of these in a branch name. Unquoted or in double quotes, each would run `touch`.
+  test.each(['main;touch$IFS"pwned"', 'main$(touch$IFS"pwned")', 'main`touch$IFS"pwned"`', "main';touch$IFS'pwned"])(
+    'does not run a command named by the base branch %s',
+    async (baseRef) => {
+      for (const template of ['echo {baseRef} > ran.txt', 'echo "{baseRef}" > ran.txt', "echo '{baseRef}' > ran.txt"]) {
+        const run = await runWithBase(baseRef, template);
+        expect(run.read('pwned')).toBeUndefined();
+        expect(run.read('ran.txt')).toBeUndefined();
+        expect(run.warnings.join()).toContain('{baseRef}');
+      }
+    }
+  );
+
+  test('substitutes an ordinary base branch', async () => {
+    const run = await runWithBase('release/v1.2_é', 'echo {baseRef} > ran.txt');
+    expect(run.read('ran.txt')).toBe('release/v1.2_é');
+  });
+
+  test('ignores the base branch when the command does not use it', async () => {
+    const run = await runWithBase('main;x', 'echo {prNumber} > ran.txt');
+    expect(run.read('ran.txt')).toBe('42');
+  });
 });

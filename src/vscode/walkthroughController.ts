@@ -84,16 +84,22 @@ async function readSavedLabels(file: string): Promise<SavedLabels | undefined> {
   return text === undefined ? undefined : parseSavedLabels(text);
 }
 
+/** A branch or SHA made only of these means nothing to a shell, however the template quotes it. */
+const PLAIN_REF = /^[\p{L}\p{M}\p{N}_./+@,=-]+$/u;
+/** These run a command even inside double quotes. */
+const RUNS_IN_QUOTES = /[$`]/;
+
 function interpolateAiCommand(
   template: string,
   values: { prNumber: number; baseRef: string; headSha: string; guidePath: string; repoRoot: string }
 ): string {
-  return template
-    .replace(/\{prNumber\}/g, String(values.prNumber))
-    .replace(/\{baseRef\}/g, values.baseRef)
-    .replace(/\{headSha\}/g, values.headSha)
-    .replace(/\{guidePath\}/g, values.guidePath)
-    .replace(/\{repoRoot\}/g, values.repoRoot);
+  return template.replace(/\{(prNumber|baseRef|headSha|guidePath|repoRoot)\}/g, (placeholder, name) => {
+    const value = String(values[name as keyof typeof values]);
+    // Others name the branches. Paths are the user's own and keep their spaces, for the template to quote.
+    const safe = name === 'guidePath' || name === 'repoRoot' ? !RUNS_IN_QUOTES.test(value) : PLAIN_REF.test(value);
+    if (!safe) throw new Error(`not run: ${placeholder} has characters the shell would act on`);
+    return value;
+  });
 }
 
 export class WalkthroughController implements vscode.Disposable {
@@ -599,14 +605,14 @@ export class WalkthroughController implements vscode.Disposable {
     guidePath: string,
     repoRoot: string
   ): Promise<void> {
-    const cmd = interpolateAiCommand(template, {
-      prNumber: pr.pullNumber,
-      baseRef: pr.baseRef,
-      headSha: pr.headSha,
-      guidePath,
-      repoRoot,
-    });
     const run = async () => {
+      const cmd = interpolateAiCommand(template, {
+        prNumber: pr.pullNumber,
+        baseRef: pr.baseRef,
+        headSha: pr.headSha,
+        guidePath,
+        repoRoot,
+      });
       await execAsync(cmd, { cwd: repoRoot, timeout: AI_COMMAND_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 });
       this.guideMtimeMs = undefined;
       await this.ensurePlan({ forceReload: true });
