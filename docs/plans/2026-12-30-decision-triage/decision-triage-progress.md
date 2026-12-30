@@ -8,16 +8,16 @@ Setup: done
 
 Started: 2026-12-30T08:03:09Z
 
-Last updated: 2026-12-30T08:10:42.890Z
+Last updated: 2026-12-30T08:15:17.077Z
 
-Feature phase: implementing (1/7)
+Feature phase: implementing (2/7)
 
 ## Requirements
 | # | Done | Requirement | Per-req ceremony | Commit |
 |---|------|-------------|-----------------|--------|
 | 1 | ✅ | Provider setup | — | 85b6ac411b |
-| 2 | 🔄 | Row requests and provider answers | — | — |
-| 3 | ⬜ | Merge and keep labels | — | — |
+| 2 | ✅ | Row requests and provider answers | — | 231e003d44 |
+| 3 | 🔄 | Merge and keep labels | — | — |
 | 4 | ⬜ | Click and run | — | — |
 | 5 | ⬜ | Show the label | — | — |
 | 6 | ⬜ | Failures | — | — |
@@ -27,7 +27,7 @@ Feature phase: implementing (1/7)
 | R# | Requirement | How it was built | Deviated? | Evidence |
 |----|-------------|------------------|-----------|----------|
 | 1 | Provider setup | Two commands register; setup asks for provider, URL, model and key, keeps the values in user-only machine-scoped settings and each key in secret storage with the host it was typed for. | — | tests/e2e-decision-setup.test.ts: 7 pass, including workspace settings ignored and no key sent to another host (commit 85b6ac411b) |
-| 2 | Row requests and provider answers | | | |
+| 2 | Row requests and provider answers | Provider adapters (request and answer per API), row diffs clipped to their function, rows rebuilt from PR head text with GitHub fallback, and the no-other-changed-function line only after a completed lookup. | The labelling run does its own call lookup over the head rows instead of the walkthrough keeping completeness for every function: same answers from one code path, at the cost of asking the language server again. Gemini score criteria confirmed as an array of level strings; a Gemini bad key is taken from 401, 403 or 400 API_KEY_INVALID because its Decisions pages do not state it. | tests/decision-rows.test.ts and tests/e2e-decision-requests.test.ts: 13 pass; full suite 261 pass with only the feature E2E red (commit 231e003d44) |
 | 3 | Merge and keep labels | | | |
 | 4 | Click and run | | | |
 | 5 | Show the label | | | |
