@@ -244,6 +244,7 @@ function withNotes(
   const ruleKept = unit.tier === 'must' && entryTier(top) !== 'must';
   const details = [...new Set(entries.flatMap((entry) => entry.detail ?? []))];
   const related = [...new Set(entries.flatMap((entry) => entry.related ?? []))];
+  const risks = entries.flatMap((entry) => entry.risk ?? []);
   return {
     ...unit,
     // Outside functions a note counts even when it points at a line the PR left alone.
@@ -257,6 +258,7 @@ function withNotes(
     ...(top.confidence !== undefined ? { confidence: top.confidence } : {}),
     ...(entries.some((entry) => entry.isMain) ? { isMain: true } : {}),
     ...(related.length > 0 ? { related } : {}),
+    ...(risks.length > 0 ? { risk: Math.max(...risks) } : {}),
     ...(stale ? { isStale: true } : {}),
   };
 }

@@ -66,6 +66,7 @@ export function labelEntries(labels: readonly SavedLabel[]): PrWalkthroughGuideU
       endLine,
       tier: label.tier,
       confidence: label.probability,
+      risk: label.risk,
       reason: `Decisions API: ${label.tier} (${label.probability.toFixed(2)}), risk ${label.risk.toFixed(1)}/4`,
     }))
   );

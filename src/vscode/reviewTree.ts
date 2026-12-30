@@ -142,9 +142,10 @@ export class WalkthroughUnitNode extends vscode.TreeItem {
     const draftPart = draftCount > 0 ? ` · ✦ ${draftCount}` : '';
     const commentPart = commentBadgeText(threadCount);
     const notePart = row.notes.map((note) => ` · ${note}`).join('');
+    const riskPart = unit.risk === undefined ? '' : ` · risk ${unit.risk.toFixed(1)}/4`;
     const belowPart =
       below.total > 0 && (progress.isReviewed || below.done > 0) ? ` · ${below.done}/${below.total} below` : '';
-    this.description = `${fileBase}${linePart}${belowPart}${notePart}${draftPart}${commentPart}`;
+    this.description = `${fileBase}${linePart}${riskPart}${belowPart}${notePart}${draftPart}${commentPart}`;
     this.tooltip = formatUnitTooltip(unit, progress);
     this.command = {
       command: 'prReview.openWalkthroughUnit',

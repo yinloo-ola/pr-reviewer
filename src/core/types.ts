@@ -44,6 +44,8 @@ export interface AiDraftComment {
 }
 
 export interface WalkthroughUnit {
+  /** The highest decision-model risk among the row's labels, 0 to 4. */
+  risk?: number;
   id: string;
   filePath: string;
   symbol: string;
@@ -69,6 +71,8 @@ export interface WalkthroughUnit {
 }
 
 export interface PrWalkthroughGuideUnitV1 {
+  /** 0 to 4; set only on decision-model labels, never read from a guide file. */
+  risk?: number;
   id?: string;
   filePath: string;
   symbol: string;
