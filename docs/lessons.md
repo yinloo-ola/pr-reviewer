@@ -34,6 +34,7 @@
 
 ## Moving Anchored Data to a New Version
 - **An item whose anchor cannot be mapped is flagged, never kept silently at its old coordinates.** Old line numbers in a changed file point at other code; a flag makes the next step (submit) stop and ask.
+- **A line-anchored note from an earlier commit needs a stricter match than a fresh one.** A single line of overlap put it on the neighbouring function.
 
 ## Credentials
 - **After a credential is rejected, try the next stored source before prompting.** Otherwise a stale higher-priority source (an exported env token) means a prompt every session even though a working saved token exists.
@@ -51,6 +52,7 @@
 - **A feature that depends on another program's answers needs one run against the real program at real size.** Mocks and small samples passed while a large PR lost links.
 
 ## Testing the Bundle
+- **A diff block is not a function.** git joins changes up to six lines apart, so a verdict on a whole block lets one function's change decide its neighbour's. Tidy samples passed; the first real PR did not, so try a diff rule on one.
 - **Test line attribution where hunks have no context between blocks, and in a language without closing braces.** Tidy TypeScript samples passed while a deleted neighbour's code, and a Python function's removed last lines, went to the wrong row.
 - **The mock returns workspace settings whatever their scope.** Check a setting that a repository must not control in `tests/host`.
 - **`GitHubClient` captures `fetch` at construction.** Configure the mock before `activate`, or the test silently exercises the old mock.
