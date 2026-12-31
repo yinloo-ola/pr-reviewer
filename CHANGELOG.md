@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Refresh no longer flattens the Walkthrough tree. It stays nested, also after new commits, while the calls between functions are looked up again.
 - **Label Rows with Decision Model**: asks OpenAI, Gemini or Jev to label the walkthrough rows the fixed rules leave as Review, and shows a 0–4 risk on each. Source code, the PR title and its description are sent to the provider you choose, only when you click. The OpenAI and Gemini formats are untested against the real services.
 - New setting `prReview.skipWrappers`: list wrapper functions that change no behaviour, and a change that only wraps existing code in them is Safe to Skip. User or machine settings only; empty by default.
 - A note from an outdated AI guide no longer lands on a neighbouring function that its old line numbers merely brush.

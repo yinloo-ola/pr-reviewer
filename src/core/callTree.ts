@@ -121,6 +121,28 @@ export function uniqueNames(functions: readonly WalkthroughUnit[]): Map<string, 
   return idByName;
 }
 
+/**
+ * An earlier plan's links on a rebuilt plan's rows. A row is matched by id, else by its name in its file,
+ * which also covers a server's `(*A).Get` becoming a plain `Get`. Unmatched links are dropped.
+ */
+export function carryLinks(
+  earlier: { units: readonly WalkthroughUnit[]; links?: readonly CallLink[] },
+  units: readonly WalkthroughUnit[]
+): CallLink[] {
+  const inFile = (unit: WalkthroughUnit) => `${unit.filePath}\0${nameOf(unit)}`;
+  const ids = new Set(units.map((unit) => unit.id));
+  const idByName = new Map<string, string | undefined>();
+  for (const unit of units.filter(isCallable)) {
+    idByName.set(inFile(unit), idByName.has(inFile(unit)) ? undefined : unit.id);
+  }
+  const now = new Map(earlier.units.map((unit) => [unit.id, ids.has(unit.id) ? unit.id : idByName.get(inFile(unit))]));
+  return (earlier.links ?? []).flatMap((link) => {
+    const from = now.get(link.from);
+    const to = now.get(link.to);
+    return from && to ? [{ ...link, from, to }] : [];
+  });
+}
+
 /** Links a call to a changed function when only one changed function has the called name. */
 export function linkByName(
   units: readonly WalkthroughUnit[],

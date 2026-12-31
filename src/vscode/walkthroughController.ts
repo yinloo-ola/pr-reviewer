@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import { promisify } from 'node:util';
 import * as vscode from 'vscode';
 import { errorMessage } from '../core/errors';
-import { linkByName } from '../core/callTree';
+import { carryLinks, linkByName } from '../core/callTree';
 import { labelEntries, parseSavedLabels, type SavedLabel, type SavedLabels } from '../core/decisionLabels';
 import { readFileAtGitRef, resolveGitDir } from '../core/gitCli';
 import { prReviewKey } from '../core/reviewStore';
@@ -112,6 +112,9 @@ export class WalkthroughController implements vscode.Disposable {
   private readonly prTexts = new Map<string, string>();
   private readonly serverSymbols = new Map<string, ExtractedSymbol[]>();
   private readonly serverLinks = new Map<string, NonNullable<WalkthroughPlan['links']>>();
+  // Outlives the plan: a rebuild of the same PR, new commits or not, stays nested while the calls are
+  // looked up again.
+  private lastLinked: WalkthroughPlan | undefined;
   private inFlight: Promise<WalkthroughPlan | undefined> | undefined;
   private watcher: vscode.FileSystemWatcher | undefined;
   private watchedPath: string | undefined;
@@ -396,8 +399,9 @@ export class WalkthroughController implements vscode.Disposable {
     const textByFile = await this.readPrTexts(pr);
     if (gen !== this.generation || !this.active) return undefined;
 
-    const build = (links?: WalkthroughPlan['links']) =>
-      buildWalkthroughPlan(pr, {
+    const earlier = this.lastLinked?.prKey === key ? this.lastLinked : undefined;
+    const build = (links?: WalkthroughPlan['links']): WalkthroughPlan => {
+      const plan = buildWalkthroughPlan(pr, {
         guide,
         labels,
         textByFile,
@@ -405,6 +409,8 @@ export class WalkthroughController implements vscode.Disposable {
         symbolsByFile: this.symbolsOf(pr),
         dismissedDraftIds: this.session.store.getDismissedAiDrafts(key),
       });
+      return links || !earlier ? plan : { ...plan, links: carryLinks(earlier, plan.units) };
+    };
     const plan = build();
     this.publish(pr, plan);
     void this.refine(pr, gen, textByFile, build);
@@ -571,6 +577,7 @@ export class WalkthroughController implements vscode.Disposable {
     this.plan = plan;
     this.planKey = prReviewKey(pr);
     this.planHeadSha = pr.headSha;
+    if (!plan.findingCallers) this.lastLinked = plan;
     this.indexPlan(plan);
   }
 

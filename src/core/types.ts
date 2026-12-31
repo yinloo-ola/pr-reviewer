@@ -123,7 +123,7 @@ export interface WalkthroughPlan {
   units: WalkthroughUnit[];
   /** Calls between changed functions, for nesting them. */
   links?: CallLink[];
-  /** Rows are listed flat until the call lookups finish. */
+  /** Call lookups are still running: rows are flat, or nested by the previous plan's links. */
   findingCallers?: boolean;
   draftComments: AiDraftComment[];
 }

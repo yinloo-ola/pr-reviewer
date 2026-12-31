@@ -224,6 +224,98 @@ describe('call links from the language server', () => {
   });
 });
 
+describe('call links: refresh', () => {
+  const { createTrackedTempRepo } = setupE2eHooks();
+  let repoRoot = '';
+  const open = openWith(() => {
+    const repo = createTrackedTempRepo();
+    repoRoot = repo.repoRoot;
+    return repo;
+  });
+
+  /** Opens `TWO_GETS` nested, then holds the next lookups; `push` moves the PR to a new commit. */
+  async function refreshable({ receivers = false } = {}) {
+    let gate: Promise<void> | undefined;
+    let release = () => {};
+    let github!: typeof fetch;
+    const view = await open(TWO_GETS, ({ vscodeMock, at, wordAt }) => {
+      // The extension keeps the `fetch` it started with.
+      github = globalThis.fetch;
+      globalThis.fetch = ((input: any, init: any) => github(input, init)) as typeof fetch;
+      vscodeMock.commands.registerCommand('vscode.executeDefinitionProvider', async (uri: any, position: any) => {
+        await gate;
+        return (await wordAt(uri, position)) === 'get' ? [at(['other.ts', 0])] : [];
+      });
+      if (!receivers) return;
+      // gopls names a method `(*S).Get`; the built-in patterns, used until it answers, say `Get`.
+      vscodeMock.commands.registerCommand('vscode.executeDocumentSymbolProvider', async (uri: any) => {
+        const lines = (await vscodeMock.workspace.openTextDocument(uri)).getText().split('\n');
+        return lines.flatMap((line: string, start: number) => {
+          const name = line.match(/function (\w+)/)?.[1];
+          const range = new vscodeMock.Range(start, 0, start + 2, 1);
+          return name ? [{ name: `(*S).${name}`, kind: 11, range, selectionRange: range, children: [] }] : [];
+        });
+      });
+    });
+    await view.found();
+    const push = (main: string) => {
+      const files = (version: number) =>
+        Object.fromEntries(
+          Object.entries({ ...TWO_GETS, 'main.ts': [...fn('main', main), ...fn('get', '  return V;')] }).map(
+            ([name, lines]) => [`${SRC}/${name}`, source(lines, version)]
+          )
+        );
+      const next = commitPr(repoRoot, files(2), files(3));
+      // A real editor re-reads a file that changes on disk.
+      view.state.openDocuments.clear();
+      const started = globalThis.fetch;
+      mockGitHubWithPr42(next.headSha, { prFiles: next.prFiles });
+      github = globalThis.fetch;
+      globalThis.fetch = started;
+    };
+    const refresh = async () => {
+      gate = new Promise<void>((resolve) => (release = resolve));
+      await view.vscodeMock.commands.executeCommand('prReview.refreshTree');
+    };
+    return { ...view, push, refresh, release: () => release() };
+  }
+
+  const NESTED = ['main()', '  get()', 'get()'];
+
+  test('the same commit stays nested while the calls are looked up again', async () => {
+    const view = await refreshable();
+    await view.refresh();
+    expect(await view.outline()).toEqual(NESTED);
+    expect(view.header()).toContain('finding callers…');
+    view.release();
+    await view.found();
+    expect(await view.outline()).toEqual(NESTED);
+  });
+
+  test('rows the server names with a receiver stay nested too', async () => {
+    const view = await refreshable({ receivers: true });
+    const served = ['(*S).main()', '  (*S).get()', '(*S).get()'];
+    expect(await view.outline()).toEqual(served);
+    await view.refresh();
+    expect(await view.outline()).toEqual(NESTED);
+    view.release();
+    await view.found();
+    expect(await view.outline()).toEqual(served);
+  });
+
+  test('a new commit stays nested, then drops a call it removed', async () => {
+    const view = await refreshable();
+    view.push('  return V;');
+    await view.refresh();
+    expect(await view.outline()).toEqual(NESTED);
+    expect(view.header()).toContain('finding callers…');
+    view.release();
+    await view.found();
+    expect(view.header()).not.toContain('finding callers');
+    expect(await view.outline()).toEqual(['main()', 'get()', 'get()']);
+  });
+});
+
 describe('call links: review findings', () => {
   const { createTrackedTempRepo } = setupE2eHooks();
   const open = openWith(createTrackedTempRepo);
